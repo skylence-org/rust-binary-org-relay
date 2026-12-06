@@ -12,7 +12,7 @@
 #   jev doctor                      -> key, tools, question file, one live /v1/models call
 #   jev cache-clear
 #
-# CONTRACT (mirrors the starter plugin's judge-hook): infrastructure failures are
+# CONTRACT (mirrors core-claude's judge-hook): infrastructure failures are
 # FAIL-OPEN and SILENT on stdout, no key, JEV_DISABLE=1, timeout, non-2xx,
 # unparseable reply all print NOTHING and exit 0, with one stderr line. A
 # caller treats empty stdout as "no answer" and proceeds as it would without
