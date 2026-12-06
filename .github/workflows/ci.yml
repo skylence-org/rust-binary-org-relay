@@ -62,5 +62,7 @@ jobs:
         run: bash plugin/tests/gate/build-slot.test.sh
       - name: stop-gate suite
         run: sh plugin/tests/hooks/org-stop-gate.test.sh
+      - name: conduct launch-defaults suite
+        run: sh plugin/tests/conduct/conduct.test.sh
       - name: suites still stub Jev
         run: grep -q JEV_STUB_ANSWERS plugin/tests/jev/gauge.test.sh

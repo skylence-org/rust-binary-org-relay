@@ -11,11 +11,11 @@
 # because exec replaces this process and the child inherits it. Nothing needs to
 # leak back into the caller, so no function, no `source`, no dotfile logic.
 #
-#   conduct binary-skyline             conduct that org (injects the doctrinal defaults: --model opusplan --advisor opus)
-#   conduct xve-be --model opus        explicit --model/--advisor win over the injected defaults
+#   conduct binary-skyline             conduct that org (injects the doctrinal defaults: --model opus --effort high --autocompact 1m, advisor off)
+#   conduct xve-be --model fable       an explicit --model/--effort/--autocompact/--advisor wins over the injected default
 #   conduct binary-skybox --resume     resume the last session instead of a new one
-#   CONDUCT_ADVISOR= conduct x         empty CONDUCT_ADVISOR / CONDUCT_MODEL suppresses that injection
-#                                      (ORGCLAUDE_MODEL / ORGCLAUDE_ADVISOR still honored as fallback)
+#   CONDUCT_EFFORT= conduct x          an empty CONDUCT_MODEL / CONDUCT_EFFORT / CONDUCT_AUTOCOMPACT suppresses that injection;
+#                                      CONDUCT_ADVISOR=<m> turns an advisor on (ORGCLAUDE_MODEL / ORGCLAUDE_ADVISOR still honored as fallback)
 #
 # A missing board is CREATED, not warned about. The older shell-function form
 # printed "no board yet (run: board init X)" to stderr and started claude anyway;
@@ -92,22 +92,44 @@ if ! command -v claude >/dev/null 2>&1; then
   exit 127
 fi
 
-# Doctrinal conductor defaults (operator order 2026-08-01): a bare `conduct
-# <org>` launches `--model opusplan --advisor opus`, so the doctrine is the
+# Doctrinal conductor defaults (1.9.0, replacing opusplan + an opus advisor
+# from 2026-08-01): a bare `conduct <org>` launches `--model opus --effort high
+# --autocompact 1m` with the advisor tool OFF, so the doctrine is the
 # zero-typing path (marketplace#32's lesson applied to the conductor itself).
-# An explicit --model/--advisor in the args wins; CONDUCT_MODEL /
-# CONDUCT_ADVISOR override a default, and setting one EMPTY suppresses that
-# injection entirely. The pre-rename ORGCLAUDE_* names are honored as a
-# fallback so existing shell profiles keep working.
-want_model=${CONDUCT_MODEL-${ORGCLAUDE_MODEL-opusplan}}
-want_advisor=${CONDUCT_ADVISOR-${ORGCLAUDE_ADVISOR-opus}}
+# Why: opusplan conducted on Sonnet, so verify, bounce rulings and merges ran
+# on the weaker model; an Opus advisor next to an Opus conductor adds no
+# capability, and Anthropic measured a Fable advisor on Opus 5.5 at about one
+# effort step of gain for 2.1x the cost. The conductor keeps the full 1M
+# window (operator order 2026-12-06): Claude Code 2.1.334+ otherwise compacts
+# near 400k, and a compaction costs the conductor its live lane state.
+# The box's settings.json advisorModel would still reach this session, and
+# Claude Code has no flag that turns the advisor off, so with no advisor asked
+# for the env var does it (as dispatch-worker does for lanes).
+# An explicit flag in the args wins; CONDUCT_MODEL / CONDUCT_EFFORT /
+# CONDUCT_AUTOCOMPACT override a default and an EMPTY one suppresses that
+# injection; CONDUCT_ADVISOR=<m> asks for an advisor. The pre-rename
+# ORGCLAUDE_* names are honored as a fallback.
+want_model=${CONDUCT_MODEL-${ORGCLAUDE_MODEL-opus}}
+want_effort=${CONDUCT_EFFORT-high}
+want_autocompact=${CONDUCT_AUTOCOMPACT-1m}
+want_advisor=${CONDUCT_ADVISOR-${ORGCLAUDE_ADVISOR-}}
+has_advisor=0
 for a in "$@"; do
   case $a in
     --model|--model=*) want_model="" ;;
-    --advisor|--advisor=*) want_advisor="" ;;
+    --effort|--effort=*) want_effort="" ;;
+    --autocompact|--autocompact=*) want_autocompact="" ;;
+    --advisor|--advisor=*) want_advisor=""; has_advisor=1 ;;
   esac
 done
 if [ -n "$want_model" ]; then set -- --model "$want_model" "$@"; fi
-if [ -n "$want_advisor" ]; then set -- --advisor "$want_advisor" "$@"; fi
+if [ -n "$want_effort" ]; then set -- --effort "$want_effort" "$@"; fi
+if [ -n "$want_autocompact" ]; then set -- --autocompact "$want_autocompact" "$@"; fi
+if [ -n "$want_advisor" ]; then
+  set -- --advisor "$want_advisor" "$@"
+elif [ "$has_advisor" -eq 0 ]; then
+  CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1
+  export CLAUDE_CODE_DISABLE_ADVISOR_TOOL
+fi
 
 exec claude "$@"
