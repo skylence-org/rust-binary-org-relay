@@ -26,10 +26,10 @@ use std::sync::OnceLock;
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities,
+    ContentBlock, CreateTaskResult, GetSkillRequestParams, GetSkillResult, GetTaskParams,
+    GetTaskResult, Implementation, ListResourcesResult, ListSkillsResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
     ServerInfo, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
@@ -237,6 +237,9 @@ impl ServerHandler for RelayServer {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                // SEP-2640: the org role skills, embedded (src/skills.rs).
+                // Skill reads are docs, never guide-gated.
+                .enable_skills()
                 .enable_tasks()
                 .build(),
         )
@@ -257,7 +260,9 @@ impl ServerHandler for RelayServer {
                  Reading it unlocks the messaging tools for this session.",
             )
             .with_mime_type("text/markdown");
-        Ok(ListResourcesResult::with_all_items(vec![guide])
+        let mut resources = vec![guide];
+        resources.extend(crate::skills::resources());
+        Ok(ListResourcesResult::with_all_items(resources)
             .with_ttl_ms(3_600_000)
             .with_cache_scope(CacheScope::Private))
     }
@@ -278,11 +283,47 @@ impl ServerHandler for RelayServer {
             .with_ttl_ms(3_600_000)
             .with_cache_scope(CacheScope::Private)
             .into())
+        } else if let Some(text) = crate::skills::read(&request.uri) {
+            Ok(ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: request.uri.clone(),
+                mime_type: Some("text/markdown".to_owned()),
+                text: text.to_owned(),
+                meta: None,
+            }])
+            .with_ttl_ms(3_600_000)
+            .with_cache_scope(CacheScope::Private)
+            .into())
         } else {
             Err(ErrorData::resource_not_found(
                 format!("unknown resource: {}", request.uri),
                 None,
             ))
+        }
+    }
+
+    async fn list_skills(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Ok(ListSkillsResult::with_all_items(crate::skills::skills())
+            .with_ttl_ms(3_600_000)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        match crate::skills::find(&request.uri) {
+            Some(entry) => Ok(GetSkillResult::new(entry.skill.clone())
+                .with_ttl_ms(3_600_000)
+                .with_cache_scope(CacheScope::Public)),
+            None => Err(ErrorData::invalid_params(
+                format!("unknown skill: {}", request.uri),
+                None,
+            )),
         }
     }
 

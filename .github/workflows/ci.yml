@@ -14,7 +14,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - run: cargo test
+      # TEMP: hand the refreshed lockfile back (no local toolchain); removed once committed.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+      - run: cargo build --release
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh
