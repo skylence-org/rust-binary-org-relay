@@ -59,6 +59,14 @@
 # tier rule alone.
 # A review lane (the reviewer-brief header, or a rev-/rev2- todo) posts ONE
 # report by design, so the milestone-comments lint item is skipped for it.
+#
+# CORPUS (marketplace#17): every dispatch also saves the gauged text to
+# ${JEV_CORPUS_DIR:-~/.claude/jev-corpus}/briefs/<sha256>.txt and appends one
+# line to gauge.jsonl there (todo, sha, source, tier, conf, risky, requested,
+# verdict). It never leaves the box. `jev-corpus label <todo> <tier>` records
+# the tier the work turned out to need; `jev-corpus export` joins the two into
+# the labelled set a criteria change is measured against. JEV_CORPUS=0 turns
+# recording off; a write failure never changes the verdict.
 set -u
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -144,8 +152,22 @@ MODEL_ID="${JEV_MODEL:-jev-1.13.0}"
 # (code tokenizes at roughly 3 chars per token); anything longer is truncated
 # rather than turned into a 422 that would read as "ungauged".
 ANSWERS=$(jq -nc --arg b "$(printf '%s' "$BRIEF" | head -c 80000)" '{brief: $b}' | $JEV ask tier-gauge 2>/dev/null) || ANSWERS=""
+
+# record VERDICT [TIER CONF RISKY]: corpus line + brief text (see CORPUS above).
+record() {
+  [ "${JEV_CORPUS:-1}" = 0 ] && return 0
+  cdir="${JEV_CORPUS_DIR:-$HOME/.claude/jev-corpus}"
+  mkdir -p "$cdir/briefs" 2>/dev/null || return 0
+  sha=$(printf '%s' "$BRIEF" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-64)
+  [ -f "$cdir/briefs/$sha.txt" ] || printf '%s' "$BRIEF" > "$cdir/briefs/$sha.txt" 2>/dev/null || return 0
+  jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg todo "$TODO" --arg sha "$sha" --arg s "$SOURCE" \
+    --arg v "$1" --arg t "${2:-}" --arg c "${3:-}" --arg k "${4:-}" --arg r "$REQ" --arg m "$MODEL_ID" \
+    '{ts:$ts, todo:$todo, sha:$sha, source:$s, verdict:$v, tier:(if $t == "" then null else $t end), conf:($c|tonumber? // null), risky:($k|tonumber? // null), requested:$r, model:$m}' \
+    >> "$cdir/gauge.jsonl" 2>/dev/null || true
+}
 if [ -z "$ANSWERS" ]; then
   echo "tier-gauge: Jev gave no answer (no key, timeout, or disabled); lane dispatches ungauged" >&2
+  record ungauged
   [ "$JSON" -eq 1 ] && { jq -nc --arg r "$REQ" --arg s "$SOURCE" '{verdict:"ungauged", requested:$r, source:$s}'; exit 0; }
   echo "TIER-GAUGE: $MODEL_ID verdict=ungauged requested=$REQ source=$SOURCE$SOURCE_NOTE"
   exit 0
@@ -188,6 +210,7 @@ if [ -n "$LINT" ]; then
 fi
 
 [ -n "$WARN" ] && echo "tier-gauge: $WARN" >&2
+record "$VERDICT" "$TIER" "$CONF" "$RISKY"
 
 if [ "$JSON" -eq 1 ]; then
   jq -nc --arg v "$VERDICT" --arg r "$REQ" --arg t "$TIER" --argjson c "$CONF" --argjson k "$RISKY" --arg l "$LINT" --arg m "$MODEL_ID" --arg a "$ADVISED" --arg s "$SOURCE" \
