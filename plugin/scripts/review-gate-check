@@ -63,6 +63,12 @@ for ref in "$BASE" "$HEAD"; do
     || { echo "review-gate-check: ref '$ref' does not resolve in $CWD; a diff that cannot be computed is not a pass" >&2; exit 2; }
 done
 
+# Accept is when the tier the lane needed is known: remind to label its brief
+# for the tier-gauge corpus (rust-binary-org-relay#5). stderr only.
+if [ "${JEV_CORPUS:-1}" != 0 ] && sh "$HERE/jev-corpus" pending "$SLUG" >/dev/null 2>&1; then
+  echo "review-gate-check: unlabelled brief for $SLUG: jev-corpus label $SLUG <mechanical|ordinary|hard> (the tier the work needed)" >&2
+fi
+
 GATE=$($JEV threshold review-gate gate_lines); [ -n "$GATE" ] || GATE=150
 MAXC=$($JEV threshold review-gate max_diff_chars); [ -n "$MAXC" ] || MAXC=80000
 T=$($JEV threshold review-gate surface); [ -n "$T" ] || T=0.7

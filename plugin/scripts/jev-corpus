@@ -6,52 +6,71 @@
 # ${JEV_CORPUS_DIR:-~/.claude/jev-corpus}. This script adds the label, the
 # tier the work turned out to need, and exports the joined set.
 #
-#   jev-corpus label <todo> <mechanical|ordinary|hard> [--note TEXT]
-#   jev-corpus list                 todos gauged, their first verdict and label
-#   jev-corpus export               one JSON line per labelled todo:
-#                                   {todo, sha, brief_file, gauged, label, note}
+#   jev-corpus label <todo> <mechanical|ordinary|hard> [--sha SHA] [--note TEXT]
+#   jev-corpus pending <todo>       exit 0 and print the sha when the todo's
+#                                   latest gauged brief has no label yet
+#   jev-corpus list                 every recorded brief with gauge and label
+#   jev-corpus export               one JSON line per labelled brief:
+#                                   {todo, sha, source, brief_file, gauged, label, note}
 #   jev-corpus match                tier match of the recorded gauge vs labels
 #
-# The label goes on the todo's FIRST body gauge (the brief as first written):
-# that is what a criteria change re-gauges. A later label for the same todo
-# replaces the earlier one. Nothing here calls Jev or leaves the box.
+# A label belongs to one brief (its sha), so a worker brief and each bounce
+# DIGEST of the same todo are labelled apart. Without --sha, label takes the
+# todo's latest recorded brief: label at accept or bounce, before the next
+# dispatch. A later label for the same sha replaces the earlier one. Nothing
+# here calls Jev or leaves the box.
 set -u
 DIR="${JEV_CORPUS_DIR:-$HOME/.claude/jev-corpus}"
 G="$DIR/gauge.jsonl"; L="$DIR/labels.jsonl"
 command -v jq >/dev/null 2>&1 || { echo "jev-corpus: jq required" >&2; exit 2; }
+need_gauge() { [ -f "$G" ] || { echo "jev-corpus: no gauge records in $G yet" >&2; exit 1; }; }
+labels() { if [ -f "$L" ]; then cat "$L"; fi; }
 
-# first body gauge per todo, joined with its latest label
+# one record per sha: the first gauge line that has a tier (else the first),
+# joined with that sha's latest label
 joined() {
-  [ -f "$G" ] || { echo "jev-corpus: no gauge records in $G yet" >&2; exit 1; }
-  jq -sc --slurpfile l "${L:-/dev/null}" '
-    (map(select(.todo != "" and .source == "body")) | group_by(.todo) | map(.[0])) as $g
-    | ($l | group_by(.todo) | map({key: .[0].todo, value: .[-1]}) | from_entries) as $lab
-    | $g[] | . + {label: ($lab[.todo].tier // null), note: ($lab[.todo].note // null)}' "$G"
+  labels | jq -sc --slurpfile g "$G" '
+    (group_by(.sha) | map({key: .[0].sha, value: .[-1]}) | from_entries) as $lab
+    | $g | group_by(.sha) | map((map(select(.tier != null)) + .)[0])
+    | sort_by(.ts) | .[]
+    | . + {label: ($lab[.sha].tier // null), note: ($lab[.sha].note // null)}'
 }
+latest_sha() { jq -r --arg t "$1" 'select(.todo == $t) | .sha' "$G" | tail -1; }
 
 case "${1:-}" in
   label)
-    [ "$#" -ge 3 ] || { echo "jev-corpus: label <todo> <mechanical|ordinary|hard> [--note TEXT]" >&2; exit 2; }
-    todo=$2; tier=$3; note=""
+    [ "$#" -ge 3 ] || { echo "jev-corpus: label <todo> <mechanical|ordinary|hard> [--sha SHA] [--note TEXT]" >&2; exit 2; }
+    todo=$2; tier=$3; shift 3; sha=""; note=""
     case "$tier" in mechanical|ordinary|hard) ;; *) echo "jev-corpus: tier must be mechanical, ordinary or hard" >&2; exit 2 ;; esac
-    [ "${4:-}" = --note ] && note=${5:-}
-    mkdir -p "$DIR"
-    jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg t "$todo" --arg tier "$tier" --arg n "$note" \
-      '{ts:$ts, todo:$t, tier:$tier, note:(if $n == "" then null else $n end)}' >> "$L"
-    echo "labelled $todo = $tier"
+    while [ "$#" -gt 0 ]; do
+      case "$1" in --sha) sha=$2; shift 2 ;; --note) note=$2; shift 2 ;; *) echo "jev-corpus: unknown argument $1" >&2; exit 2 ;; esac
+    done
+    need_gauge
+    [ -n "$sha" ] || sha=$(latest_sha "$todo")
+    [ -n "$sha" ] || { echo "jev-corpus: no recorded brief for todo $todo" >&2; exit 1; }
+    jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg t "$todo" --arg s "$sha" --arg tier "$tier" --arg n "$note" \
+      '{ts:$ts, todo:$t, sha:$s, tier:$tier, note:(if $n == "" then null else $n end)}' >> "$L"
+    echo "labelled $todo $(printf %.12s "$sha") = $tier"
+    ;;
+  pending)
+    [ "$#" -ge 2 ] || { echo "jev-corpus: pending <todo>" >&2; exit 2; }
+    [ -f "$G" ] || exit 1
+    sha=$(latest_sha "$2"); [ -n "$sha" ] || exit 1
+    labels | jq -e --arg s "$sha" 'select(.sha == $s)' >/dev/null 2>&1 && exit 1
+    echo "$sha"
     ;;
   list)
-    [ -f "$L" ] || L=/dev/null
-    joined | jq -r '"\(.todo)\tgauged=\(.tier // "ungauged")\tlabel=\(.label // "-")"'
+    need_gauge
+    joined | jq -r '"\(.todo)\t\(.source)\t\(.sha[0:12])\tgauged=\(.tier // "ungauged")\tlabel=\(.label // "-")"'
     ;;
   export)
-    [ -f "$L" ] || L=/dev/null
-    joined | jq -c --arg d "$DIR" 'select(.label != null) | {todo, sha, brief_file: ($d + "/briefs/" + .sha + ".txt"), gauged: .tier, label, note}'
+    need_gauge
+    joined | jq -c --arg d "$DIR" 'select(.label != null) | {todo, sha, source, brief_file: ($d + "/briefs/" + .sha + ".txt"), gauged: .tier, label, note}'
     ;;
   match)
-    [ -f "$L" ] || L=/dev/null
+    need_gauge
     joined | jq -sr 'map(select(.label != null)) | "labelled=\(length) match=\(map(select(.tier == .label)) | length)"'
     ;;
-  -h|--help|"") awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0"; [ -n "${1:-}" ] ;;
-  *) echo "jev-corpus: unknown command $1" >&2; exit 2 ;;
+  -h|--help) awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0" ;;
+  *) echo "jev-corpus: label | pending | list | export | match (--help)" >&2; exit 2 ;;
 esac
