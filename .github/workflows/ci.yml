@@ -14,7 +14,24 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # One version per build: a PR that changes what gets compiled in (src/,
+      # build.rs, skills/) must bump the crate version.
+      - name: version bump when the build changes
+        if: github.event_name == 'pull_request'
+        run: |
+          base="origin/${{ github.base_ref }}"
+          if ! git diff --quiet "$base" HEAD -- src build.rs skills; then
+            cv() { sed -n 's/^version = "\(.*\)"/\1/p' | head -1; }
+            old=$(git show "$base:Cargo.toml" | cv); new=$(cv < Cargo.toml)
+            [ "$old" != "$new" ] || { echo "::error::src/, build.rs or skills/ changed but Cargo.toml still says $new"; exit 1; }
+          fi
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: conduct harness self-test (stubbed, no LLM call)
+        run: sh tests/conduct/run-conduct.sh --self-test
+      - name: skills smoke (served over MCP, not guide-gated)
+        run: sh test/skills_smoke.sh
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh

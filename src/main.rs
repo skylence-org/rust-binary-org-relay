@@ -27,6 +27,7 @@ mod guide;
 mod nudge;
 mod queue;
 mod server;
+mod skills;
 // Pure helper shared with build.rs (include!); compiled here for its tests.
 #[cfg(test)]
 mod remote;
