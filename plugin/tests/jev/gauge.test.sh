@@ -195,5 +195,45 @@ seq 1 901 | sed 's/^/orphan /' >"$REPO/orphan.txt"; git -C "$REPO" add orphan.tx
 OUT=$(JEV_STUB_ANSWERS="$(stub "$LOW")" sh "$RG" lane-x --cwd "$REPO" --base main --head orphan 2>/dev/null); RC=$?
 if [ $RC -ne 0 ] && ! printf '%s' "$OUT" | grep -q '^WAIVABLE'; then ok "no merge base (orphan, 901 lines): fails closed, never WAIVABLE"; else bad "no merge base" "rc=$RC out=$OUT"; fi
 
+echo "--- corpus: briefs recorded for labelling (marketplace#17) ----------"
+JC="$PLUGIN/scripts/jev-corpus"
+export JEV_CORPUS_DIR="$TMP/corpus"
+printf 'Fix the parser for the new header.\n' >"$TMP/corpus-brief.md"
+JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" sh "$TG" --brief-file "$TMP/corpus-brief.md" >/dev/null 2>&1
+SHA=$(printf 'Fix the parser for the new header.' | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-64)
+[ -f "$JEV_CORPUS_DIR/briefs/$SHA.txt" ] && [ "$(cat "$JEV_CORPUS_DIR/briefs/$SHA.txt")" = "Fix the parser for the new header." ] \
+  && ok "gauged brief text saved under its sha256" || bad "brief text saved" "$(ls "$JEV_CORPUS_DIR/briefs" 2>&1)"
+LINE=$(tail -1 "$JEV_CORPUS_DIR/gauge.jsonl" 2>/dev/null)
+[ "$(printf '%s' "$LINE" | jq -r '[.sha, .tier, .verdict, .source, .conf] | join(" ")')" = "$SHA ordinary ok body 0.81" ] \
+  && ok "gauge line carries sha, tier, verdict, source, conf" || bad "gauge line" "$LINE"
+JEV_DISABLE=1 sh "$TG" --brief-file "$TMP/corpus-brief.md" >/dev/null 2>&1
+[ "$(tail -1 "$JEV_CORPUS_DIR/gauge.jsonl" | jq -r '.verdict + " " + (.tier // "null")')" = "ungauged null" ] \
+  && ok "an ungauged dispatch is recorded too" || bad "ungauged record" "$(tail -1 "$JEV_CORPUS_DIR/gauge.jsonl")"
+N=$(wc -l <"$JEV_CORPUS_DIR/gauge.jsonl")
+JEV_CORPUS=0 JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" sh "$TG" --brief-file "$TMP/corpus-brief.md" >/dev/null 2>&1
+[ "$(wc -l <"$JEV_CORPUS_DIR/gauge.jsonl")" = "$N" ] && ok "JEV_CORPUS=0 records nothing" || bad "JEV_CORPUS=0" "lines grew"
+OUT=$(JEV_CORPUS_DIR=/dev/null/nope JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" sh "$TG" --brief-file "$TMP/corpus-brief.md" 2>/dev/null); RC=$?
+[ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q 'verdict=ok' && ok "unwritable corpus never changes the verdict" || bad "unwritable corpus" "rc=$RC out=$OUT"
+# label + export: lines as tier-gauge --todo writes them (body, then a bounce)
+printf '%s\n' '{"ts":"1","todo":"lane-a","sha":"aaa","source":"body","verdict":"ungauged","tier":null}' \
+  '{"ts":"2","todo":"lane-a","sha":"aaa","source":"body","tier":"ordinary"}' '{"ts":"3","todo":"lane-b","sha":"ccc","source":"body","tier":"mechanical"}' \
+  '{"ts":"4","todo":"lane-a","sha":"bbb","source":"bounce","tier":"ordinary"}' >"$JEV_CORPUS_DIR/gauge.jsonl"
+[ "$(sh "$JC" pending lane-a)" = bbb ] && ok "pending names the todo's latest unlabelled brief" || bad "pending" "$(sh "$JC" pending lane-a)"
+sh "$JC" label lane-a hard >/dev/null && sh "$JC" label lane-a ordinary --sha aaa >/dev/null \
+  && sh "$JC" label lane-b ordinary >/dev/null && sh "$JC" label lane-b mechanical --note "fix list was exact" >/dev/null
+sh "$JC" pending lane-a >/dev/null; [ $? -eq 1 ] && ok "pending is quiet once labelled" || bad "pending after label" "still pending"
+EXP=$(sh "$JC" export)
+[ "$(printf '%s\n' "$EXP" | jq -sr 'map(.sha + ":" + .source + ":" + .gauged + ">" + .label) | join(" ")')" = "aaa:body:ordinary>ordinary ccc:body:mechanical>mechanical bbb:bounce:ordinary>hard" ] \
+  && ok "export: one row per brief (bounce apart), gauged record preferred, latest label wins" || bad "export" "$EXP"
+[ "$(sh "$JC" match)" = "labelled=3 match=2" ] && ok "match counts gauge-vs-label agreement" || bad "match" "$(sh "$JC" match)"
+sh "$JC" label lane-c large >/dev/null 2>&1; [ $? -eq 2 ] && ok "label refuses a tier outside the gauge's three" || bad "label tier check" "accepted"
+JEV_CORPUS_DIR="$TMP/empty" sh "$JC" export >/dev/null 2>&1; [ $? -eq 1 ] && ok "export with no corpus exits 1" || bad "empty corpus exit" "rc=$?"
+printf '%s\n' '{"ts":"5","todo":"lane-r","sha":"rrr","source":"body","tier":"ordinary"}' >>"$JEV_CORPUS_DIR/gauge.jsonl"
+ERR=$(JEV_DISABLE=1 sh "$RG" lane-r --cwd "$REPO" --base main --head main 2>&1 >/dev/null)
+printf '%s' "$ERR" | grep -q 'unlabelled brief for lane-r' && ok "review-gate-check reminds to label an unlabelled lane" || bad "label reminder" "$ERR"
+ERR=$(JEV_DISABLE=1 sh "$RG" lane-a --cwd "$REPO" --base main --head main 2>&1 >/dev/null)
+printf '%s' "$ERR" | grep -q 'unlabelled' && bad "no reminder once labelled" "$ERR" || ok "no reminder once the lane is labelled"
+unset JEV_CORPUS_DIR
+
 echo "herdr-agent-org: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
