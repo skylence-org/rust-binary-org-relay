@@ -169,7 +169,7 @@ echo "--- explicit effort and advisor (O5, L17) -----------------------------"
 startline() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 S=$(startline)
-if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort medium' && grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- '--env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1' && printf '%s' "$OUT" | jq -e '.effort == "medium" and .advisor_off == true and .defaulted == "model=sonnet,effort=medium,advisor=off"' >/dev/null; then ok "no --effort/--advisor: --effort medium passed, advisor turned off in the pane env"; else bad "defaults" "rc=$RC out=$OUT start=$S"; fi
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort high' && grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- '--env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1' && printf '%s' "$OUT" | jq -e '.effort == "high" and .advisor_off == true and .defaulted == "model=sonnet,effort=high,advisor=off"' >/dev/null; then ok "no --effort/--advisor: sonnet at --effort high (its default), advisor turned off in the pane env"; else bad "defaults" "rc=$RC out=$OUT start=$S"; fi
 dw --name lane-a --todo lane-a --no-gauge -- --effort low --permission-mode bypassPermissions
 S=$(startline)
 [ $RC -eq 0 ] && [ "$(printf '%s' "$S" | grep -o -- '--effort' | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$S" | grep -q -- '--effort low' && ok "explicit --effort low: kept, no second --effort" || bad "effort low" "rc=$RC start=$S"
@@ -178,15 +178,41 @@ S=$(startline)
 [ $RC -eq 0 ] && ! printf '%s' "$S" | grep -q -- '--effort medium' && ok "--reasoning-effort low: no --effort added" || bad "reasoning effort" "rc=$RC start=$S"
 dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "hard design" -- --advisor opus --permission-mode bypassPermissions
 if [ $RC -eq 0 ] && ! grep '^pane split' "$HERDR_STUB_LOG" | grep -q 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL' && printf '%s' "$OUT" | jq -e '.advisor == "opus" and .advisor_off == false' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'ADVISOR: opus, hard design'; then ok "--advisor opus with --upgrade-reason: env not set, [ADVISOR] filed"; else bad "advisor on" "rc=$RC out=$OUT"; fi
-dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "eq form" -- --effort=high --permission-mode bypassPermissions
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "eq form" -- --effort=xhigh --permission-mode bypassPermissions
 S=$(startline)
-[ $RC -eq 0 ] && [ "$(printf '%s' "$S" | grep -o -- '--effort' | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$OUT" | jq -e '.effort == "high"' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: high, eq form' && ok "--effort=high (= form): read as high, no second --effort, [EFFORT] filed (review M2)" || bad "effort eq" "rc=$RC out=$OUT start=$S"
-dw --name lane-a --todo lane-a --no-gauge -- --effort=high --permission-mode bypassPermissions
-[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "--effort=high without --upgrade-reason: refused (L17)" || bad "effort eq refuse" "rc=$RC err=$ERR"
+[ $RC -eq 0 ] && [ "$(printf '%s' "$S" | grep -o -- '--effort' | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$OUT" | jq -e '.effort == "xhigh"' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: xhigh, eq form' && ok "--effort=xhigh (= form): read as xhigh, no second --effort, [EFFORT] filed (review M2)" || bad "effort eq" "rc=$RC out=$OUT start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --effort=xhigh --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "--effort=xhigh on sonnet without --upgrade-reason: refused (L17)" || bad "effort eq refuse" "rc=$RC err=$ERR"
 dw --name lane-a --todo lane-a --no-gauge -- --model=opus --permission-mode bypassPermissions
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'model=opus' && ok "--model=opus without --upgrade-reason: refused (L17)" || bad "model eq refuse" "rc=$RC err=$ERR"
 dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "eq advisor" -- --advisor=opus --permission-mode bypassPermissions
 [ $RC -eq 0 ] && ! grep '^pane split' "$HERDR_STUB_LOG" | grep -q 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL' && printf '%s' "$OUT" | jq -e '.advisor == "opus" and .advisor_off == false' >/dev/null && ok "--advisor=opus (= form): advisor kept on, env not set" || bad "advisor eq" "rc=$RC out=$OUT"
+
+echo "--- effort follows the model (1.9.0) --------------------------------"
+dw --name lane-a --todo lane-a --no-gauge -- --effort high --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: high' && ok "sonnet at --effort high: its default, no --upgrade-reason, nothing filed" || bad "sonnet high" "rc=$RC err=$ERR"
+dw --name lane-a --todo lane-a --no-gauge -- --model haiku --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort medium' && printf '%s' "$OUT" | jq -e '.defaulted == "effort=medium,advisor=off"' >/dev/null && ok "haiku: defaulted to --effort medium (low skips checks)" || bad "haiku effort" "rc=$RC out=$OUT start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --model haiku --effort high --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "haiku at --effort high: above haiku's default, refused without --upgrade-reason" || bad "haiku high" "rc=$RC err=$ERR"
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "opus lane probe" -- --model opus --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort high' && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'MODEL: opus, opus lane probe' && ! sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: high, opus lane probe' && ok "opus with --upgrade-reason: --effort high defaulted, [MODEL] filed, no [EFFORT]" || bad "opus effort" "rc=$RC out=$OUT start=$S"
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "opus xhigh probe" -- --model opus --effort xhigh --permission-mode bypassPermissions
+[ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: xhigh, opus xhigh probe' && ok "opus at --effort xhigh: [EFFORT] filed" || bad "opus xhigh" "rc=$RC err=$ERR"
+
+echo "--- reviewer lanes (1.9.0) ------------------------------------------"
+dw --name rev-lane-a --todo lane-a --no-gauge --reviewer -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--model opus' && printf '%s' "$S" | grep -q -- '--effort high' && printf '%s' "$OUT" | jq -e '.model == "opus" and .defaulted == "model=opus,effort=high,advisor=off"' >/dev/null && ok "--reviewer: opus at high by default, no --upgrade-reason" || bad "reviewer default" "rc=$RC out=$OUT err=$ERR start=$S"
+dw --name rev-lane-a --todo lane-a --no-gauge --reviewer -- --model sonnet --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'keep-tier' && ok "--reviewer on sonnet without --keep-tier: refused" || bad "reviewer sonnet refuse" "rc=$RC err=$ERR"
+dw --name rev-lane-a --todo lane-a --no-gauge --reviewer --keep-tier "small mechanical diff" -- --model sonnet --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort high' && sh "$PLUGIN/scripts/board" get lane-a | grep -qF '[TIER-KEPT: model=sonnet brief_tier=ungauged, small mechanical diff]' && ok "--reviewer on sonnet with --keep-tier: dispatched at high, [TIER-KEPT] filed" || bad "reviewer sonnet keep" "rc=$RC err=$ERR start=$S"
+dw --name rev-lane-a --todo lane-a --no-gauge --reviewer -- --model fable --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "--reviewer on fable without --upgrade-reason: refused" || bad "reviewer fable" "rc=$RC err=$ERR"
 
 echo "--- relay target in the pointer (W3) ----------------------------------"
 dw --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions
@@ -280,12 +306,12 @@ if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! g
 # echo, never the TUI. P1: restore output interleaved into the echo, the
 # continuation row starting with "? for shortcuts".
 P29="you own todo lane-a: check the ? for shortcuts footer and the esc to interrupt spinner"
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#29 F6 P1 interleaved echo, row starting with a footer phrase: bare shell, closed + retried once"; else bad "#29 F6 P1 interleaved" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # P2: soft wrap with the trailing space trimmed, so the joined rows lose a
 # space and the quoted-pointer cut misses.
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, bare shell, no agent]**'; then ok "#29 F6 P2 trimmed soft wrap, row starting with esc to interrupt: bare shell, closed + retried once"; else bad "#29 F6 P2 trimmed wrap" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # REAL FRAMES (marketplace#29), captured 2026-12-01 from herdr 0.7.5
@@ -323,7 +349,7 @@ done
 # The echo ends where the typed text ends: a REAL default-mode footer below it
 # still counts even when the pointer names the same phrase (a substring-only
 # echo test would drop it and retry over a live agent).
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the ? for" " shortcuts footer and the esc to interrupt spinner'" '' '─────' '❯ ' '─────' '  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the ? for" " shortcuts footer and the esc to interrupt spinner'" '' '─────' '❯ ' '─────' '  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
 fl=$(lastc 'DISPATCH-FAILED')
 if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)'; then ok "#29 real footer below an echo naming the same phrase: live agent, NOT closed"; else bad "#29 footer after echo" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
 # marketplace#31 (a): the launch row has scrolled off, so no row starts the

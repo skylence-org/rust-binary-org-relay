@@ -144,8 +144,10 @@ fi
 
 # Requested tier from the dispatch args: cheap / default / top.
 REQ=default
-case "$MODEL" in *haiku*) REQ=cheap ;; *opus*) REQ=top ;; esac
-case "$EFFORT" in low) REQ=cheap ;; high|max|xhigh) REQ=top ;; esac
+case "$MODEL" in *haiku*) REQ=cheap ;; *opus*|*fable*|*mythos*) REQ=top ;; esac
+# The tier is the model (1.9.0): high is sonnet's own default effort, so an
+# effort never lifts a lane to the top tier; low still reads as cheap.
+case "$EFFORT" in low) REQ=cheap ;; esac
 
 MODEL_ID="${JEV_MODEL:-jev-1.13.0}"
 # 80k chars keeps a code-heavy brief inside the 32k-token state budget
