@@ -1,0 +1,524 @@
+#!/bin/bash
+# dispatch.test.sh: dispatch-worker's decision paths against a stubbed herdr
+# and a real filesystem board. No live herdr, no key, no tokens.
+#
+# The stub answers the herdr calls dispatch-worker makes with canned JSON and
+# records every invocation, so the suite can assert both the exit code and
+# that no composer send (`agent prompt`, `pane run`) ever happens. With
+# HERDR_STUB_TRUST set the fresh session sits on Claude Code's folder-trust
+# dialog until an `enter`: 1 = Yes listed above a selected No, one move
+# selects Yes; nofirst = No listed (and selected) above Yes; once = the first
+# move is lost; stuck = no move ever lands; yes = Yes preselected; flicker =
+# no move lands, but the first read after the first move paints a transient
+# ❯ Yes (a stalled TUI between two queued moves, review M1); late = the same
+# transient on the FOURTH read after the first move, alone between two No
+# reads (the read a single-read settle would act on, review M1-r2 a); hold2 =
+# no move lands until the second key, then ❯ Yes stays painted for 4 reads
+# (the first key processed, the flipped one still queued, review M1-r2 b).
+# HERDR_STUB_START: timeout-once | timeout | bad makes `agent start` fail.
+# HERDR_STUB_CLOSE_FAIL=1 makes every `pane close` fail (review I2); set to a
+# pane id, only that pane's close fails (review I2-r2: the relaunch's old
+# pane still closes).
+#
+# Run: bash plugins/herdr-agent-org/tests/jev/dispatch.test.sh
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PLUGIN=$(cd "$HERE/../.." && pwd)
+DW="$PLUGIN/scripts/dispatch-worker"
+# The role skills are served by the org-relay binary; their source is the
+# repo-root skills/ next to plugin/.
+SKILLS="${ORG_SKILLS_DIR:-$PLUGIN/../skills}"
+
+command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not installed"; exit 0; }
+
+TMP=$(mktemp -d)
+export HOME="$TMP/home"; mkdir -p "$HOME/.claude"
+export TMPDIR="$TMP"
+unset TYPESAFE_API_KEY JEV_DISABLE CLAUDE_CODE_SESSION_ID HERDR_ORG_WAKER_TARGET HERDR_ORG_RELAY_TO 2>/dev/null || true
+export JEV_AUDIT_FILE="$TMP/audit.jsonl"
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n     %s\n' "$1" "$2"; }
+stub() { printf '%s' "$1" >"$TMP/stub.json"; printf '%s' "$TMP/stub.json"; }
+
+# herdr stub: logs argv, answers what dispatch-worker parses.
+STUBBIN="$TMP/bin"; mkdir -p "$STUBBIN"
+cat >"$STUBBIN/herdr" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$HERDR_STUB_LOG"
+case "$1 $2" in
+  "pane list")   if [ -n "${HERDR_STUB_PANES:-}" ]; then echo "$HERDR_STUB_PANES"; else echo '{"result":{"panes":[]}}'; fi ;;
+  "pane split")  [ -n "${HERDR_STUB_SPLIT_FAIL:-}" ] && { echo 'split refused' >&2; exit 1; }; echo '{"result":{"pane":{"pane_id":"w1:p9"}}}' ;;
+  "pane close")  [ -n "${HERDR_STUB_CLOSE_FAIL:-}" ] && { [ "$HERDR_STUB_CLOSE_FAIL" = 1 ] || [ "$3" = "$HERDR_STUB_CLOSE_FAIL" ]; } && { echo 'close refused' >&2; exit 1; }; exit 0 ;;
+  "agent start")
+    n=$(grep -c '^agent start' "$HERDR_STUB_LOG")
+    case "${HERDR_STUB_START:-}" in
+      timeout-once) [ "$n" -le 1 ] && { echo 'error: timed out waiting for agent startup' >&2; exit 1; } ;;
+      slow) sleep 2 ;;
+      timeout) echo 'error: timed out waiting for agent startup' >&2; exit 1 ;;
+      bad) echo 'error: unsupported agent argument' >&2; exit 1 ;;
+    esac
+    echo '{"result":{"ok":true}}' ;;
+  "agent list")  if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent wait")  [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
+  "agent read")
+    echo 'Quick safety check: Is this a project you created or one you trust?'
+    m=${HERDR_STUB_TRUST:-1}
+    moves=$(grep -cE 'send-keys .* (up|down)$' "$HERDR_STUB_LOG")
+    case "$m" in yes) need=0 ;; once) need=2 ;; stuck|flicker|late|hold2) need=999 ;; *) need=1 ;; esac
+    if [ "$moves" -ge "$need" ]; then y='❯'; n=' '; else y=' '; n='❯'; fi
+    since=$(awk '/send-keys/ { c = 0; next } /^agent read/ { c++ } END { print c + 0 }' "$HERDR_STUB_LOG")
+    if [ "$m" = flicker ] && [ "$moves" = 1 ] && [ "$since" = 1 ]; then y='❯'; n=' '; fi
+    if [ "$m" = late ] && [ "$moves" = 1 ] && [ "$since" = 4 ]; then y='❯'; n=' '; fi
+    if [ "$m" = hold2 ] && [ "$moves" = 2 ] && [ "$since" -le 4 ]; then y='❯'; n=' '; fi
+    if [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
+  "agent get")
+    # Gone between a `pane close` and the next `agent start` (the relaunch).
+    awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG" && exit 1
+    printf '{"result":{"agent":{"agent_status":"working","pane_id":"w1:p5","cwd":"%s"}}}\n' "${HERDR_STUB_CWD:-/nonexistent}" ;;
+  "pane rename") exit 0 ;;
+  "pane read")   printf '%s' "${HERDR_STUB_PANE_FRAME:-}" ;;
+  *)             exit 0 ;;
+esac
+EOF
+chmod +x "$STUBBIN/herdr"
+# A pane id no live pane carries: dispatch-worker resolves its session from the
+# pane map /tmp/claude-herdr-org-pane-<id>, and a real-shaped id could arm a
+# live session's stop gate.
+export HERDR_BIN_PATH="$STUBBIN/herdr" HERDR_STUB_LOG="$TMP/herdr.log" HERDR_ENV=1 HERDR_PANE_ID="dwtest-$$:p1"
+trap 'rm -rf "$TMP" "/tmp/claude-herdr-org-pane-dwtest-${$}_p1"' EXIT
+export HERDR_ORG_ROOT="$TMP/org"
+export PATH="$PLUGIN/scripts:$PATH"
+sh "$PLUGIN/scripts/board" init "$HERDR_ORG_ROOT" >/dev/null 2>&1
+printf 'Implement the thing. Use good judgment about the schema.\n' >"$TMP/brief.md"
+sh "$PLUGIN/scripts/board" create lane-a --title "lane a" --body-file "$TMP/brief.md" >/dev/null 2>&1
+
+ANS_ORD='{"tier-gauge":{"tier":{"choice":"ordinary","confidence":0.81},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}'
+ANS_MECH='{"tier-gauge":{"tier":{"choice":"mechanical","confidence":0.95},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}'
+ANS_HARD='{"tier-gauge":{"tier":{"choice":"hard","confidence":0.8},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}'
+
+dw() { : >"$HERDR_STUB_LOG"; OUT=$(sh "$DW" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
+
+echo "--- dispatch-worker (stubbed herdr) ---------------------------------"
+
+dw --name lane-a --kind grok --todo lane-a -- --permission-mode bypassPermissions
+if [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'L11' && [ ! -s "$HERDR_STUB_LOG" ]; then ok "non-claude kind: refused before any herdr call (L11)"; else bad "kind" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+
+JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" dw --name lane-a --todo lane-a -- --model haiku --permission-mode bypassPermissions
+if [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'refused by tier-gauge' && [ ! -s "$HERDR_STUB_LOG" ]; then ok "haiku on an ordinary brief: refused by the gauge before the split"; else bad "gauge refuse" "rc=$RC err=$ERR"; fi
+
+JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.model == "sonnet" and .submit == "launch-arg" and (.gauge | test("tier=ordinary"))' >/dev/null; then ok "sonnet default: dispatched, gauge verdict in the JSON summary"; else bad "dispatch" "rc=$RC out=$OUT err=$ERR"; fi
+grep -q 'agent start lane-a --kind claude --pane w1:p9' "$HERDR_STUB_LOG" && grep -q 'you own todo lane-a' "$HERDR_STUB_LOG" && ok "pointer rode the launch arguments" || bad "launch arg" "$(cat "$HERDR_STUB_LOG")"
+grep -qF "env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $PLUGIN/scripts/board get lane-a" "$HERDR_STUB_LOG" && ok "pointer carries the exact board command (absolute script, HERDR_ORG_ROOT)" || bad "board command" "$(grep 'agent start' "$HERDR_STUB_LOG")"
+printf '%s' "$OUT" | jq -e '.trust == "none"' >/dev/null && ok "no trust dialog: trust=none" || bad "trust none" "out=$OUT"
+if ! grep -qE 'agent prompt|pane run|send-keys' "$HERDR_STUB_LOG"; then ok "no composer send of any kind (L11)"; else bad "composer" "$(cat "$HERDR_STUB_LOG")"; fi
+sh "$PLUGIN/scripts/board" get lane-a | grep -q 'TIER-GAUGE: jev-1.13.0 tier=ordinary' && ok "gauge verdict filed on the todo" || bad "filing" "$(sh "$PLUGIN/scripts/board" get lane-a | tail -5)"
+sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "in_progress" and .owner == "lane-a"' >/dev/null && ok "todo owned and in_progress" || bad "board state" "$(sh "$PLUGIN/scripts/board" get lane-a --json)"
+
+dw --name lane-a --todo lane-a -- --model opus --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "opus without --upgrade-reason: refused (L17)" || bad "upgrade" "rc=$RC err=$ERR"
+
+JEV_STUB_ANSWERS="$(stub "$ANS_MECH")" dw --name lane-a --todo lane-a -- --model haiku --permission-mode bypassPermissions
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.gauge | test("tier=mechanical")' >/dev/null && ok "haiku on a mechanical brief: dispatched" || bad "haiku mech" "rc=$RC out=$OUT err=$ERR"
+
+dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.gauge | test("ungauged")' >/dev/null && ok "no key: dispatched ungauged" || bad "ungauged" "rc=$RC out=$OUT"
+
+JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" dw --name lane-a --todo lane-a --no-gauge -- --model haiku --permission-mode bypassPermissions
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.gauge == ""' >/dev/null && ok "--no-gauge skips the gauge" || bad "no-gauge" "rc=$RC out=$OUT"
+
+dw --name 'Bad Name' --todo lane-a
+[ $RC -eq 2 ] && ok "invalid agent name: usage error" || bad "name" "rc=$RC"
+
+HERDR_STUB_TRUST=1 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "prompt" and .submit == "launch-arg-unconfirmed"' >/dev/null && printf '%s' "$ERR" | grep -q -- '--accept-trust' && ! grep -q 'send-keys' "$HERDR_STUB_LOG"; then ok "trust dialog without --accept-trust: state=trust-prompt, hint, no key sent"; else bad "trust prompt" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+
+HERDR_STUB_TRUST=1 dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted" and .submit == "launch-arg" and .state == "working"' >/dev/null && [ "$keys" = "up enter " ]; then ok "--accept-trust, Yes above a selected No: up, verified ❯ Yes, enter; trust=accepted, submit confirmed"; else bad "accept trust" "rc=$RC out=$OUT keys=$keys"; fi
+if ! grep -qE 'agent prompt|pane run' "$HERDR_STUB_LOG" && ! grep 'send-keys' "$HERDR_STUB_LOG" | grep -qvE ' (up|down|enter)$'; then ok "trust path sends content-free keys only (L11 exception)"; else bad "trust keys" "$(cat "$HERDR_STUB_LOG")"; fi
+
+HERDR_STUB_TRUST=stuck dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed" and .state == "trust-prompt"' >/dev/null && [ "$keys" = "up down " ]; then ok "--accept-trust, Yes never selected: one retry with the opposite key, enter NOT sent, trust=unconfirmed"; else bad "trust stuck" "rc=$RC out=$OUT keys=$keys"; fi
+
+echo "--- --accept-trust, the key from the frame (O6b, i1171-doctor-sky) ----"
+HERDR_STUB_TRUST=once dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed"' >/dev/null && [ "$keys" = "up down " ] && printf '%s' "$ERR" | grep -q 'enter withheld after the flipped key' && ok "first move lost (dialog left on No): retried once with the opposite key; ❯ Yes after the flip is NOT entered (review M1-r2 b), trust=unconfirmed, the hint says why" || bad "trust once" "rc=$RC out=$OUT keys=$keys err=$ERR"
+HERDR_STUB_TRUST=nofirst dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted"' >/dev/null && [ "$keys" = "down enter " ] && ok "No listed above Yes: down, then enter" || bad "trust nofirst" "rc=$RC out=$OUT keys=$keys"
+HERDR_STUB_TRUST=yes dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted"' >/dev/null && [ "$keys" = "enter " ] && ok "Yes preselected: enter only, no blind move onto No (mark 589)" || bad "trust yes" "rc=$RC out=$OUT keys=$keys"
+HERDR_STUB_TRUST=flicker dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed"' >/dev/null && [ "$keys" = "up down " ] && ok "transient ❯ Yes between queued moves: the settled frame is still No, enter never sent (review M1)" || bad "trust flicker" "rc=$RC out=$OUT keys=$keys"
+HERDR_STUB_TRUST=late dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed"' >/dev/null && [ "$keys" = "up down " ] && ok "a lone ❯ Yes on the read a single-read check acts on: two identical reads are required, enter never sent (review M1-r2 a)" || bad "trust late" "rc=$RC out=$OUT keys=$keys"
+HERDR_STUB_TRUST=hold2 dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed" and .state == "trust-prompt"' >/dev/null && [ "$keys" = "up down " ] && ok "❯ Yes held for 4 reads after the flipped key (a queued key may follow): no enter in the pass that flipped, trust=unconfirmed (review M1-r2 b)" || bad "trust hold2" "rc=$RC out=$OUT keys=$keys"
+
+echo "--- explicit effort and advisor (O5, L17) -----------------------------"
+startline() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
+dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--effort medium' && grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- '--env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1' && printf '%s' "$OUT" | jq -e '.effort == "medium" and .advisor_off == true and .defaulted == "model=sonnet,effort=medium,advisor=off"' >/dev/null; then ok "no --effort/--advisor: --effort medium passed, advisor turned off in the pane env"; else bad "defaults" "rc=$RC out=$OUT start=$S"; fi
+dw --name lane-a --todo lane-a --no-gauge -- --effort low --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && [ "$(printf '%s' "$S" | grep -o -- '--effort' | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$S" | grep -q -- '--effort low' && ok "explicit --effort low: kept, no second --effort" || bad "effort low" "rc=$RC start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --reasoning-effort low --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && ! printf '%s' "$S" | grep -q -- '--effort medium' && ok "--reasoning-effort low: no --effort added" || bad "reasoning effort" "rc=$RC start=$S"
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "hard design" -- --advisor opus --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && ! grep '^pane split' "$HERDR_STUB_LOG" | grep -q 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL' && printf '%s' "$OUT" | jq -e '.advisor == "opus" and .advisor_off == false' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'ADVISOR: opus, hard design'; then ok "--advisor opus with --upgrade-reason: env not set, [ADVISOR] filed"; else bad "advisor on" "rc=$RC out=$OUT"; fi
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "eq form" -- --effort=high --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && [ "$(printf '%s' "$S" | grep -o -- '--effort' | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$OUT" | jq -e '.effort == "high"' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'EFFORT: high, eq form' && ok "--effort=high (= form): read as high, no second --effort, [EFFORT] filed (review M2)" || bad "effort eq" "rc=$RC out=$OUT start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --effort=high --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'upgrade-reason' && ok "--effort=high without --upgrade-reason: refused (L17)" || bad "effort eq refuse" "rc=$RC err=$ERR"
+dw --name lane-a --todo lane-a --no-gauge -- --model=opus --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'model=opus' && ok "--model=opus without --upgrade-reason: refused (L17)" || bad "model eq refuse" "rc=$RC err=$ERR"
+dw --name lane-a --todo lane-a --no-gauge --upgrade-reason "eq advisor" -- --advisor=opus --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! grep '^pane split' "$HERDR_STUB_LOG" | grep -q 'CLAUDE_CODE_DISABLE_ADVISOR_TOOL' && printf '%s' "$OUT" | jq -e '.advisor == "opus" and .advisor_off == false' >/dev/null && ok "--advisor=opus (= form): advisor kept on, env not set" || bad "advisor eq" "rc=$RC out=$OUT"
+
+echo "--- relay target in the pointer (W3) ----------------------------------"
+dw --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -qF 'relay_send to="orch-x"' && printf '%s' "$OUT" | jq -e '.relay_to == "orch-x"' >/dev/null && ok "--relay-to: the pointer names relay_send to=\"orch-x\"" || bad "relay-to" "rc=$RC start=$S"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"orch-y\",\"pane_id\":\"$HERDR_PANE_ID\"}]}}" dw --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -qF 'relay_send to="orch-x"' && printf '%s' "$ERR" | grep -q "herdr agent is 'orch-y', the relay name is 'orch-x'" && ok "pane herdr name differs from the relay name: the relay name wins, a stderr note names both (review I3)" || bad "relay pane differs" "rc=$RC err=$ERR start=$S"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"orch-y\",\"pane_id\":\"$HERDR_PANE_ID\"}]}}" dw --name lane-a --todo lane-a --no-gauge --wake-target orch-w -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && ! printf '%s' "$S" | grep -qE 'relay_send to="orch-(y|w)"' && printf '%s' "$ERR" | grep -q 'no relay target' && printf '%s' "$OUT" | jq -e '.relay_to == ""' >/dev/null && ok "no relay name: neither the pane's herdr name nor --wake-target is guessed as the target (review I3)" || bad "relay no guess" "rc=$RC err=$ERR start=$S"
+HERDR_ORG_RELAY_TO=orch-env dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -qF 'relay_send to="orch-env"' && ok "HERDR_ORG_RELAY_TO names the target" || bad "relay env" "rc=$RC start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$ERR" | grep -q 'HERDR_ORG_RELAY_TO=<name>' && printf '%s' "$S" | grep -qF "orchestrator's relay name (the agent= of its relay_await) from the brief" && ok "no target resolvable: warned, the pointer says the relay name from the brief" || bad "relay none" "rc=$RC err=$ERR start=$S"
+# Review I3-r2: ONE relay literal: the L18 rename in the orchestrator skill
+# equals every bootstrap `export HERDR_ORG_RELAY_TO=` (orchestrator and
+# herdr-setup), so the pointers' to= is the name the orchestrator awaits on.
+ren=$(sed -n 's/^ *herdr agent rename "\$HERDR_PANE_ID" \([^ ]*\).*/\1/p' "$SKILLS/herdr-orchestrator/SKILL.md" | head -1)
+exps=$(grep -h 'export HERDR_ORG_RELAY_TO=' "$SKILLS/herdr-orchestrator/SKILL.md" "$PLUGIN/skills/herdr-setup/SKILL.md")
+vals=$(printf '%s\n' "$exps" | sed 's/.*export HERDR_ORG_RELAY_TO=\([^ `]*\).*/\1/' | sort -u)
+[ -n "$ren" ] && [ "$vals" = "$ren" ] && [ "$(printf '%s\n' "$exps" | grep -c .)" -ge 3 ] && ok "one relay literal: the L18 rename '$ren' equals every bootstrap HERDR_ORG_RELAY_TO export (review I3-r2)" || bad "relay literal" "rename=$ren exports=$vals"
+
+echo "--- launch budget and start robustness (O6a) --------------------------"
+printf '%s' "$(startline)" | grep -oF "$HERDR_ORG_ROOT $PLUGIN/scripts/board" | wc -l | tr -d ' ' >"$TMP/n"
+[ "$(cat "$TMP/n")" = 1 ] && ok "default pointer names the board command exactly once" || bad "board once" "count=$(cat "$TMP/n")"
+dw --name lane-a --todo lane-a --no-gauge --direction right --relay-to orch-x -- --permission-mode bypassPermissions
+pf=$(printf '%s' "$OUT" | jq -r '.pointer_filed'); full=$(printf '%s' "$OUT" | jq -r '.launch_bytes')
+[ "$pf" = false ] && [ "$full" -le 900 ] && ok "default pointer fits the 900-byte budget ($full bytes)" || bad "default budget" "pf=$pf bytes=$full"
+MAX=$((full - 1))
+DISPATCH_LAUNCH_MAX=$MAX dw --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions
+S=$(startline)
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e --argjson m "$MAX" '.pointer_filed == true and .launch_bytes <= $m' >/dev/null && printf '%s' "$S" | grep -qF 'newest [POINTER] comment' && sh "$PLUGIN/scripts/board" get lane-a | grep -F '**[POINTER]** you own todo lane-a.' | grep -qF 'relay_send to="orch-x"'; then ok "over budget: the full pointer filed as **[POINTER]**, a short one launched"; else bad "budget file" "max=$MAX rc=$RC out=$OUT err=$ERR start=$S"; fi
+DISPATCH_LAUNCH_MAX=300 dw --name lane-a --no-gauge --prompt "$(printf 'x%.0s' $(seq 1 400))" -- --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'over the 300-byte budget' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && ok "over-budget --prompt with no todo to file on: refused before any split" || bad "budget prompt" "rc=$RC err=$ERR"
+# Review M6: the typed line herdr 0.7.5 put into a probe pane's shell for this
+# pointer and these args, captured live 2026-11-30 through zsh preexec
+# (/tmp/org-doctrine-0-1-11_m6/probe.sh, a fake claude first on PATH): 173 bytes.
+TYPED=$(cat <<'EOF'
+claude --model sonnet --effort medium --permission-mode bypassPermissions 'you own todo m6-probe-lane. It'\''s a probe: "quoted" $HOME & | ; chars, board get m6-probe-lane.'
+EOF
+)
+dw --name lane-a --no-gauge --prompt 'you own todo m6-probe-lane. It'"'"'s a probe: "quoted" $HOME & | ; chars, board get m6-probe-lane.' -- --model sonnet --effort medium --permission-mode bypassPermissions
+tb=$(printf '%s' "$TYPED" | wc -c | tr -d ' ')
+[ $RC -eq 0 ] && [ "$tb" = 173 ] && printf '%s' "$OUT" | jq -e --argjson t "$tb" '.launch_bytes == $t' >/dev/null && ok "launch_len equals the live-captured herdr typed line (173 bytes, review M6)" || bad "typed line pin" "rc=$RC tb=$tb out=$OUT"
+np=$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')
+DISPATCH_LAUNCH_MAX=300 dw --name lane-a --todo lane-a --no-gauge --prompt "$(printf 'x%.0s' $(seq 1 400))" -- --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'custom --prompt over budget is refused' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && [ "$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')" = "$np" ] && ok "over-budget custom --prompt WITH a todo: refused, nothing filed as [POINTER] (review M3)" || bad "budget prompt todo" "rc=$RC err=$ERR"
+DISPATCH_LAUNCH_MAX=60 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'even the short pointer' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && ok "short pointer still over budget: refused before any split" || bad "budget short" "rc=$RC err=$ERR"
+# START TIMEOUT (marketplace#18): the stub's `pane read` returns
+# $HERDR_STUB_PANE_FRAME (empty = unreadable frame).
+lastc() { sh "$PLUGIN/scripts/board" get lane-a | grep -E "$1" | tail -1; }
+HERDR_STUB_PANE_FRAME="$(printf 'Restored session: Fri Oct 31 09:12:44 CET 2026\nclaude --permission-mode bypassPermissions you own todo lane-a\nxve@mac mkt %% ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.start_attempts == 2' >/dev/null && [ "$(grep -c '^pane split' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane read w1:p9' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**' && ! grep -qE '^(agent prompt|pane run|pane send|agent send)' "$HERDR_STUB_LOG"; then ok "#18 start timeout, pane shows Restored session: one pane read, closed, [DISPATCH-RETRY: w1:p9, Restored session, no agent] filed, ONE retry started, nothing typed"; else bad "#18 timeout once" "rc=$RC out=$OUT err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+[ $RC -eq 0 ] && printf '%s' "$rt" | grep -qF '[DISPATCH-RETRY: w1:p9, frame unreadable]' && ok "#18 start timeout, unreadable frame: retried once, why=frame unreadable" || bad "#18 unreadable" "rc=$RC rt=$rt"
+HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+fl=$(lastc 'DISPATCH-FAILED')
+[ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane split' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 2 ] && printf '%s' "$fl" | grep -qF '**[DISPATCH-FAILED: w1:p9]**' && printf '%s' "$fl" | grep -qF 'second attempt; pane w1:p9 closed, no third try' && printf '%s' "$ERR" | grep -qF '[DISPATCH-FAILED: w1:p9]' && ok "#18 start timeout twice: [DISPATCH-FAILED: w1:p9] filed, both splits closed (ruling 2246), exit 1, no third try" || bad "#18 timeout twice" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_PANE_FRAME="Restored session" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$ERR" | grep -q 'NOT retrying' && ok "#18 start timeout + failed close on attempt 1: no retry (unchanged I2 path)" || bad "#18 close fail" "rc=$RC err=$ERR"
+HERDR_STUB_PANE_FRAME="$(printf '╭───╮\n│ ✻ Welcome to Claude Code │\n> \n  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+fl=$(lastc 'DISPATCH-FAILED')
+[ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane split' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'an agent is visible in pane w1:p9, NOT retried and NOT closed' && ok "#18 start timeout, pane shows a live agent: NOT retried, NOT closed, [DISPATCH-FAILED] filed, exit 1" || bad "#18 live agent" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"
+# Review F1 (bounce 1): the visible frame holds the shell's echo of the typed
+# launch line, so a pointer carrying agent marker words must not make a bare
+# shell read as a live agent. Echo wrapped at 40 columns, apostrophe quoted
+# the way herdr types it ('\''), pointer naming "Claude Code" and "esc to
+# interrupt": expect the no-agent path (close + ONE retry).
+P18="you own todo lane-a: fix the Claude Code hook's esc to interrupt path"
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' 'Restored session: Fri Oct 31 09:12:44 CET 2026' "xve@mac mkt % claude --permission-mode bypa" "ssPermissions 'you own todo lane-a: fix th" "e Claude Code hook'\\''s esc to interrupt " "path'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P18" -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#18 F1 echoed pointer with marker words (wrapped, quoted apostrophe): NOT a live agent, closed + retried once"; else bad "#18 F1 echoed pointer" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+# Same, but the restore output interleaves INTO the echo, so the typed line is
+# not stripped: only TUI-shaped markers may count, not a bare "Claude Code".
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions 'you own todo lane-a: fix the Claude Code" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " hook'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "you own todo lane-a: fix the Claude Code hook" -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#18 F1 interleaved echo naming Claude Code: NOT a live agent (TUI shapes only), closed + retried once"; else bad "#18 F1 interleaved echo" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+# The real TUI still counts when the pointer names the same words.
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions 'you own todo lane-a: fix the Claude Code hook'" '╭───╮' '│ ✻ Welcome to Claude Code │' '> ' '  ⏵⏵ bypass permissions on (shift+tab to cycle)')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "you own todo lane-a: fix the Claude Code hook" -- --permission-mode bypassPermissions
+fl=$(lastc 'DISPATCH-FAILED')
+if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'an agent is visible in pane w1:p9, NOT retried and NOT closed'; then ok "#18 F1 real TUI behind a marker-word pointer: still a live agent, NOT closed"; else bad "#18 F1 real TUI" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
+# marketplace#29 F6: a bare PHRASE from the pointer must not read as a live
+# agent when the echo cut misses. Only a footer/banner/dialog ROW shape counts,
+# and a row whose text (spaces ignored) is part of the typed launch line is the
+# echo, never the TUI. P1: restore output interleaved into the echo, the
+# continuation row starting with "? for shortcuts".
+P29="you own todo lane-a: check the ? for shortcuts footer and the esc to interrupt spinner"
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#29 F6 P1 interleaved echo, row starting with a footer phrase: bare shell, closed + retried once"; else bad "#29 F6 P1 interleaved" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+# P2: soft wrap with the trailing space trimmed, so the joined rows lose a
+# space and the quoted-pointer cut misses.
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+rt=$(lastc 'DISPATCH-RETRY')
+if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, bare shell, no agent]**'; then ok "#29 F6 P2 trimmed soft wrap, row starting with esc to interrupt: bare shell, closed + retried once"; else bad "#29 F6 P2 trimmed wrap" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+# REAL FRAMES (marketplace#29), captured 2026-12-01 from herdr 0.7.5
+# `pane read --format text` on Claude Code v2.1.333 in a pane split for the
+# probe and closed after; paths and host redacted, trailing spaces trimmed.
+FX="$HERE/fixtures"
+# A bare shell holding a real 262-column hard-wrapped echo of a pointer that
+# names all three phrases (typed with `:` so no claude started).
+PFX="you own todo probe-lane: check the trust this folder dialog, the ? for shortcuts footer and the esc to interrupt spinner. aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz again the ? for shortcuts footer and the esc to interrupt spinner and the trust this folder dialog; aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz end of probe."
+for fx in frame-bare-shell frame-bare-shell-wrapped; do
+  HERDR_STUB_PANE_FRAME="$(cat "$FX/$fx.txt")" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$PFX" -- --permission-mode bypassPermissions
+  rt=$(lastc 'DISPATCH-RETRY')
+  if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, bare shell, no agent]**'; then ok "#29 real $fx: bare shell, closed + retried once"; else bad "#29 real $fx" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
+done
+# P5 + the trust dialog: a live agent whose banner scrolled off (accept-edits
+# footer only), the full start, and the trust dialog with No preselected (it
+# renders only the selected row, so no "trust this folder" text).
+for fx in frame-accept-edits-visible frame-accept-edits-recent frame-trust-no; do
+  HERDR_STUB_PANE_FRAME="$(cat "$FX/$fx.txt")" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode acceptEdits
+  fl=$(lastc 'DISPATCH-FAILED')
+  if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)' && printf '%s' "$fl" | grep -qF 'an agent is visible in pane w1:p9, NOT retried and NOT closed'; then ok "#29 real $fx: live agent, NOT retried, NOT closed"; else bad "#29 real $fx" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
+done
+# The echo ends where the typed text ends: a REAL default-mode footer below it
+# still counts even when the pointer names the same phrase (a substring-only
+# echo test would drop it and retry over a live agent).
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the ? for" " shortcuts footer and the esc to interrupt spinner'" '' '─────' '❯ ' '─────' '  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+fl=$(lastc 'DISPATCH-FAILED')
+if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)'; then ok "#29 real footer below an echo naming the same phrase: live agent, NOT closed"; else bad "#29 footer after echo" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && ok "deterministic start failure: no retry, the split pane is closed" || bad "start bad" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+inc=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'INCIDENT' | tail -1)
+if [ $RC -eq 1 ] && [ "$(grep -c '^pane split' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$ERR" | grep -q 'NOT retrying' && printf '%s' "$inc" | grep -q 'pane w1:p9 NOT closed (herdr pane close failed), no retry'; then ok "start timeout + failed pane close: no retry, exit 1 naming the stray pane, INCIDENT carries the real close outcome (review I2)"; else bad "timeout close fail" "rc=$RC err=$ERR inc=$inc log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'pane w1:p9 NOT closed' && ! printf '%s' "$ERR" | grep -q '(pane closed)' && ok "deterministic failure + failed pane close: the error names the stray pane, never says closed" || bad "bad close fail" "rc=$RC err=$ERR"
+dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "successful start: the pane is kept" || bad "pane kept" "$(cat "$HERDR_STUB_LOG")"
+: >"$HERDR_STUB_LOG"
+HERDR_STUB_START=slow sh "$DW" --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions >/dev/null 2>&1 &
+dwpid=$!; sleep 1; kill -TERM "$dwpid" 2>/dev/null; wait "$dwpid"; RC=$?
+[ "$RC" -ne 0 ] && grep -q '^pane close w1:p9' "$HERDR_STUB_LOG" && ok "TERM during a slow start: the split pane is closed (best-effort trap), non-zero exit" || bad "term" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+
+echo "--- board root, no silent default (item 11) --------------------------"
+mkdir -p "$TMP/nowhere"
+OUT=$(cd "$TMP/nowhere" && env -u HERDR_ORG_ROOT sh "$PLUGIN/scripts/board" get lane-a 2>"$TMP/err"); RC=$?
+if [ $RC -ne 0 ] && [ "$(wc -l <"$TMP/err" | tr -d ' ')" = 1 ] && grep -q 'export HERDR_ORG_ROOT=' "$TMP/err" && [ ! -e "$HOME/.herdr-org/default" ]; then ok "no HERDR_ORG_ROOT, no ./.herdr-org: one-line error naming the fix, non-zero, nothing created"; else bad "board no root" "rc=$RC out=$OUT err=$(cat "$TMP/err")"; fi
+OUT=$(cd "$TMP/nowhere" && env -u HERDR_ORG_ROOT sh "$PLUGIN/scripts/board" path 2>/dev/null); RC=$?
+[ $RC -ne 0 ] && [ -z "$OUT" ] && ok "board path with no root: fails, prints no guessed path" || bad "board path" "rc=$RC out=$OUT"
+sh "$PLUGIN/scripts/board" init "$TMP/here/.herdr-org" >/dev/null 2>&1
+OUT=$(cd "$TMP/here" && env -u HERDR_ORG_ROOT sh "$PLUGIN/scripts/board" list 2>&1); RC=$?
+[ $RC -eq 0 ] && ok "explicit ./.herdr-org still resolves without HERDR_ORG_ROOT" || bad "board pwd root" "rc=$RC out=$OUT"
+
+echo "--- hard brief below the top tier (item 9) ----------------------------"
+JEV_STUB_ANSWERS="$(stub "$ANS_HARD")" dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+if [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--keep-tier' && [ "$(printf '%s\n' "$ERR" | grep -c 'dispatch-worker:')" = 1 ] && ! grep -q 'pane split' "$HERDR_STUB_LOG"; then ok "hard brief, no choice: one-line refusal before any pane"; else bad "hard no choice" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+JEV_STUB_ANSWERS="$(stub "$ANS_HARD")" dw --name lane-a --todo lane-a --keep-tier "long, not hard" -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'TIER-KEPT: model=sonnet brief_tier=hard, long, not hard'; then ok "--keep-tier: dispatched, [TIER-KEPT: model=<m> brief_tier=hard, <why>] filed"; else bad "keep-tier" "rc=$RC err=$ERR"; fi
+JEV_STUB_ANSWERS="$(stub "$ANS_HARD")" dw --name lane-a --todo lane-a --upgrade-reason "design work" -- --model opus --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && ! printf '%s' "$OUT" | jq -e '.gauge | test("upgrade=advised")' >/dev/null; then ok "--model opus --upgrade-reason: top tier, no stop"; else bad "hard opus" "rc=$RC out=$OUT err=$ERR"; fi
+
+echo "--- --relaunch (item 10) ---------------------------------------------"
+mkdir -p "$TMP/lane"
+export HERDR_STUB_CWD="$TMP/lane" HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-a: lane-a"}]}}'
+dw --relaunch lane-a --model opus --upgrade-reason "needs design" --no-gauge
+order=$(grep -nE '^(pane close w1:p5|agent start lane-a)' "$HERDR_STUB_LOG" | cut -d' ' -f1-2 | tr '\n' ';')
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.relaunched_from == "w1:p5" and .model == "opus" and .todo == "lane-a"' >/dev/null && printf '%s' "$order" | grep -qE '^[0-9]+:pane close;[0-9]+:agent start;$'; then ok "--relaunch: old pane closed, then the same name started"; else bad "relaunch" "rc=$RC out=$OUT err=$ERR order=$order"; fi
+grep 'agent start lane-a' "$HERDR_STUB_LOG" | grep -q -- '--model opus' && grep 'agent start lane-a' "$HERDR_STUB_LOG" | grep -q -- '--permission-mode bypassPermissions' && grep 'agent start lane-a' "$HERDR_STUB_LOG" | grep -q 'you own todo lane-a' && grep -q "pane split .*--cwd $TMP/lane" "$HERDR_STUB_LOG" && ok "--relaunch: same lane tree, same todo pointer, new model" || bad "relaunch args" "$(cat "$HERDR_STUB_LOG")"
+sh "$PLUGIN/scripts/board" get lane-a | grep -q 'MODEL: opus, needs design' && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'RELAUNCH: w1:p5 -> w1:p9, needs design' && ok "--relaunch: [MODEL] and [RELAUNCH] filed" || bad "relaunch filing" "$(sh "$PLUGIN/scripts/board" get lane-a | tail -4)"
+dw --relaunch lane-a --model sonnet --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--keep-tier' && ! grep -q 'pane close' "$HERDR_STUB_LOG" && ok "--relaunch downgrade without --keep-tier: refused, nothing closed" || bad "relaunch no reason" "rc=$RC err=$ERR"
+dw --relaunch lane-a --model sonnet --keep-tier "opus not needed" --no-gauge
+[ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a | grep -q 'TIER-KEPT: model=sonnet brief_tier=ungauged, opus not needed' && ok "--relaunch downgrade with --keep-tier: [TIER-KEPT: model=sonnet brief_tier=ungauged, <why>] filed" || bad "relaunch keep" "rc=$RC err=$ERR"
+HERDR_STUB_CWD=/nonexistent dw --relaunch lane-a --model opus --upgrade-reason x --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'lane tree' && ! grep -q 'pane close' "$HERDR_STUB_LOG" && ok "--relaunch with the lane tree missing: refused" || bad "relaunch no tree" "rc=$RC err=$ERR"
+# Target guard (review I2): never close a pane that is not this lane's.
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"other-x: other-todo"}]}}' dw --relaunch lane-a --todo lane-a --model opus --upgrade-reason x --no-gauge
+[ $RC -eq 2 ] && ! grep -q 'pane close' "$HERDR_STUB_LOG" && ok "--relaunch R1: pane labelled for another lane is refused, nothing closed" || bad "relaunch R1" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+HERDR_PANE_ID=w1:p5 dw --relaunch lane-a --model opus --upgrade-reason x --no-gauge
+[ $RC -eq 2 ] && ! grep -q 'pane close' "$HERDR_STUB_LOG" && ok "--relaunch R2: the caller's own pane is refused, nothing closed" || bad "relaunch R2" "rc=$RC err=$ERR"
+# Reap before split (review I3): a failed split leaves a board record and the exact re-dispatch.
+HERDR_STUB_SPLIT_FAIL=1 dw --relaunch lane-a --model opus --upgrade-reason "split probe" --no-gauge
+trail=$(sh "$PLUGIN/scripts/board" get lane-a)
+if [ $RC -ne 0 ] && printf '%s' "$trail" | grep -q 'RELAUNCH: w1:p5 reaped, split probe' && printf '%s' "$trail" | grep -q 'RELAUNCH-FAILED' && printf '%s' "$ERR" | grep -q 'dispatch-worker --name lane-a --todo lane-a'; then ok "--relaunch R3: failed split after the reap files the reap and the failure, names the re-dispatch"; else bad "relaunch R3" "rc=$RC err=$ERR trail=$(printf '%s' "$trail" | tail -4)"; fi
+# Review I2-r2: a start failure after the reap closes the new split FIRST, and
+# the RELAUNCH-FAILED record carries the real close outcome; a stray pane is
+# named with "close it by hand" before the re-dispatch.
+HERDR_STUB_START=bad dw --relaunch lane-a --model opus --upgrade-reason "close ok probe" --no-gauge
+rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
+[ $RC -eq 1 ] && printf '%s' "$rf" | grep -q 'agent start failed on pane w1:p9; pane closed' && printf '%s' "$rf" | grep -q 're-dispatch: dispatch-worker --name lane-a' && ok "--relaunch + start failure: the split is closed before RELAUNCH-FAILED, which says so (review I2-r2)" || bad "relaunch bad closed" "rc=$RC err=$ERR rf=$rf"
+HERDR_STUB_CLOSE_FAIL=w1:p9 HERDR_STUB_START=bad dw --relaunch lane-a --model opus --upgrade-reason "close fail probe" --no-gauge
+rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
+if [ $RC -eq 1 ] && [ "$(grep -c '^pane close w1:p5' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rf" | grep -q 'pane w1:p9 NOT closed' && printf '%s' "$rf" | grep -q 'close pane w1:p9 by hand' && printf '%s' "$ERR" | grep -q 'close pane w1:p9 by hand' && ! printf '%s' "$ERR" | grep -q 'no live agent'; then ok "--relaunch + start failure + failed close: RELAUNCH-FAILED names the stray pane, close it by hand, then re-dispatch (review I2-r2)"; else bad "relaunch bad close fail" "rc=$RC err=$ERR rf=$rf log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_CLOSE_FAIL=w1:p9 HERDR_STUB_START=timeout-once dw --relaunch lane-a --model opus --upgrade-reason "timeout close fail probe" --no-gauge
+rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
+if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$ERR" | grep -q 'NOT retrying' && printf '%s' "$rf" | grep -q 'timed out on pane w1:p9' && printf '%s' "$rf" | grep -q 'close pane w1:p9 by hand' && printf '%s' "$rf" | grep -q 're-dispatch: dispatch-worker --name lane-a'; then ok "--relaunch + start timeout + failed close: no retry, RELAUNCH-FAILED filed with the stray pane and the re-dispatch (review I2-r2)"; else bad "relaunch timeout close fail" "rc=$RC err=$ERR rf=$rf"; fi
+# Review F4 (bounce 1): --relaunch + a live agent in the new split. The pane is
+# left alone, so RELAUNCH-FAILED must not tell the orchestrator to close it.
+HERDR_STUB_PANE_FRAME="$(printf '╭───╮\n│ ✻ Welcome to Claude Code │\n> \n  ? for shortcuts')" HERDR_STUB_START=timeout dw --relaunch lane-a --model opus --upgrade-reason "live agent probe" --no-gauge
+rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
+if [ $RC -eq 1 ] && ! grep -q '^pane close w1:p9' "$HERDR_STUB_LOG" && printf '%s' "$rf" | grep -qF 'agent visible in pane w1:p9, NOT closed: read it (herdr pane read w1:p9 --source visible), do NOT re-dispatch while it runs this lane' && ! printf '%s' "$rf" | grep -q 'close pane w1:p9' && ! printf '%s' "$ERR" | grep -q 'close pane w1:p9 by hand'; then ok "--relaunch + live agent: RELAUNCH-FAILED says read the pane, no close order (review F4)"; else bad "relaunch live agent" "rc=$RC err=$ERR rf=$rf log=$(cat "$HERDR_STUB_LOG")"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a verified >/dev/null 2>&1
+dw --relaunch lane-a --model opus --upgrade-reason x --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'is verified' && ! grep -q 'pane close' "$HERDR_STUB_LOG" && ok "--relaunch on a verified todo: refused, nothing closed" || bad "relaunch verified" "rc=$RC err=$ERR"
+unset HERDR_STUB_CWD HERDR_STUB_PANES
+
+echo "--- --replacer [--bounce N] (marketplace#11) ---------------------------"
+bd() { sh "$PLUGIN/scripts/board" "$@" >/dev/null 2>&1; }
+RLANE="$TMP/rlane"; git init -q -b main "$RLANE"
+git -C "$RLANE" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "wip: predecessor's work"
+RTIP=$(git -C "$RLANE" rev-parse --short HEAD)
+BCMD="env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $PLUGIN/scripts/board"
+bd create lane-r --title "lane r" --body-file "$TMP/brief.md"
+printf '**[BOUNCE 1/3]**\nDIGEST\n- tip: aaa1111\n\nRULING: fix F1.\n' | bd comment lane-r --stdin
+printf '**[BOUNCE 2/3]**\nDIGEST\n- tip: bbb2222\n\nRULING: fix F2 "as listed".\n' | bd comment lane-r --stdin
+bd comment lane-r "**[BOUNCE 2/3 FIXES]** F2 fixed, 9 passed"
+bd create lane-q --title "lane q" --body-file "$TMP/brief.md"
+startline() { grep '^agent start' "$HERDR_STUB_LOG"; }
+dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q 'herdr-replacer' && printf '%s' "$S" | grep -qF "REPLACER for todo lane-r, bounce 2/3" && printf '%s' "$S" | grep -qF "$BCMD get lane-r" && printf '%s' "$S" | grep -qF "tip $RTIP" && printf '%s' "$S" | grep -q 'ONLY its FIXES' && ! printf '%s' "$S" | grep -q 'you own todo'; then ok "--replacer: pointer names herdr-replacer, the exact board command, the tip SHA and the round"; else bad "replacer pointer" "rc=$RC err=$ERR start=$S"; fi
+printf '%s' "$OUT" | jq -e --arg t "$RTIP" '.replacer == true and .tip == $t and .bounce == 2' >/dev/null && ok "--replacer: JSON reports replacer, tip, bounce (auto-detected 2 from [BOUNCE 2/3], the FIXES milestone ignored)" || bad "replacer json" "out=$OUT"
+# O6a: the replacer pointer used to carry the board command 3x (~1070 bytes,
+# lore 565); one copy keeps the typed line inside the tty's 1024-byte limit.
+[ "$(printf '%s' "$S" | grep -oF "$BCMD" | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$OUT" | jq -e '.launch_bytes <= 900 and .pointer_filed == false' >/dev/null && ok "--replacer pointer: board command once, launch line within the 900-byte budget ($(printf '%s' "$OUT" | jq -r .launch_bytes) bytes)" || bad "replacer budget" "out=$OUT start=$S"
+DISPATCH_LAUNCH_MAX=700 dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions
+S=$(startline)
+trail=$(sh "$PLUGIN/scripts/board" get lane-r)
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.pointer_filed == true and .bounce == 2' >/dev/null && printf '%s' "$S" | grep -q 'herdr-replacer' && printf '%s' "$S" | grep -qF 'bounce 2/3' && printf '%s' "$trail" | grep -F '**[POINTER]** you are the REPLACER for todo lane-r, bounce 2/3' | grep -q 'ONLY its FIXES' && [ "$(sh "$PLUGIN/scripts/tier-gauge" --todo lane-r --round-only 2>/dev/null)" = 2 ]; then ok "--replacer over budget: short pointer keeps herdr-replacer + round, [POINTER] filed, tier-gauge round still 2"; else bad "replacer over budget" "rc=$RC out=$OUT err=$ERR start=$S"; fi
+dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --bounce 3 --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -qF 'bounce 3/3' && printf '%s' "$OUT" | jq -e '.bounce == 3' >/dev/null && ok "--bounce N overrides the detected round" || bad "replacer --bounce" "rc=$RC out=$OUT start=$S"
+dw --name lane-q --todo lane-q --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q 'REPLACER for todo lane-q:' && ! printf '%s' "$S" | grep -qi 'bounce' && printf '%s' "$OUT" | jq -e '.replacer == true and .bounce == null' >/dev/null; then ok "--replacer, no [BOUNCE r/3] on the todo: the bounce clause is omitted, bounce=null"; else bad "replacer no bounce" "rc=$RC out=$OUT start=$S"; fi
+dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --prompt "do it" --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--prompt' && [ ! -s "$HERDR_STUB_LOG" ] && ok "--replacer with --prompt: refused (exit 2) before any herdr call" || bad "replacer+prompt" "rc=$RC err=$ERR"
+dw --name lane-r --cwd "$RLANE" --replacer --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--todo' && [ ! -s "$HERDR_STUB_LOG" ] && ok "--replacer without --todo: refused (exit 2) before any herdr call" || bad "replacer no todo" "rc=$RC err=$ERR"
+dw --name lane-r --todo lane-r --replacer --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--cwd' && [ ! -s "$HERDR_STUB_LOG" ] && ok "--replacer without --cwd: refused (exit 2)" || bad "replacer no cwd" "rc=$RC err=$ERR"
+dw --name lane-r --todo lane-r --cwd "$TMP/nowhere" --replacer --no-gauge
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'git' && [ ! -s "$HERDR_STUB_LOG" ] && ok "--replacer on a --cwd that is no git tree: refused (exit 2), no tip to name" || bad "replacer no git" "rc=$RC err=$ERR"
+JEV_STUB_ANSWERS="$(stub "$ANS_HARD")" dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --keep-tier "precise fix list" -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.replacer == true and (.gauge | test("source=bounce"))' >/dev/null && sh "$PLUGIN/scripts/board" get lane-r | grep -q 'TIER-KEPT: model=sonnet brief_tier=hard, precise fix list'; then ok "--replacer + gauge + --keep-tier: gauged on the bounce, [TIER-KEPT] filed"; else bad "replacer keep-tier" "rc=$RC out=$OUT err=$ERR"; fi
+# marketplace#15: a bounce DIGEST (tier ordinary) on a high-risk surface stops
+# the dispatch below the top tier, exactly like a hard brief.
+riskb() { printf '{"tier-gauge":{"tier":{"choice":"ordinary","confidence":0.3},"risky":{"noul":%s},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}' "$1"; }
+JEV_STUB_ANSWERS="$(stub "$(riskb 0.93)")" dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer -- --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF 'tier-gauge advises an upgrade below the top tier' && printf '%s' "$ERR" | grep -qF 'risky=0.93 requested=default verdict=warn source=bounce upgrade=advised' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && ok "#15 replacer on a bounce, risky 0.93, sonnet: stopped (exit 2) before any pane" || bad "#15 bounce stop" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+JEV_STUB_ANSWERS="$(stub "$(riskb 0.93)")" dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --keep-tier "fix list is exact" -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-r | grep -qF '[TIER-KEPT: model=sonnet brief_tier=ordinary, fix list is exact]' && ok "#15 same with --keep-tier: dispatched, [TIER-KEPT: model=sonnet brief_tier=ordinary, fix list is exact] filed" || bad "#15 bounce keep" "rc=$RC err=$ERR"
+JEV_STUB_ANSWERS="$(stub "$(riskb 0.93)")" dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --model opus --upgrade-reason "key storage surface" -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! printf '%s' "$OUT" | jq -e '.gauge | test("upgrade=advised")' >/dev/null && ok "#15 same on opus with --upgrade-reason: no stop" || bad "#15 bounce opus" "rc=$RC out=$OUT err=$ERR"
+JEV_STUB_ANSWERS="$(stub "$(riskb 0.54)")" dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! printf '%s' "$OUT" | jq -e '.gauge | test("upgrade=advised")' >/dev/null && ok "#15 bounce, risky 0.54 (below 0.7): dispatched unchanged" || bad "#15 bounce low" "rc=$RC err=$ERR"
+JEV_STUB_ANSWERS="$(stub "$(riskb 0.93)")" dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.gauge | test("source=body") and (test("upgrade=advised") | not)' >/dev/null && ok "#15 fresh brief (no bounce), risky 0.93: dispatched unchanged" || bad "#15 fresh risky" "rc=$RC out=$OUT err=$ERR"
+HERDR_STUB_TRUST=1 dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge --accept-trust --model opus --upgrade-reason "approach was wrong twice" -- --permission-mode bypassPermissions
+S=$(startline)
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.replacer == true and .model == "opus" and .trust == "accepted"' >/dev/null && printf '%s' "$S" | grep -q -- '--model opus' && printf '%s' "$S" | grep -q 'herdr-replacer' && sh "$PLUGIN/scripts/board" get lane-r | grep -q 'MODEL: opus, approach was wrong twice'; then ok "--replacer + --model + --upgrade-reason + --accept-trust: all still apply"; else bad "replacer flags" "rc=$RC out=$OUT err=$ERR"; fi
+dw --name lane-a --todo lane-q --no-gauge -- --permission-mode bypassPermissions
+printf '%s' "$OUT" | jq -e '.replacer == false and .tip == "" and .bounce == null' >/dev/null && ok "fresh dispatch: replacer=false, tip empty, bounce=null" || bad "fresh json" "out=$OUT"
+
+echo "--- one bounce parser, shared with tier-gauge (review I4 m4 m6) ---------"
+TGS="$PLUGIN/scripts/tier-gauge"
+RNAME=$(sed -n 's/^name: *//p' "$SKILLS/herdr-replacer/SKILL.md" | head -1)
+# D1: a body that quotes a trail (its own ## Comments and a bounce) and no
+# real bounce comment: once with one ordinary comment, once with none.
+printf 'Brief.\n\n## Comments\n\n### 2026-01-01T00:00:00Z\n\n**[BOUNCE 9/3]**\nDIGEST\n- quoted from another lane\n' >"$TMP/quote.md"
+bd create lane-d1 --title "d1" --body-file "$TMP/quote.md"
+bd comment lane-d1 "**[ORIENT DONE]** started"
+bd create lane-d1z --title "d1z" --body-file "$TMP/quote.md"
+for l in lane-d1 lane-d1z; do
+  dw --name "$l" --todo "$l" --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+  S=$(startline)
+  [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == null' >/dev/null && ! printf '%s' "$S" | grep -qi 'bounce' && ok "D1 $l: a bounce quoted in the body is no bounce (pointer has no round)" || bad "D1 $l" "rc=$RC out=$OUT start=$S"
+done
+# D2: a real [BOUNCE 1/3], then a prose comment naming another lane's 3/3.
+bd create lane-d2 --title "d2" --body-file "$TMP/brief.md"
+printf '**[BOUNCE 1/3]**\nDIGEST\n- fix F1\n' | bd comment lane-d2 --stdin
+bd comment lane-d2 "note: unlike the [BOUNCE 3/3] on lane-x, this one is small"
+dw --name lane-d2 --todo lane-d2 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == 1' >/dev/null && printf '%s' "$S" | grep -qF 'bounce 1/3' && ! printf '%s' "$S" | grep -qF '3/3' && ok "D2: a prose mention of [BOUNCE 3/3] is not a bounce; the round is 1" || bad "D2" "rc=$RC out=$OUT start=$S"
+# Round 4: the ESCALATION comment, never 4/3.
+bd create lane-e4 --title "e4" --body-file "$TMP/brief.md"
+printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-e4 --stdin
+printf '**[BOUNCE 4 / ESCALATION]**\nDIGEST\n- tier-up\n' | bd comment lane-e4 --stdin
+dw --name lane-e4 --todo lane-e4 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == 4' >/dev/null && printf '%s' "$S" | grep -qF '[BOUNCE 4 / ESCALATION]' && ! printf '%s' "$S" | grep -qF '4/3' && ok "round 4: the pointer names the [BOUNCE 4 / ESCALATION] comment, never 4/3" || bad "escalation" "rc=$RC out=$OUT start=$S"
+# Parity: dispatch-worker's round is tier-gauge's round, same todo.
+for l in lane-r lane-d1 lane-d1z lane-d2 lane-e4; do
+  tg=$(sh "$TGS" --todo "$l" --round-only 2>/dev/null); tgrc=$?
+  dw --name "$l" --todo "$l" --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+  b=$(printf '%s' "$OUT" | jq -r '.bounce // ""')
+  [ $tgrc -eq 0 ] && [ "$tg" = "$b" ] && ok "parity $l: tier-gauge --round-only '${tg}' == dispatch-worker bounce '${b}'" || bad "parity $l" "tier-gauge rc=$tgrc '$tg' vs dispatch '$b'"
+done
+# m4: --bounce takes 1-3 only.
+for n in 0 4 007 02; do
+  dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --bounce "$n" --no-gauge -- --permission-mode bypassPermissions
+  [ $RC -eq 2 ] && [ ! -s "$HERDR_STUB_LOG" ] && ok "--bounce $n: refused (exit 2), rounds are 1-3" || bad "bounce $n" "rc=$RC err=$ERR"
+done
+# m6: the exact skill phrase, the name read from the replacer skill itself.
+dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ -n "$RNAME" ] && printf '%s' "$S" | grep -qF "replacer skill ($RNAME)" && ! printf '%s' "$S" | grep -q 'herdr-worker skill' && ok "pointer says 'replacer skill ($RNAME)' (name from skills/replacer/SKILL.md) and never 'herdr-worker skill'" || bad "skill phrase" "name=$RNAME start=$S"
+
+echo "--- round 2: last bounce wins, a bad round warns (m-f m-g m-h) ---------"
+# m-h: a later [BOUNCE 1/3] after a [BOUNCE 2/3] is the round (LAST, not
+# highest), from both surfaces.
+bd create lane-h --title "h" --body-file "$TMP/brief.md"
+printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-h --stdin
+printf '**[BOUNCE 1/3]**\nDIGEST\n- restarted at round 1\n' | bd comment lane-h --stdin
+tg=$(sh "$TGS" --todo lane-h --round-only 2>/dev/null)
+dw --name lane-h --todo lane-h --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+S=$(startline)
+[ "$tg" = 1 ] && [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == 1' >/dev/null && printf '%s' "$S" | grep -qF 'bounce 1/3' && ok "m-h: [BOUNCE 2/3] then [BOUNCE 1/3]: round 1 from tier-gauge --round-only and from --replacer (last, not highest)" || bad "m-h last bounce" "tg=$tg rc=$RC out=$OUT start=$S"
+# m-g: a detected round outside 1-4 warns and is omitted.
+for r in 0 5; do
+  bd create "lane-g$r" --title "g$r" --body-file "$TMP/brief.md"
+  printf '**[BOUNCE %s/3]**\nDIGEST\n- odd round\n' "$r" | bd comment "lane-g$r" --stdin
+  dw --name "lane-g$r" --todo "lane-g$r" --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+  S=$(startline)
+  [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == null' >/dev/null && ! printf '%s' "$S" | grep -qi 'bounce' && printf '%s' "$ERR" | grep -q "round '$r'" && ok "m-g: a detected [BOUNCE $r/3] is outside 1-4: warned, the pointer has no round" || bad "m-g round $r" "rc=$RC out=$OUT err=$ERR start=$S"
+done
+# m-f: tier-gauge --round-only failing (an empty-body todo exits 2) warns.
+: >"$TMP/empty.md"
+bd create lane-f --title "f" --body-file "$TMP/empty.md"
+printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-f --stdin
+sh "$TGS" --todo lane-f --round-only >/dev/null 2>&1; tgrc=$?
+dw --name lane-f --todo lane-f --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+[ $tgrc -ne 0 ] && [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == null' >/dev/null && printf '%s' "$ERR" | grep -q "round-only exited $tgrc" && ok "m-f: tier-gauge --round-only exiting $tgrc warns (the pointer omits the round; pass --bounce N)" || bad "m-f gauge failure" "tgrc=$tgrc rc=$RC out=$OUT err=$ERR"
+echo
+echo "dispatch-worker: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1

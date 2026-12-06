@@ -1,0 +1,81 @@
+#!/bin/bash
+# build-slot.test.sh: scripts/build-slot's lock and the --worker-check mode of
+# the L7 amendment proposal (0.1.11). A stub `cargo` on PATH records its argv;
+# no real compile, no network.
+#
+# Run: bash plugins/herdr-agent-org/tests/gate/build-slot.test.sh
+# BS_SH=dash (or bash) runs build-slot under that shell instead of sh.
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PLUGIN=$(cd "$HERE/../.." && pwd)
+BS="$PLUGIN/scripts/build-slot"
+BS_SH=${BS_SH:-sh}
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+export BUILD_SLOT_LOCK="$TMP/lock" BUILD_SLOT_MARKERS="$TMP/markers"
+mkdir -p "$BUILD_SLOT_MARKERS" "$TMP/bin"
+cat >"$TMP/bin/cargo" <<'EOF'
+#!/bin/sh
+echo "cargo $*" >>"$CARGO_LOG"
+[ -d "$BUILD_SLOT_LOCK" ] && echo "lock-held" >>"$CARGO_LOG"
+exit "${CARGO_RC:-0}"
+EOF
+chmod +x "$TMP/bin/cargo"
+export PATH="$TMP/bin:$PATH" CARGO_LOG="$TMP/cargo.log"
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n     %s\n' "$1" "$2"; }
+bs() { : >"$CARGO_LOG"; OUT=$($BS_SH "$BS" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
+
+echo "--- build-slot (gate path unchanged) ------------------------------------"
+bs cargo clippy --all-targets -- -D warnings
+[ $RC -eq 0 ] && grep -q '^cargo clippy --all-targets -- -D warnings$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && [ ! -e "$BUILD_SLOT_LOCK" ] && ok "gate run: command ran under the lock, lock released" || bad "gate run" "rc=$RC err=$ERR log=$(cat "$CARGO_LOG")"
+CARGO_RC=7 bs cargo test
+[ $RC -eq 7 ] && ok "gate run: the command's exit code is build-slot's" || bad "gate rc" "rc=$RC"
+bs cargo nextest run
+[ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && ok "nextest still refused" || bad "nextest" "rc=$RC"
+
+echo "--- --worker-check (L7 amendment proposal) ------------------------------"
+bs --worker-check --lane i55-x cargo check --all-targets
+[ $RC -eq 0 ] && grep -q '^cargo check --all-targets$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && [ -s "$BUILD_SLOT_MARKERS/skylence-build-worker-i55-x-r1" ] && ok "cargo check: ran under the shared lock, round-1 marker written" || bad "worker check" "rc=$RC err=$ERR"
+bs --worker-check --lane i55-x cargo clippy --all-targets -- -D warnings
+[ $RC -eq 3 ] && [ ! -s "$CARGO_LOG" ] && printf '%s' "$ERR" | grep -q 'already ran its one' && ok "second check, same lane and round: refused (exit 3), nothing ran" || bad "once" "rc=$RC err=$ERR"
+bs --worker-check --lane i55-x --round 2 cargo clippy --all-targets -- -D warnings
+[ $RC -eq 0 ] && grep -q '^cargo clippy' "$CARGO_LOG" && ok "a bounce round (--round 2) gets its own one check" || bad "round 2" "rc=$RC err=$ERR"
+for cmd in "cargo test" "cargo build" "cargo run" "cargo check --all-targets test" "make check"; do
+  # shellcheck disable=SC2086
+  bs --worker-check --lane i56-y $cmd
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && [ ! -e "$BUILD_SLOT_MARKERS/skylence-build-worker-i56-y-r1" ] && ok "refused (exit 2, no marker spent): $cmd" || bad "refuse $cmd" "rc=$RC err=$ERR"
+done
+bs --worker-check cargo check
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--lane' && ok "--worker-check without --lane: refused" || bad "no lane" "rc=$RC err=$ERR"
+mkdir "$BUILD_SLOT_LOCK"; sleep 300 & held=$!; echo "$held" >"$BUILD_SLOT_LOCK/pid"
+( $BS_SH "$BS" --worker-check --lane i57-z cargo check >/dev/null 2>"$TMP/wait.err" ) & w=$!
+sleep 1
+waiting=0; grep -q 'waiting for' "$TMP/wait.err" && waiting=1
+nomark=0; [ ! -e "$BUILD_SLOT_MARKERS/skylence-build-worker-i57-z-r1" ] && nomark=1
+kill "$held" 2>/dev/null; wait "$held" 2>/dev/null
+wait "$w"; RC=$?
+[ "$waiting" = 1 ] && [ "$nomark" = 1 ] && [ $RC -eq 0 ] && [ -e "$BUILD_SLOT_MARKERS/skylence-build-worker-i57-z-r1" ] && ok "a held slot: the worker check waits on the same lock, spends its marker only once it holds it" || bad "serialize" "waiting=$waiting nomark=$nomark rc=$RC err=$(cat "$TMP/wait.err")"
+# Review M4: two checks for the same lane and round queue on a held slot
+# together; only the first to hold the lock runs, the other is refused. The
+# holder releases the NORMAL way (its EXIT trap removes the lock dir, emulated
+# here) and stays alive: a SIGKILLed holder sends both waiters through the
+# dead-owner reclaim, a pre-existing race where one can rm -rf the other's
+# fresh lock (CI ubuntu and macos, 2026-11-30), filed separately.
+: >"$CARGO_LOG"
+mkdir "$BUILD_SLOT_LOCK"; sleep 300 & held=$!; echo "$held" >"$BUILD_SLOT_LOCK/pid"
+( $BS_SH "$BS" --worker-check --lane i58-c cargo check >/dev/null 2>"$TMP/c1.err" ) & c1=$!
+( $BS_SH "$BS" --worker-check --lane i58-c cargo check >/dev/null 2>"$TMP/c2.err" ) & c2=$!
+sleep 1
+rm -rf "$BUILD_SLOT_LOCK"; sleep 1; kill "$held" 2>/dev/null; wait "$held" 2>/dev/null
+wait "$c1"; r1=$?; wait "$c2"; r2=$?
+runs=$(grep -c '^cargo check' "$CARGO_LOG")
+{ [ "$r1$r2" = 03 ] || [ "$r1$r2" = 30 ]; } && [ "$runs" = 1 ] && grep -q 'while this call waited' "$TMP/c1.err" "$TMP/c2.err" && ok "two concurrent checks, same lane and round: one runs, the other is refused after the wait (exit 3)" || bad "concurrent" "r1=$r1 r2=$r2 runs=$runs err=$(cat "$TMP/c1.err" "$TMP/c2.err")"
+
+echo
+echo "build-slot: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1

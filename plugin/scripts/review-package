@@ -1,0 +1,201 @@
+#!/bin/sh
+# review-package: write the L10 review package to one file, so the diff never
+# transits the orchestrator's context (marketplace#13).
+#
+# Usage:
+#   review-package --slug S --cwd TREE --base B --head H [--out PATH] [--force]              (whole PR)
+#   review-package --slug S --cwd TREE --from F --to T [--base B] [--round N] [--out PATH] [--force]    (delta)
+#
+# Whole PR (round 1, templates/reviewer-brief.md): `git log --oneline B..H`,
+# `git diff --stat B...H`, `git diff -U10 B...H` into /tmp/<slug>_review.diff.
+# THREE dots on both diffs, from the merge base, so a main that moved on never
+# pulls another merged PR's files into the review; two dots on the log.
+# Delta (round 2+, templates/reviewer-delta-brief.md): the same three parts
+# with TWO dots throughout (F..T: the previous round's tip to the fix tip, not
+# the merge base) into /tmp/<slug>_review<N>.diff, N = --round (default 2), so
+# each round's package survives the next. F must be an ancestor of T: after a
+# rebase F..T would drag in whatever the rebase brought, so it is refused
+# (exit 2); compare with `git range-diff`, or re-review the whole PR.
+# --out PATH overrides the file; its directory must exist. An existing
+# package is never replaced silently: refused (exit 2) unless --force.
+# Each part is headed by a `# <command>` line.
+# MERGES IN A DELTA (0.1.11, peer orch-bench-m3 inbox 2026-11-30 lesson 3):
+# when F..T contains merge commits on its first-parent chain, a two-dot diff
+# drags the merged history in. The package then says so in a
+# `# MERGES IN RANGE` header line and lists and diffs the branch's own
+# first-parent non-merge commits (each shown alone,
+# `git log --first-parent --no-merges -p`). Each merge is then CLASSIFIED
+# (review I1) against the base, --base B (default origin/main):
+#   - its second parent is an ancestor of the base (main merged in): the
+#     commits it brought (`git log --oneline M^1..M^2`) are LISTED and
+#     excluded from the diff;
+#   - otherwise (a same-branch co-worker's commits from a plain `git pull`,
+#     or a base that does not resolve): those commits are INCLUDED, listed and
+#     diffed (`git log -p --diff-merges=remerge M^1..M^2`, `--cc` on a git
+#     without remerge), never dropped: a merge on the co-worker's side shows
+#     its resolution edits too (review I1-r2).
+# Every merge then follows with its `git show --remerge-diff` (the
+# conflict-resolution edits it made, which a no-merges walk would hide).
+# COVERAGE NET: a path in `git diff --name-only F..T` with no diff in the
+# package is named in the header, as excluded with a base merge (by design)
+# or as `# WARNING UNCOVERED PATHS` (also warned on stderr; exit stays 0).
+# A merge-free range is packaged exactly as before.
+# Refuses (exit 3, nothing written) when the tree's HEAD is not --head / --to:
+# a package of a ref the tree has moved off reviews code nobody will merge.
+# Prints `<path> <n> lines`. Exit 2 on usage errors and unresolvable refs.
+set -u
+
+SLUG=""; CWD=""; BASE=""; HEAD_REF=""; FROM=""; TO=""; OUTP=""; ROUND=""; FORCE=0; BASE_GIVEN=0
+
+usage() {
+  awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0" >&2
+  exit 2
+}
+die2() { echo "review-package: $*" >&2; exit 2; }
+need() { [ "$1" -ge 2 ] || die2 "$2 needs a value"; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --slug) need "$#" "$1"; SLUG=$2; shift 2 ;;
+    --cwd) need "$#" "$1"; CWD=$2; shift 2 ;;
+    --base) need "$#" "$1"; BASE=$2; BASE_GIVEN=1; shift 2 ;;
+    --head) need "$#" "$1"; HEAD_REF=$2; shift 2 ;;
+    --from) need "$#" "$1"; FROM=$2; shift 2 ;;
+    --to) need "$#" "$1"; TO=$2; shift 2 ;;
+    --out) need "$#" "$1"; OUTP=$2; shift 2 ;;
+    --round) need "$#" "$1"; ROUND=$2; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    -h|--help) usage ;;
+    *) echo "review-package: unknown arg $1" >&2; usage ;;
+  esac
+done
+
+[ -n "$SLUG" ] || die2 "--slug required"
+printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names /tmp/<slug>_review.diff)"
+[ -n "$CWD" ] || die2 "--cwd required"
+[ "$(git -C "$CWD" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || die2 "--cwd '$CWD' is not a git working tree"
+
+if [ -n "$HEAD_REF" ] && [ -n "$FROM$TO" ]; then
+  die2 "pass one range: --base/--head (whole PR) or --from/--to (delta), not both"
+elif [ -n "$BASE" ] && [ -n "$HEAD_REF" ]; then
+  [ -z "$ROUND" ] || die2 "--round names a delta package (round 2 or later); a whole-PR package is round 1"
+  A=$BASE; B=$HEAD_REF; DIFFDOTS="..."; DEFAULT="/tmp/${SLUG}_review.diff"; KIND="whole PR"; TIPFLAG="--head"
+elif [ -n "$FROM" ] && [ -n "$TO" ]; then
+  ROUND=${ROUND:-2}
+  case "$ROUND" in [2-9]|[1-9][0-9]) ;; *) die2 "--round takes a round number of 2 or more (no leading zero), got '$ROUND'" ;; esac
+  A=$FROM; B=$TO; DIFFDOTS=".."; DEFAULT="/tmp/${SLUG}_review${ROUND}.diff"; KIND="delta round $ROUND"; TIPFLAG="--to"
+  # The base only classifies merges in the range (MERGES IN A DELTA, header).
+  BASE=${BASE:-origin/main}
+else
+  die2 "pass --base B --head H (whole PR) or --from F --to T [--base B] (delta)"
+fi
+OUTP=${OUTP:-$DEFAULT}
+[ ! -d "$OUTP" ] || die2 "--out $OUTP is a directory; name the package file (e.g. $OUTP/$(basename -- "$DEFAULT")). Nothing written."
+OUTDIR=$(dirname -- "$OUTP")
+[ -d "$OUTDIR" ] || die2 "the --out directory $OUTDIR does not exist; nothing written"
+
+A_SHA=$(git -C "$CWD" rev-parse -q --verify "$A^{commit}" 2>/dev/null) || die2 "cannot resolve $A"
+B_SHA=$(git -C "$CWD" rev-parse -q --verify "$B^{commit}" 2>/dev/null) || die2 "cannot resolve $B"
+HERE_SHA=$(git -C "$CWD" rev-parse HEAD 2>/dev/null) || die2 "$CWD has no commit"
+if [ "$HERE_SHA" != "$B_SHA" ]; then
+  echo "review-package: HEAD of $CWD is $HERE_SHA, not $TIPFLAG $B ($B_SHA); the tree moved off the reviewed tip. Nothing written." >&2
+  exit 3
+fi
+if [ "$DIFFDOTS" = ".." ] && ! git -C "$CWD" merge-base --is-ancestor "$A_SHA" "$B_SHA" 2>/dev/null; then
+  die2 "--from $A is not an ancestor of --to $B (rebased?): $A..$B would show whatever the rebase brought, not the fixes. Compare with git range-diff, or re-review the whole PR. Nothing written."
+fi
+if [ -e "$OUTP" ] && [ "$FORCE" -ne 1 ]; then
+  die2 "$OUTP exists (an earlier round's evidence?); pass --round N for a new round, --out PATH, or --force to replace it. Nothing written."
+fi
+
+TMPF="$OUTP.tmp.$$"
+trap 'rm -f "$TMPF" "$TMPF.net"' EXIT
+MERGES=""
+if [ "$DIFFDOTS" = ".." ]; then
+  MERGES=$(git -C "$CWD" rev-list --first-parent --merges "$A_SHA..$B_SHA" 2>/dev/null) || MERGES=""
+fi
+if [ -z "$MERGES" ]; then
+  (
+    printf '# review package %s (%s): %s %s%s%s, tip %s\n' "$SLUG" "$KIND" "$A_SHA" "$A" "$DIFFDOTS" "$B" "$B_SHA"
+    printf '# git log --oneline %s..%s\n' "$A" "$B"
+    git -C "$CWD" log --oneline "$A_SHA..$B_SHA" || exit 1
+    printf '\n# git diff --stat %s%s%s\n' "$A" "$DIFFDOTS" "$B"
+    git -C "$CWD" diff --stat "$A_SHA$DIFFDOTS$B_SHA" || exit 1
+    printf '\n# git diff -U10 %s%s%s\n' "$A" "$DIFFDOTS" "$B"
+    git -C "$CWD" diff -U10 "$A_SHA$DIFFDOTS$B_SHA" || exit 1
+  ) >"$TMPF" 2>/dev/null || { echo "review-package: git failed building the package (no merge base for a three-dot diff?); nothing written." >&2; exit 1; }
+else
+  NM=$(printf '%s\n' "$MERGES" | grep -c .)
+  BASE_SHA=$(git -C "$CWD" rev-parse -q --verify "$BASE^{commit}" 2>/dev/null) || BASE_SHA=""
+  if [ -z "$BASE_SHA" ] && [ "$BASE_GIVEN" -eq 1 ]; then die2 "cannot resolve --base $BASE"; fi
+  # Classify each merge (review I1): main-merged (excluded, listed) or not
+  # (included). An unresolved default base excludes nothing.
+  NMAIN=0; NOTHER=0; KINDS=""
+  for m in $MERGES; do
+    if [ -n "$BASE_SHA" ] && git -C "$CWD" merge-base --is-ancestor "$m^2" "$BASE_SHA" 2>/dev/null; then
+      KINDS="$KINDS $m:base"; NMAIN=$((NMAIN + 1))
+    else
+      KINDS="$KINDS $m:other"; NOTHER=$((NOTHER + 1))
+    fi
+  done
+  if [ -n "$BASE_SHA" ]; then BASE_TXT="base $BASE"; else BASE_TXT="base $BASE unresolved, so no merge counts as main's"; fi
+  (
+    printf '# review package %s (%s): %s %s%s%s, tip %s\n' "$SLUG" "$KIND" "$A_SHA" "$A" "$DIFFDOTS" "$B" "$B_SHA"
+    printf '# MERGES IN RANGE: %s merge commit(s) on the first-parent chain (%s): %s merged the base in, their commits are listed and EXCLUDED; %s did not (a co-worker pull, other history), their commits are listed and INCLUDED with -p, merges on that side with their remerge-diff. The branch'"'"'s own first-parent non-merge commits come first, each shown alone; each merge follows with its remerge-diff (conflict-resolution edits only).\n' "$NM" "$BASE_TXT" "$NMAIN" "$NOTHER"
+    printf '# git log --oneline --first-parent --no-merges %s..%s\n' "$A" "$B"
+    git -C "$CWD" log --oneline --first-parent --no-merges "$A_SHA..$B_SHA" || exit 1
+    printf '\n# git log --first-parent --no-merges --stat %s..%s\n' "$A" "$B"
+    git -C "$CWD" log --first-parent --no-merges --stat --format='%h %s' "$A_SHA..$B_SHA" || exit 1
+    printf '\n# git log --first-parent --no-merges -p -U10 %s..%s\n' "$A" "$B"
+    git -C "$CWD" log --first-parent --no-merges -p -U10 --format='commit %H%n%s' "$A_SHA..$B_SHA" || exit 1
+    for mk in $KINDS; do
+      m=${mk%%:*}
+      case "$mk" in
+        *:base)
+          printf '\n# MERGE %s brought in the base (%s): its commits, EXCLUDED from this package: git log --oneline %s^1..%s^2\n' "$m" "$BASE" "$m" "$m"
+          git -C "$CWD" log --oneline "$m^1..$m^2" || exit 1
+          ;;
+        *)
+          printf '\n# MERGE %s did NOT bring in the base (%s): its commits, INCLUDED: git log --oneline %s^1..%s^2\n' "$m" "$BASE_TXT" "$m" "$m"
+          git -C "$CWD" log --oneline "$m^1..$m^2" || exit 1
+          printf '\n# git log -p -U10 --diff-merges=remerge %s^1..%s^2 (merges on that side shown with their resolution edits)\n' "$m" "$m"
+          git -C "$CWD" log -p -U10 --diff-merges=remerge --format='commit %H%n%s' "$m^1..$m^2" 2>/dev/null \
+            || { printf '# (git too old for --diff-merges=remerge; combined diffs instead)\n'; git -C "$CWD" log -p -U10 --cc --format='commit %H%n%s' "$m^1..$m^2"; } || exit 1
+          ;;
+      esac
+      printf '\n# git show --remerge-diff %s (merge, its resolution edits)\n' "$m"
+      git -C "$CWD" show --remerge-diff --format='commit %H%n%s' "$m" 2>/dev/null \
+        || { printf '# (git too old for --remerge-diff; combined diff instead)\n'; git -C "$CWD" show --cc --format='commit %H%n%s' "$m"; } || exit 1
+    done
+  ) >"$TMPF" 2>/dev/null || { echo "review-package: git failed building the merge-aware delta package; nothing written." >&2; exit 1; }
+  echo "review-package: $NM merge commit(s) in $A..$B ($BASE_TXT): $NMAIN merged the base in (commits listed, excluded), $NOTHER did not (commits included with -p, merges on that side with their remerge-diff); each merge's remerge-diff follows (header line MERGES IN RANGE)." >&2
+  # COVERAGE NET (review I1-r2): every path in the two-dot F..T diff either
+  # has a diff in the package, or came in with a base merge (excluded by
+  # design, named), or is UNCOVERED: warned in the header and on stderr.
+  COVERED=$(sed -n -e 's/^diff --git ".*" "b\/\(.*\)"$/"\1"/p' -e 's/^diff --git a\/.* b\///p' -e 's/^diff --cc //p' -e 's/^diff --combined //p' "$TMPF" | sort -u)
+  BASEPATHS=""
+  for mk in $KINDS; do
+    case "$mk" in *:base) m=${mk%%:*}; BASEPATHS="$BASEPATHS
+$(git -C "$CWD" diff --name-only "$m^1" "$m" 2>/dev/null)" ;; esac
+  done
+  ALLPATHS=$(git -C "$CWD" diff --name-only "$A_SHA..$B_SHA" 2>/dev/null) || ALLPATHS=""
+  EXCL=""; UNCOV=""
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    printf '%s\n' "$COVERED" | grep -qxF -- "$p" && continue
+    if printf '%s\n' "$BASEPATHS" | grep -qxF -- "$p"; then EXCL="$EXCL $p"; else UNCOV="$UNCOV $p"; fi
+  done <<EOF
+$ALLPATHS
+EOF
+  if [ -n "$EXCL$UNCOV" ]; then
+    {
+      sed -n '1,2p' "$TMPF"
+      [ -z "$EXCL" ] || printf '# PATHS WITHOUT A DIFF HERE, excluded with a base merge (by design):%s\n' "$EXCL"
+      [ -n "$UNCOV" ] && printf '# WARNING UNCOVERED PATHS: changed in %s..%s but no diff in this package:%s (read them with git diff %s..%s -- <path>)\n' "$A" "$B" "$UNCOV" "$A" "$B"
+      sed '1,2d' "$TMPF"
+    } >"$TMPF.net" && mv -f "$TMPF.net" "$TMPF" || { echo "review-package: cannot assemble the coverage header; nothing written." >&2; exit 1; }
+  fi
+  [ -n "$UNCOV" ] && echo "review-package: WARNING: path(s) changed in $A..$B have no diff in the package:$UNCOV; read them with git diff $A..$B -- <path> (header line WARNING UNCOVERED PATHS)." >&2
+fi
+mv -f "$TMPF" "$OUTP" || { echo "review-package: cannot write $OUTP" >&2; exit 1; }
+printf '%s %s lines\n' "$OUTP" "$(wc -l <"$OUTP" | tr -d ' ')"

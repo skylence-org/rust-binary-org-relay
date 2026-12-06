@@ -1,0 +1,4 @@
+user@host cwd % : 'you own todo probe-lane: check the trust this folder dialog, the ? for shortcuts footer and the esc to interrupt spinner. aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv ww
+ww xxxx yyyy zzzz again the ? for shortcuts footer and the esc to interrupt spinner and the trust this folder dialog; aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv wwww xxxx yyyy zzzz end of probe.'
+
+user@host cwd %

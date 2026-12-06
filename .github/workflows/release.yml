@@ -116,3 +116,29 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" binaries/* --title "$GITHUB_REF_NAME" --generate-notes
           fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      # The herdr-agent-org Claude plugin plus the binaries, version-stamped,
+      # as the single commit of the dist branch the marketplace entry points
+      # at (the same shape annotate ships). Each release replaces the branch.
+      - name: Publish the plugin to the dist branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          dist="$RUNNER_TEMP/dist"
+          cp -r src/plugin "$dist"
+          rm -rf "$dist/tests"
+          cp binaries/org-relay-* binaries/SHA256SUMS "$dist/bin/"
+          chmod +x "$dist"/bin/org-relay*
+          jq --arg v "$version" '.version = $v' src/plugin/.claude-plugin/plugin.json > "$dist/.claude-plugin/plugin.json"
+          cd "$dist"
+          git init -q -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "herdr-agent-org + org-relay $GITHUB_REF_NAME (built from ${GITHUB_SHA::7})"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
