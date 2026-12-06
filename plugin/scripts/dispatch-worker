@@ -585,8 +585,9 @@ trap 'exit 130' INT TERM
 # where `claude` starts the typed text, each following row whose text (spaces
 # ignored: a wrap trims them) continues the typed text is echo, while an
 # interleaved row (Restored session) is skipped without ending the echo.
-# With no launch row in view, any row whose text lies inside the typed text
-# is treated as echo.
+# With no launch row in view, a row whose text lies inside the typed text is
+# treated as echo only when it is ABOVE the first TUI-shaped row (#31): that
+# row and every row below it are the TUI, whatever the pointer names.
 frame_seen() {
   fs_typed=$(printf 'claude %s %s' "$EXTRA_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
   printf '%s\n' "$1" | DW_TYPED=$fs_typed awk '
@@ -600,17 +601,25 @@ frame_seen() {
       if ((index(r, "Welcome to Claude Code") || r ~ /Claude Code v[0-9]/) && r ~ /^(│|╭|▐|▗|▘|▝|▛|▜|✻)/) return 1
       return 0
     }
-    BEGIN { t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0 }
-    {
-      c = $0; gsub(/[ \t\r]/, "", c)
-      if (c == "") next
-      j = index(c, "claude")
-      if (j && index(t, substr(c, j)) == 1) { pos = length(c) - j + 1; next }
-      if (pos >= 0 && pos < length(t) && index(substr(t, pos + 1), c) == 1) { pos += length(c); next }
-      if (pos < 0 && index(t, c)) next
-      if (shape($0)) { hit = 1; exit }
-    }
-    END { if (hit) print "agent" }'
+    BEGIN { t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0; n = 0 }
+    { L[++n] = $0 }
+    END {
+      # marketplace#31: with no launch row in view, a row inside the typed
+      # text is echo only ABOVE the first TUI-shaped row; that row and
+      # everything below it is the TUI, even when the pointer names its text.
+      first = n + 1
+      for (i = 1; i <= n; i++) if (shape(L[i])) { first = i; break }
+      for (i = 1; i <= n; i++) {
+        c = L[i]; gsub(/[ \t\r]/, "", c)
+        if (c == "") continue
+        j = index(c, "claude")
+        if (j && index(t, substr(c, j)) == 1) { pos = length(c) - j + 1; continue }
+        if (pos >= 0 && pos < length(t) && index(substr(t, pos + 1), c) == 1) { pos += length(c); continue }
+        if (pos < 0 && i < first && index(t, c)) continue
+        if (shape(L[i])) { hit = 1; break }
+      }
+      if (hit) print "agent"
+    }'
 }
 
 ATTEMPT=1

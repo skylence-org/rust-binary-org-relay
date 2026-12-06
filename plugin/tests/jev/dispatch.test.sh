@@ -308,12 +308,31 @@ for fx in frame-accept-edits-visible frame-accept-edits-recent frame-trust-no; d
   fl=$(lastc 'DISPATCH-FAILED')
   if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)' && printf '%s' "$fl" | grep -qF 'an agent is visible in pane w1:p9, NOT retried and NOT closed'; then ok "#29 real $fx: live agent, NOT retried, NOT closed"; else bad "#29 real $fx" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
 done
+# marketplace#31 (c): REAL default-mode ("⏸ manual mode on · ? for shortcuts")
+# and bypass footers, captured 2026-12-06 from herdr `pane read --source recent`
+# on Claude Code v2.1.337 in a 176-column split, started by a real
+# `herdr agent start` (launch row `claude ... '<pointer>'`, no `:` prefix)
+# whose pointer names both footer phrases. Host, cwd and plan redacted.
+PREAL="reply with exactly: ok (this probe names the ? for shortcuts footer and the esc to interrupt spinner)"
+for pair in frame-default-mode-176:default frame-bypass-176:bypassPermissions; do
+  fx=${pair%%:*}; mode=${pair##*:}
+  HERDR_STUB_PANE_FRAME="$(cat "$FX/$fx.txt")" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$PREAL" -- --permission-mode "$mode"
+  fl=$(lastc 'DISPATCH-FAILED')
+  if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)'; then ok "#31 real $fx: live agent under a real launch row naming the footer, NOT retried, NOT closed"; else bad "#31 real $fx" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
+done
 # The echo ends where the typed text ends: a REAL default-mode footer below it
 # still counts even when the pointer names the same phrase (a substring-only
 # echo test would drop it and retry over a live agent).
 HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort medium 'you own todo lane-a: check the ? for" " shortcuts footer and the esc to interrupt spinner'" '' '─────' '❯ ' '─────' '  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
 fl=$(lastc 'DISPATCH-FAILED')
 if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)'; then ok "#29 real footer below an echo naming the same phrase: live agent, NOT closed"; else bad "#29 footer after echo" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
+# marketplace#31 (a): the launch row has scrolled off, so no row starts the
+# echo; a real default-mode footer whose text lies inside a pointer that names
+# the same phrase must still read as a live agent, not be swallowed as echo
+# (only rows ABOVE the first TUI-shaped row may be echo).
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' '─────' '❯ ' '─────' '  ? for shortcuts')" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+fl=$(lastc 'DISPATCH-FAILED')
+if [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)'; then ok "#31 (a) no launch row in view, footer inside the pointer text: live agent, NOT closed"; else bad "#31 (a) scrolled-off launch row" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi
 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 [ $RC -eq 1 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && ok "deterministic start failure: no retry, the split pane is closed" || bad "start bad" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
