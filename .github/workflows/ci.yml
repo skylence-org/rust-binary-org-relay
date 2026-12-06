@@ -17,15 +17,15 @@ jobs:
         with:
           fetch-depth: 0
       # One version per build: a PR that changes what gets compiled in (src/,
-      # build.rs, skills/) must bump the crate version.
+      # build.rs, skills/, plugin/) must bump the crate version.
       - name: version bump when the build changes
         if: github.event_name == 'pull_request'
         run: |
           base="origin/${{ github.base_ref }}"
-          if ! git diff --quiet "$base" HEAD -- src build.rs skills; then
+          if ! git diff --quiet "$base" HEAD -- src build.rs skills plugin; then
             cv() { sed -n 's/^version = "\(.*\)"/\1/p' | head -1; }
             old=$(git show "$base:Cargo.toml" | cv); new=$(cv < Cargo.toml)
-            [ "$old" != "$new" ] || { echo "::error::src/, build.rs or skills/ changed but Cargo.toml still says $new"; exit 1; }
+            [ "$old" != "$new" ] || { echo "::error::src/, build.rs, skills/ or plugin/ changed but Cargo.toml still says $new"; exit 1; }
           fi
       - run: cargo test --locked
       - run: cargo build --release --locked

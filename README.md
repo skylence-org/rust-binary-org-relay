@@ -11,7 +11,7 @@ as of 1.0.
 moved here from `herdr-plugins/org-relay` in skylence-org/claudecode-jev-marketplace
 (history kept). The herdr plugin itself (`herdr-plugin.toml`, `relay-ctl`,
 `nudge-deliver`) stays in the marketplace and downloads the binary from this
-repo's GitHub releases. Every change to `src/`, `build.rs` or `skills/` bumps
+repo's GitHub releases. Every change to `src/`, `build.rs`, `skills/` or `plugin/` bumps
 the crate version (one version per build; CI enforces it on pull requests).
 
 **Skills (1.6.0+):** the herdr agent-org role skills live in
