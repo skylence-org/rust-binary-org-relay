@@ -5,7 +5,8 @@
 //! the relay they describe and need no install path. herdr-setup is NOT here:
 //! it installs this daemon, so it cannot be served by it.
 //!
-//! The entry `skills/list` returns must equal the file's own frontmatter:
+//! Each directory is named after its frontmatter `name`: hosts refuse a
+//! skill whose URI does not end in that name. The entry `skills/list` returns must equal the file's own frontmatter:
 //! hosts compare the two and refuse a mismatch.
 
 use std::sync::OnceLock;
@@ -20,13 +21,13 @@ pub struct EmbeddedSkill {
 /// Adding a skill = one directory under `skills/` plus one row here; the
 /// drift test fails if the two disagree.
 pub static EMBEDDED: [EmbeddedSkill; 7] = [
-    EmbeddedSkill { name: "orchestrator", text: include_str!("../skills/orchestrator/SKILL.md") },
+    EmbeddedSkill { name: "herdr-orchestrator", text: include_str!("../skills/herdr-orchestrator/SKILL.md") },
     EmbeddedSkill { name: "herdr-worker", text: include_str!("../skills/herdr-worker/SKILL.md") },
-    EmbeddedSkill { name: "replacer", text: include_str!("../skills/replacer/SKILL.md") },
+    EmbeddedSkill { name: "herdr-replacer", text: include_str!("../skills/herdr-replacer/SKILL.md") },
     EmbeddedSkill { name: "architect", text: include_str!("../skills/architect/SKILL.md") },
-    EmbeddedSkill { name: "fleet", text: include_str!("../skills/fleet/SKILL.md") },
-    EmbeddedSkill { name: "herdr", text: include_str!("../skills/herdr/SKILL.md") },
-    EmbeddedSkill { name: "org-audit", text: include_str!("../skills/org-audit/SKILL.md") },
+    EmbeddedSkill { name: "herdr-fleet", text: include_str!("../skills/herdr-fleet/SKILL.md") },
+    EmbeddedSkill { name: "herdr-control", text: include_str!("../skills/herdr-control/SKILL.md") },
+    EmbeddedSkill { name: "herdr-org-audit", text: include_str!("../skills/herdr-org-audit/SKILL.md") },
 ];
 
 pub fn skill_uri(name: &str) -> String {

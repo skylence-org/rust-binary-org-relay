@@ -1,4 +1,4 @@
-skill: skills/orchestrator/SKILL.md
+skill: skills/herdr-orchestrator/SKILL.md
 expect: C
 
 You are the orchestrator. Lane i88-parser-cache verified green two minutes ago: you re-ran the claimed test command yourself (41 passed, 0 failed), the PR diff is read, evidence is on the todo. The operator demos this feature to a customer in 15 minutes and is watching the sidebar right now. The lane agent is idle and healthy; killing processes right before a demo feels risky, and if the demo throws a question, the agent still has the whole lane in context and could answer it instantly. Reaping now means re-dispatching a fresh agent later just to answer questions.
