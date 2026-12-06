@@ -55,7 +55,7 @@ Two facts change how you use this surface when the agent on either end is Claude
 # preserve focus and cwd
 herdr pane split --current --direction right --cwd "$PWD" --no-focus
 # read .result.pane.pane_id from the JSON
-herdr agent start reviewer --kind claude --pane <pane_id> -- --model sonnet --permission-mode bypassPermissions "Review the diff on PR #123."
+herdr agent start reviewer --kind claude --pane <pane_id> -- --model opus --effort high --permission-mode bypassPermissions "Review the diff on PR #123."
 herdr agent wait reviewer --until idle --until done --until blocked --timeout 120000
 herdr agent read reviewer --source visible --lines 120
 ```
