@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: plugin wiring (jev twin vs the marketplace core plugin)
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/core-jev" https://raw.githubusercontent.com/skylence-org/claudecode-jev-marketplace/main/plugins/core/scripts/jev
+          curl -fsSL -o "$RUNNER_TEMP/core-jev" https://raw.githubusercontent.com/skylence-org/claudecode-jev-marketplace/main/plugins/jev/scripts/jev
           CORE_JEV="$RUNNER_TEMP/core-jev" sh tools/check-plugin.sh
       - name: gauge suite
         run: bash plugin/tests/jev/gauge.test.sh

@@ -190,5 +190,5 @@ A brief `tier-gauge` reads as HARD below the top tier (`upgrade=advised`) stops 
 - Hook markers live at `/tmp/claude-herdr-org-lanes-<session_id>`, one file per session.
 - The stop gate follows two rules, both field-driven (2026-07-21): the premise follows recorded evidence (a session that only armed waits is not told it dispatched workers), and an answered sweep settles until org state actually moves. Since 0.1.10, with nothing in flight and a known relay backlog of 0, new lifecycle `wait` lines alone are not a move (at a backlog above 0 they still re-block); the in-flight-to-done edge, a new dispatch line and any backlog change still block once.
 - Prefer `${HERDR_BIN_PATH:-herdr}`; Herdr injects that variable inside managed panes.
-- Pair with `core-claude` for the baseline guidelines and judge-hook, and with `skyline-claude` for hash-guarded edits.
+- Pair with `starter@xve-claude-marketplace` (`/starter:setup`) for the baseline guidelines and judge-hook, and with `skyline-claude` for hash-guarded edits.
 - `tests/conduct/` pressure-tests the role skills' conduct clauses on a live model (superpowers-style RED/GREEN doctrine testing): `sh tests/conduct/run-conduct.sh` is BILLED; `--self-test` (stubbed, free) runs in CI; `--without-skill` captures baseline rationalizations to close in the skills' tables.
