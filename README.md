@@ -11,8 +11,18 @@ as of 1.0.
 moved here from `herdr-plugins/org-relay` in skylence-org/claudecode-jev-marketplace
 (history kept). The herdr plugin itself (`herdr-plugin.toml`, `relay-ctl`,
 `nudge-deliver`) stays in the marketplace and downloads the binary from this
-repo's GitHub releases. Every change to `src/` or `build.rs` bumps the crate
-version (one version per build).
+repo's GitHub releases. Every change to `src/`, `build.rs` or `skills/` bumps
+the crate version (one version per build; CI enforces it on pull requests).
+
+**Skills (1.6.0+):** the herdr agent-org role skills live in
+`skills/<name>/SKILL.md` (each dir named after its frontmatter `name`) and are
+compiled in (`src/skills.rs`), served over MCP per SEP-2640: `skills/list`,
+`skills/get` and `skill://<name>/SKILL.md` resources, never guide-gated. In
+Claude Code they appear as `plugin_herdr-agent-org_relay:<name>`.
+`herdr-setup` stays a file in the marketplace plugin because it installs this
+daemon. `tests/conduct` pressure-tests the skill text on a live model
+(`--self-test` runs stubbed in CI); `test/skills_smoke.sh` checks the running
+daemon serves every skill byte-for-byte.
 
 **Release:** bump `version` in Cargo.toml, merge, push tag `v<version>`. The
 Release workflow builds `org-relay-darwin-arm64`, `org-relay-darwin-x64`,
