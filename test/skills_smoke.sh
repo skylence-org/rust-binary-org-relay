@@ -27,13 +27,14 @@ bad() { echo "skills: FAIL $1: $2"; fail=1; }
 H=$(mktemp)
 INIT=$(curl -s -m 15 -D "$H" -X POST "$URL" \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}},"clientInfo":{"name":"skills-smoke","version":"1"}}}' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"extensions":{"io.modelcontextprotocol/skills":{}}},"clientInfo":{"name":"skills-smoke","version":"1"}}}' \
   | sed -n 's/^data: //p' | tail -1)
 SID=$(grep -i '^mcp-session-id:' "$H" | tr -d '\r' | awk '{print $2}')
 [ -n "$SID" ] || { echo "skills: FAIL no session id ($INIT)"; exit 1; }
+PV=$(echo "$INIT" | jq -r '.result.protocolVersion')
 call() {
   curl -s -m 15 -X POST "$URL" -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' -H "Mcp-Session-Id: $SID" -d "$1" \
+    -H 'Accept: application/json, text/event-stream' -H "Mcp-Session-Id: $SID" -H "Mcp-Protocol-Version: $PV" -d "$1" \
     | sed -n 's/^data: //p' | tail -1
 }
 call '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
@@ -42,10 +43,10 @@ echo "$INIT" | jq -e '.result.capabilities | tostring | test("skills")' >/dev/nu
   && ok "initialize advertises the skills capability" \
   || bad "capability" "$(echo "$INIT" | jq -c '.result.capabilities')"
 
-want=$(ls "$DIR/skills" | sort | sed 's|.*|skill://&/SKILL.md|' | tr '\n' ' ')
+want=$(ls "$DIR/skills" | sed 's|.*|skill://&/SKILL.md|' | LC_ALL=C sort | tr '\n' ' ')
 got=$(call '{"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}' \
-  | jq -r '[.result.resources[].uri | select(startswith("skill://"))] | sort | join(" ")')
-[ "$got " = "$want" ] && ok "resources/list names every skills/ dir" || bad "resources/list" "got=[$got] want=[$want]"
+  | jq -r '.result.resources[].uri | select(startswith("skill://"))' | LC_ALL=C sort | tr '\n' ' ')
+[ "$got" = "$want" ] && ok "resources/list names every skills/ dir" || bad "resources/list" "got=[$got] want=[$want]"
 
 for s in $(ls "$DIR/skills"); do
   text=$(call "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://$s/SKILL.md\"}}" \
@@ -54,7 +55,8 @@ for s in $(ls "$DIR/skills"); do
 done
 [ $fail -eq 0 ] && ok "resources/read serves each SKILL.md byte-for-byte, guide unread"
 
-n=$(call '{"jsonrpc":"2.0","id":4,"method":"skills/list","params":{}}' | jq -r '.result.skills | length')
-[ "$n" = "$(ls "$DIR/skills" | wc -l | tr -d ' ')" ] && ok "skills/list returns $n skills" || bad "skills/list" "count=$n"
+SL=$(call '{"jsonrpc":"2.0","id":4,"method":"skills/list","params":{}}')
+n=$(echo "$SL" | jq -r '.result.skills | length')
+[ "$n" = "$(ls "$DIR/skills" | wc -l | tr -d ' ')" ] && ok "skills/list returns $n skills" || bad "skills/list" "count=$n payload=$(echo "$SL" | head -c 400)"
 
 [ $fail -eq 0 ] && echo "skills: all passed" || exit 1
