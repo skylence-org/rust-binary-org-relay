@@ -130,6 +130,21 @@ dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
 JEV_STUB_ANSWERS="$(stub "$ANS_ORD")" dw --name lane-a --todo lane-a --no-gauge -- --model haiku --permission-mode bypassPermissions
 [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.gauge == ""' >/dev/null && ok "--no-gauge skips the gauge" || bad "no-gauge" "rc=$RC out=$OUT"
 
+JEV_STUB_ANSWERS="$(stub "$ANS_MECH")" dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+S=$(grep '^agent start' "$HERDR_STUB_LOG" | tail -1)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--model haiku --effort medium' && ! printf '%s' "$S" | grep -q -- '--model sonnet' && printf '%s' "$OUT" | jq -e '.model == "haiku" and .effort == "medium"' >/dev/null && sh "$PLUGIN/scripts/board" get lane-a | grep -qF '[TIER-AUTO: haiku/medium, gauge reads the brief as mechanical]' && ok "no --model on a mechanical brief: the gauge's suggest=haiku/medium is used, [TIER-AUTO] filed" || bad "auto haiku" "rc=$RC out=$OUT start=$S"
+JEV_STUB_ANSWERS="$(stub "$ANS_MECH")" dw --name lane-a --todo lane-a -- --model sonnet --permission-mode bypassPermissions
+S=$(grep '^agent start' "$HERDR_STUB_LOG" | tail -1)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--model sonnet' && ok "explicit --model sonnet on a mechanical brief: kept" || bad "explicit sonnet kept" "rc=$RC start=$S"
+JEV_STUB_ANSWERS="$(stub "$ANS_MECH")" dw --name lane-a --todo lane-a -- --effort high --permission-mode bypassPermissions
+S=$(grep '^agent start' "$HERDR_STUB_LOG" | tail -1)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--model sonnet' && ok "explicit --effort on a mechanical brief: no auto haiku" || bad "explicit effort kept" "rc=$RC start=$S"
+dw --name lane-a --todo lane-a --no-gauge -- --effort turbo --permission-mode bypassPermissions
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'unknown effort' && ok "unknown --effort value: refused" || bad "unknown effort" "rc=$RC err=$ERR"
+dw --name rev-i9-lane --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+S=$(grep '^agent start' "$HERDR_STUB_LOG" | tail -1)
+[ $RC -eq 0 ] && printf '%s' "$S" | grep -q -- '--model opus --effort high' && ok "a rev- lane name implies --reviewer: opus at high" || bad "rev name" "rc=$RC err=$ERR start=$S"
+
 dw --name 'Bad Name' --todo lane-a
 [ $RC -eq 2 ] && ok "invalid agent name: usage error" || bad "name" "rc=$RC"
 

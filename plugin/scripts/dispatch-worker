@@ -241,6 +241,9 @@ while [ "$#" -gt 0 ]; do
     *) echo "dispatch-worker: unknown arg $1" >&2; usage ;;
   esac
 done
+# A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
+# the reviewer default cannot be lost by a forgotten flag (L10).
+case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
 
 [ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
 # herdr rejects an invalid agent name immediately with a clear error; catching
@@ -356,6 +359,10 @@ case "$KIND" in
     [ -n "$ADVISOR" ] || { NO_ADVISOR=1; DEFAULTED="${DEFAULTED:+$DEFAULTED,}advisor=off"; }
     ;;
 esac
+if [ -n "$EFFORT" ] && [ "$(effort_rank "$EFFORT")" -eq 0 ]; then
+  echo "dispatch-worker: unknown effort '$EFFORT' (low, medium, high, xhigh, max)." >&2
+  exit 2
+fi
 
 # Anything above the doctrine default is an explicit, filed act (L17).
 MODEL_UP=0
@@ -424,6 +431,23 @@ case "$GAUGE" in
     ;;
 esac
 [ -n "$KEEP_TIER" ] && MARKERS="${MARKERS:+$MARKERS }[TIER-KEPT: model=$MODEL brief_tier=${BRIEF_TIER:-ungauged}, $KEEP_TIER]"
+# TIER-AUTO (1.9.0): with model AND effort both left to the doctrine, a fresh
+# worker lane whose brief the gauge reads as mechanical (above the downgrade
+# bar) runs on its suggested haiku at medium. Downgrade only: the gauge never
+# upgrades, and a reviewer, replacer or relaunch keeps its tier.
+case "$DEFAULTED" in
+  model=sonnet,effort=high*)
+    if [ "$REVIEWER" -eq 0 ] && [ "$REPLACER" -eq 0 ] && [ -z "$RELAUNCH" ]; then
+      case "$GAUGE" in
+        *" suggest=haiku/medium"*)
+          EXTRA_ARGS="${EXTRA_ARGS%--model sonnet --effort high}--model haiku --effort medium"
+          MODEL=haiku; EFFORT=medium
+          DEFAULTED="model=haiku,effort=medium${DEFAULTED#model=sonnet,effort=high}"
+          MARKERS="${MARKERS:+$MARKERS }[TIER-AUTO: haiku/medium, gauge reads the brief as mechanical]"
+          ;;
+      esac
+    fi ;;
+esac
 
 # Without it the worker's board calls fail (board has no default org since
 # 0.1.6; before that they silently landed in ~/.herdr-org/default and lost
