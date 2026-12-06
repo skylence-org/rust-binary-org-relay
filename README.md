@@ -136,3 +136,5 @@ tool-def deserialization), wire-smoked end to end (gate refusal → unlock →
 send → task handle → tasks/get result → gate re-arms for a fresh session →
 in-call timeout with retry:true). Deploy: `cargo build --release`, then re-run
 `sh relay-ctl install-daemon` so launchd runs the 1.0 binary.
+
+**Claude plugin:** `plugin/` is the herdr-agent-org Claude Code plugin (scripts, hooks, herdr-setup, its test suites). Each release publishes it with the four binaries (`plugin/bin/org-relay` picks one) to the `dist` branch, which the claudecode-jev-marketplace entry installs from. `tools/check-plugin.sh` holds its wiring invariants.

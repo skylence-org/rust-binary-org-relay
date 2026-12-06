@@ -35,3 +35,32 @@ jobs:
         run: sh test/skills_smoke.sh
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh
+
+  # The herdr-agent-org Claude plugin (plugin/), published with the binaries
+  # on the dist branch. Shell only: stubbed herdr, stubbed Jev, temp dbs.
+  plugin:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: plugin wiring (jev twin vs the marketplace core plugin)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/core-jev" https://raw.githubusercontent.com/skylence-org/claudecode-jev-marketplace/main/plugins/core/scripts/jev
+          CORE_JEV="$RUNNER_TEMP/core-jev" sh tools/check-plugin.sh
+      - name: gauge suite
+        run: bash plugin/tests/jev/gauge.test.sh
+      - name: build-slot lock suite
+        run: bash plugin/tests/gate/build-slot-lock.test.sh
+      - name: dispatch-worker suite (stubbed herdr)
+        run: bash plugin/tests/jev/dispatch.test.sh
+      - name: review-package suite
+        run: bash plugin/tests/review/review-package.test.sh
+      - name: build-slot suite (stub cargo)
+        run: bash plugin/tests/gate/build-slot.test.sh
+      - name: stop-gate suite
+        run: sh plugin/tests/hooks/org-stop-gate.test.sh
+      - name: suites still stub Jev
+        run: grep -q JEV_STUB_ANSWERS plugin/tests/jev/gauge.test.sh

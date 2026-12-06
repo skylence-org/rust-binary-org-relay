@@ -1,0 +1,42 @@
+#!/bin/sh
+# check-plugin: wiring invariants of the herdr-agent-org Claude plugin in
+# plugin/ (moved here from skylence-org/claudecode-jev-marketplace, where the
+# same checks ran as part of tools/check-parity.sh). The one cross-repo rule:
+# plugin/scripts/jev must stay byte-identical to the marketplace's
+# plugins/core/scripts/jev (both plugins call Jev, neither can import the
+# other); pass CORE_JEV=<path> to compare, CI fetches it from the marketplace.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+fail=0
+err() { echo "plugin: $*"; fail=1; }
+ORG=plugin
+SK=skills
+
+need() { f=$1; shift; for p in "$@"; do grep -qF -- "$p" "$f" || err "$f missing invariant: $p"; done; }
+
+if [ -n "${CORE_JEV:-}" ]; then
+  cmp -s "$CORE_JEV" "$ORG/scripts/jev" || err "jev helper twins diverged: $CORE_JEV vs $ORG/scripts/jev (must be byte-identical)"
+else
+  echo "plugin: jev twin check skipped (CORE_JEV unset)"
+fi
+
+need "$ORG/scripts/jev-questions.json" '"tier-gauge"' '"review-gate"' "downgrade_bar" "gate_lines"
+need "$ORG/scripts/dispatch-worker" "tier-gauge" "--no-gauge" "TIER-GAUGE" "ADVISOR_UP"
+need "$ORG/scripts/tier-gauge" "exit 3" "ungauged" "downgrade_bar"
+need "$ORG/scripts/review-gate-check" "MANDATORY-REVIEW" "WAIVABLE-UNGAUGED" "gate_lines"
+need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU"
+need "$ORG/scripts/fleet-ctl" "plugin_herdr-agent-org_relay:herdr-orchestrator"
+need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
+for f in "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
+  grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
+done
+for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/bin/org-relay"; do
+  [ -x "$f" ] || err "$f is not executable"
+done
+# The plugin ships no role skill of its own except herdr-setup: the rest are
+# served by this binary, and a file copy would shadow the served one.
+for d in "$ORG"/skills/*/; do
+  [ "$(basename "$d")" = herdr-setup ] || err "$d: role skills belong in skills/ (served over MCP), not plugin/skills/"
+done
+
+if [ "$fail" = 0 ]; then echo "plugin: OK"; else echo "plugin: FAILED"; exit 1; fi
