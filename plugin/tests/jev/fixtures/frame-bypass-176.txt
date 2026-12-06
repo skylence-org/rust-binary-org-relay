@@ -1,0 +1,28 @@
+user@host cwd % claude --permission-mode bypassPermissions --model haiku 'reply with exactly: ok (this probe names the ? for shortcuts footer and the esc t
+o interrupt spinner)'
+▗ ▗   ▖ ▖  Claude Code v2.1.337
+           Haiku 5.5 · <plan>
+ ▘▘   ▝▝   ~/cwd
+
+
+❯ reply with exactly: ok (this probe names the ? for shortcuts footer and the esc to interrupt spinner)
+
+⏺ ok
+
+∷ Ran 4 stop hooks (ctrl+o to expand)
+  ⎿  Stop hook reported a problem
+     Stop check: anything this session that would cost the next one real time to re-derive? "Nothing durable" is a correct answer — say it and stop. If there IS something,
+     invoke the MCP-served skylore-deposit-skill (plugin_skyline-claude_skyline:skylore-deposit-skill, or skyline:skylore-deposit-skill when skyline is wired directly) and
+     follow it: it covers recall-before-mark, supersede-instead-of-duplicate, scoping, and what does not belong in the bank.
+
+⏺ Nothing durable came out of this session. It was a probe that asked for the word "ok," so there's nothing to deposit in the skylore bank.
+
+✻ Cogitated for 2s · done 2:18 PM
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── [-]
+model  haiku 5.5   opus   effort  medium   default   advisor  fable
+ctx ────── 5% of 1m · 948k safe   7d ▸ ╍───── 1% · resets sat 02:00
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent                                               Advisor Tool (experimental) is on and may use more tokens · /advisor
