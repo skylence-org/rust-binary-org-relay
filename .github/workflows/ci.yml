@@ -18,5 +18,7 @@ jobs:
       - run: cargo build --release --locked
       - name: conduct harness self-test (stubbed, no LLM call)
         run: sh tests/conduct/run-conduct.sh --self-test
+      - name: skills smoke (served over MCP, not guide-gated)
+        run: sh test/skills_smoke.sh
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh
