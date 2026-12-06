@@ -1,0 +1,120 @@
+# Push a tag like v1.5.0 (matching Cargo.toml) to release: builds org-relay
+# for macOS (arm64, x64) and Linux (static musl, x64, arm64), refuses any
+# binary that does not attest a clean build, and attaches the binaries plus
+# SHA256SUMS to a GitHub release. The marketplace's relay-ctl downloads them.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - build.rs
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, name: org-relay-darwin-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: org-relay-darwin-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: org-relay-linux-x64, musl: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: org-relay-linux-arm64, musl: true }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Tag must match Cargo.toml
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      # rusqlite is built with `bundled`, so SQLite's C compiles here.
+      - name: musl toolchain
+        if: matrix.musl
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+
+      - name: Build
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --locked --target "${{ matrix.target }}"
+          # Outside the checkout: build.rs counts untracked files as dirty.
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "target/${{ matrix.target }}/release/org-relay" "$RUNNER_TEMP/out/${{ matrix.name }}"
+
+      # relay-ctl install-daemon refuses a dirty build; prove this one is clean.
+      # (x64 macOS cross-builds on an arm runner; Rosetta may be absent.)
+      - name: Attests a clean build
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          line=$("$RUNNER_TEMP/out/${{ matrix.name }}" --version)
+          echo "$line"
+          set -- $line
+          [ "${4:-}" = clean ] || { echo "::error::binary attests '${4:-}', expected clean"; exit 1; }
+
+      - name: Runs on old glibc (debian:11)
+        if: matrix.musl
+        run: docker run --rm -v "$RUNNER_TEMP/out:/b:ro" debian:11 /b/${{ matrix.name }} --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  release:
+    if: github.event_name == 'push'
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd binaries && sha256sum org-relay-* > SHA256SUMS && cat SHA256SUMS
+
+      # On a rerun the release already exists: replace its assets instead.
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" binaries/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" binaries/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
