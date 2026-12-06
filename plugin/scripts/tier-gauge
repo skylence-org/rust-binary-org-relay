@@ -51,6 +51,11 @@
 #   risky >= thresholds.risky                                          -> warn (L10 review gate likely mandatory)
 #   any lint noul < thresholds.lint                                    -> warn (brief template item missing)
 # Never auto-upgrades: an upgrade is an explicit, filed act (L17). The verdict
+# SUGGEST (1.9.0, measured map): every verdict line ends with the model/effort
+# cell for the brief: suggest=haiku/medium (mechanical, conf >= downgrade
+# bar), suggest=opus/high (hard at conf >= upgrade bar, a bounce on a high-risk surface, or
+# a review lane), else suggest=sonnet/high. dispatch-worker applies only the
+# haiku downgrade on its own; an opus suggestion stays a filed upgrade.
 # line carries `upgrade=advised` on the hard-brief warning and on a high-risk
 # bounce (marketplace#15: a DIGEST reads `ordinary` because the fix list is
 # precise, but tier cannot see that the surface it lands on is risky; risky
@@ -144,8 +149,10 @@ fi
 
 # Requested tier from the dispatch args: cheap / default / top.
 REQ=default
-case "$MODEL" in *haiku*) REQ=cheap ;; *opus*) REQ=top ;; esac
-case "$EFFORT" in low) REQ=cheap ;; high|max|xhigh) REQ=top ;; esac
+case "$MODEL" in *haiku*) REQ=cheap ;; *opus*|*fable*|*mythos*) REQ=top ;; esac
+# The tier is the model (1.9.0): high is sonnet's own default effort, so an
+# effort never lifts a lane to the top tier; low still reads as cheap.
+case "$EFFORT" in low) REQ=cheap ;; esac
 
 MODEL_ID="${JEV_MODEL:-jev-1.13.0}"
 # 80k chars keeps a code-heavy brief inside the 32k-token state budget
@@ -208,15 +215,22 @@ if [ -n "$LINT" ]; then
   [ "$VERDICT" = ok ] && VERDICT=warn
   WARN="${WARN:+$WARN; }brief template items look missing: $LINT (brief template 2/4/7)"
 fi
+if [ "$REVIEW_LANE" -eq 1 ] || { [ "$TIER" = hard ] && ge "$CONF" "$T_UP"; } || { [ "$SOURCE" = bounce ] && ge "$RISKY" "$T_RISK"; }; then
+  SUGGEST=opus/high
+elif [ "$TIER" = mechanical ] && ge "$CONF" "$T_DOWN"; then
+  SUGGEST=haiku/medium
+else
+  SUGGEST=sonnet/high
+fi
 
 [ -n "$WARN" ] && echo "tier-gauge: $WARN" >&2
 record "$VERDICT" "$TIER" "$CONF" "$RISKY"
 
 if [ "$JSON" -eq 1 ]; then
-  jq -nc --arg v "$VERDICT" --arg r "$REQ" --arg t "$TIER" --argjson c "$CONF" --argjson k "$RISKY" --arg l "$LINT" --arg m "$MODEL_ID" --arg a "$ADVISED" --arg s "$SOURCE" \
-    '{verdict:$v, requested:$r, tier:$t, confidence:$c, risky:$k, lint_missing:($l|split(",")|map(select(length>0))), upgrade_advised:($a == "1"), source:$s, model:$m}'
+  jq -nc --arg v "$VERDICT" --arg r "$REQ" --arg t "$TIER" --argjson c "$CONF" --argjson k "$RISKY" --arg l "$LINT" --arg m "$MODEL_ID" --arg a "$ADVISED" --arg s "$SOURCE" --arg g "$SUGGEST" \
+    '{verdict:$v, requested:$r, tier:$t, confidence:$c, risky:$k, lint_missing:($l|split(",")|map(select(length>0))), upgrade_advised:($a == "1"), source:$s, model:$m, suggest:$g}'
 else
-  echo "TIER-GAUGE: $MODEL_ID tier=$TIER conf=$CONF risky=$RISKY requested=$REQ verdict=$VERDICT source=$SOURCE$SOURCE_NOTE${ADVISED:+ upgrade=advised}${LINT:+ lint=$LINT}"
+  echo "TIER-GAUGE: $MODEL_ID tier=$TIER conf=$CONF risky=$RISKY requested=$REQ verdict=$VERDICT source=$SOURCE$SOURCE_NOTE${ADVISED:+ upgrade=advised}${LINT:+ lint=$LINT} suggest=$SUGGEST"
 fi
 
 if [ "$VERDICT" = refuse ]; then

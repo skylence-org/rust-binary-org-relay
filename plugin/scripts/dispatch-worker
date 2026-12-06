@@ -6,7 +6,7 @@
 #   dispatch-worker --name NAME [--kind KIND] [--cwd PATH] [--direction right|down] \
 #                   [--todo SLUG] [--prompt TEXT] [--timeout MS] [--model M] [--relay-to ORCH] \
 #                   [--wake-target ORCH] [--beat-note TEXT] [--upgrade-reason TEXT] [--no-gauge] \
-#                   [--keep-tier TEXT] [--accept-trust] [--replacer [--bounce N]] [-- agent-args...]
+#                   [--keep-tier TEXT] [--accept-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
 #   --relaunch carries only what is passed again: the old lane's other agent
@@ -24,14 +24,23 @@
 # happens to be installed at (marketplace#32; 0.1.11: the box's settings.json
 # effortLevel and advisorModel leaked into lanes, [LAW-FRICTION: L17] on
 # i56-ra-channel):
-#   no --model  -> --model sonnet
-#   no --effort -> --effort medium (also when --reasoning-effort is absent)
+#   no --model  -> --model sonnet (--reviewer: --model opus)
+#   no --effort -> the model's own default effort (1.9.0): haiku -> medium,
+#                  sonnet, opus, fable -> high, anything else -> medium.
+#                  Measured (Anthropic, Opus/Sonnet 5.5): Sonnet at medium
+#                  scored 7-15 points below its high; Haiku at low skips
+#                  checks; Opus xhigh bought ~1 point for ~2.5x the cost.
 #   no --advisor -> the pane gets CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1, so a box
 #                   default advisorModel never reaches the lane (Claude Code has
 #                   no flag that turns the advisor OFF; --advisor <m> only turns
 #                   it on; the env var is undocumented, probed on 2.1.332)
-# Asking for anything above that default REQUIRES --upgrade-reason; the reason
-# is filed on the lane todo as [MODEL: ...] / [EFFORT: ...] per L17.
+# Asking for anything above that default REQUIRES --upgrade-reason: a model
+# above sonnet (opus, fable; opus is the default for --reviewer), or an effort
+# above the chosen model's default. The reason is filed on the lane todo as
+# [MODEL: ...] / [EFFORT: ...] per L17.
+# --reviewer marks a reviewer lane (L10): opus at high is its default; a
+# reviewer below opus (sonnet for a small or mechanical diff) needs
+# --keep-tier "<why>", filed as [TIER-KEPT: ...].
 # An --advisor <m> in the agent args is likewise above the default (none) and
 # requires --upgrade-reason; it is filed on the lane todo as [ADVISOR: ...].
 #
@@ -171,6 +180,7 @@ TOP_MODEL=""
 RELAY_TO=""
 LAUNCH_MAX="${DISPATCH_LAUNCH_MAX:-900}"
 NO_ADVISOR=0
+REVIEWER=0
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 BOARD=""
 if command -v board >/dev/null 2>&1; then
@@ -193,6 +203,18 @@ arg_value() {
   printf '%s\n' "$2" | awk -v f="$1" '{for(i=1;i<=NF;i++){ if($i==f && i<NF){print $(i+1); exit} if(index($i, f "=")==1){print substr($i, length(f)+2); exit} }}'
 }
 
+# The doctrine's default effort for a model (1.9.0, see the header).
+model_effort() {
+  case "$1" in
+    *haiku*) echo medium ;;
+    *sonnet*|*opus*|*fable*|*mythos*) echo high ;;
+    *) echo medium ;;
+  esac
+}
+effort_rank() {
+  case "$1" in low) echo 1 ;; medium) echo 2 ;; high) echo 3 ;; xhigh) echo 4 ;; max) echo 5 ;; *) echo 0 ;; esac
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --name) NAME=$2; shift 2 ;;
@@ -212,12 +234,16 @@ while [ "$#" -gt 0 ]; do
     --no-gauge) NO_GAUGE=1; shift ;;
     --accept-trust) ACCEPT_TRUST=1; shift ;;
     --replacer) REPLACER=1; shift ;;
+    --reviewer) REVIEWER=1; shift ;;
     --bounce) BOUNCE_N=$2; shift 2 ;;
     --) shift; EXTRA_ARGS=$*; break ;;
     -h|--help) usage ;;
     *) echo "dispatch-worker: unknown arg $1" >&2; usage ;;
   esac
 done
+# A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
+# the reviewer default cannot be lost by a forgotten flag (L10).
+case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
 
 [ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
 # herdr rejects an invalid agent name immediately with a clear error; catching
@@ -317,28 +343,45 @@ DEFAULTED=""
 case "$KIND" in
   claude)
     if [ -z "$MODEL" ]; then
-      MODEL=sonnet
-      EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model sonnet"
-      DEFAULTED="model=sonnet"
+      if [ "$REVIEWER" -eq 1 ]; then MODEL=opus; else MODEL=sonnet; fi
+      EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $MODEL"
+      DEFAULTED="model=$MODEL"
     fi
-    # The box's settings.json effortLevel is not the doctrine default (L17).
+    # The box's settings.json effortLevel is not the doctrine default (L17);
+    # the default follows the model (1.9.0).
     if [ -z "$EFFORT" ]; then
-      EFFORT=medium
-      EXTRA_ARGS="$EXTRA_ARGS --effort medium"
-      DEFAULTED="${DEFAULTED:+$DEFAULTED,}effort=medium"
+      EFFORT=$(model_effort "$MODEL")
+      EXTRA_ARGS="$EXTRA_ARGS --effort $EFFORT"
+      DEFAULTED="${DEFAULTED:+$DEFAULTED,}effort=$EFFORT"
     fi
     # No --advisor: the pane env turns the advisor tool off, so the box's
     # advisorModel never reaches the lane (see the header).
     [ -n "$ADVISOR" ] || { NO_ADVISOR=1; DEFAULTED="${DEFAULTED:+$DEFAULTED,}advisor=off"; }
     ;;
 esac
+if [ -n "$EFFORT" ] && [ "$(effort_rank "$EFFORT")" -eq 0 ]; then
+  echo "dispatch-worker: unknown effort '$EFFORT' (low, medium, high, xhigh, max)." >&2
+  exit 2
+fi
 
 # Anything above the doctrine default is an explicit, filed act (L17).
 MODEL_UP=0
 EFFORT_UP=0
 ADVISOR_UP=0
-case "$MODEL" in ""|*sonnet*|*haiku*) ;; *) MODEL_UP=1 ;; esac
-case "$EFFORT" in ""|low|medium) ;; *) EFFORT_UP=1 ;; esac
+case "$MODEL" in
+  ""|*sonnet*|*haiku*) ;;
+  *opus*) [ "$REVIEWER" -eq 1 ] || MODEL_UP=1 ;;
+  *) MODEL_UP=1 ;;
+esac
+[ "$(effort_rank "$EFFORT")" -gt "$(effort_rank "$(model_effort "$MODEL")")" ] && EFFORT_UP=1
+# A reviewer below opus is a filed downgrade (L10, L17).
+case "$MODEL" in
+  *sonnet*|*haiku*)
+    if [ "$REVIEWER" -eq 1 ] && [ -z "$KEEP_TIER" ]; then
+      echo "dispatch-worker: --reviewer on $MODEL is below the reviewer default (opus at high): pass --keep-tier \"<why this diff needs no opus>\" (files [TIER-KEPT: ...], L17)." >&2
+      exit 2
+    fi ;;
+esac
 [ -n "$ADVISOR" ] && ADVISOR_UP=1
 if [ "$MODEL_UP" -eq 1 ] || [ "$EFFORT_UP" -eq 1 ] || [ "$ADVISOR_UP" -eq 1 ]; then
   if [ -z "$UPGRADE_REASON" ]; then
@@ -388,6 +431,23 @@ case "$GAUGE" in
     ;;
 esac
 [ -n "$KEEP_TIER" ] && MARKERS="${MARKERS:+$MARKERS }[TIER-KEPT: model=$MODEL brief_tier=${BRIEF_TIER:-ungauged}, $KEEP_TIER]"
+# TIER-AUTO (1.9.0): with model AND effort both left to the doctrine, a fresh
+# worker lane whose brief the gauge reads as mechanical (above the downgrade
+# bar) runs on its suggested haiku at medium. Downgrade only: the gauge never
+# upgrades, and a reviewer, replacer or relaunch keeps its tier.
+case "$DEFAULTED" in
+  model=sonnet,effort=high*)
+    if [ "$REVIEWER" -eq 0 ] && [ "$REPLACER" -eq 0 ] && [ -z "$RELAUNCH" ]; then
+      case "$GAUGE" in
+        *" suggest=haiku/medium"*)
+          EXTRA_ARGS="${EXTRA_ARGS%--model sonnet --effort high}--model haiku --effort medium"
+          MODEL=haiku; EFFORT=medium
+          DEFAULTED="model=haiku,effort=medium${DEFAULTED#model=sonnet,effort=high}"
+          MARKERS="${MARKERS:+$MARKERS }[TIER-AUTO: haiku/medium, gauge reads the brief as mechanical]"
+          ;;
+      esac
+    fi ;;
+esac
 
 # Without it the worker's board calls fail (board has no default org since
 # 0.1.6; before that they silently landed in ~/.herdr-org/default and lost

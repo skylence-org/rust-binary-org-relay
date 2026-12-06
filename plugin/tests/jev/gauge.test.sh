@@ -65,6 +65,22 @@ if ! printf '%s' "$OUT" | grep -q 'upgrade=advised'; then ok "hard brief on the 
 tg sonnet "$ANS_ORD"
 if ! printf '%s' "$OUT" | grep -q 'upgrade=advised'; then ok "ordinary brief: no upgrade=advised"; else bad "advised ord" "out=$OUT"; fi
 
+echo "--- suggested model and effort (1.9.0) -------------------------------"
+tg sonnet "$ANS_MECH"
+printf '%s' "$OUT" | grep -q ' suggest=haiku/medium$' && ok "mechanical brief: suggest=haiku/medium" || bad "suggest mech" "out=$OUT"
+tg sonnet "$ANS_ORD"
+printf '%s' "$OUT" | grep -q ' suggest=sonnet/high$' && ok "ordinary brief: suggest=sonnet/high" || bad "suggest ord" "out=$OUT"
+tg sonnet "$ANS_HARD"
+printf '%s' "$OUT" | grep -q ' suggest=opus/high$' && ok "hard brief: suggest=opus/high" || bad "suggest hard" "out=$OUT"
+tg haiku "$ANS_LOWCONF"
+printf '%s' "$OUT" | grep -q ' suggest=sonnet/high$' && ok "low-confidence ordinary: suggest=sonnet/high (no cheap tier on a guess)" || bad "suggest lowconf" "out=$OUT"
+OUT=$(JEV_STUB_ANSWERS="$(stub "$ANS_HARD")" sh "$TG" --brief-file "$TMP/brief.md" --model sonnet --effort high 2>/dev/null)
+printf '%s' "$OUT" | grep -q 'requested=default' && printf '%s' "$OUT" | grep -q 'upgrade=advised' && ok "sonnet at --effort high on a hard brief: still default tier, upgrade=advised" || bad "effort high not top" "out=$OUT"
+tg fable "$ANS_HARD"
+printf '%s' "$OUT" | grep -q 'requested=top' && ! printf '%s' "$OUT" | grep -q 'upgrade=advised' && ok "fable on a hard brief: top tier, no upgrade=advised" || bad "fable top" "out=$OUT"
+OUT=$(JEV_STUB_ANSWERS="$(stub "$ANS_MECH")" sh "$TG" --brief-file "$TMP/brief.md" --model sonnet --json 2>/dev/null)
+printf '%s' "$OUT" | jq -e '.suggest == "haiku/medium"' >/dev/null && ok "--json carries suggest" || bad "suggest json" "out=$OUT"
+
 ANS_NOMILE='{"tier-gauge":{"tier":{"choice":"ordinary","confidence":0.81},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.1},"inlines_board_snippets":{"noul":0.9}}}'
 tg sonnet "$ANS_NOMILE"
 if printf '%s' "$OUT" | grep -q 'lint=milestone-comments'; then ok "worker brief without milestone orders: milestone-comments linted"; else bad "mile control" "out=$OUT"; fi
@@ -126,17 +142,17 @@ echo "--- high-risk bounce advises an upgrade (marketplace#15) -------------"
 riskans() { printf '{"tier-gauge":{"tier":{"choice":"ordinary","confidence":0.3},"risky":{"noul":%s},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}' "$1"; }
 tgr() { local r=$1; shift; OUT=$(PATH="$PLUGIN/scripts:$PATH" HERDR_ORG_ROOT="$TMP/org" JEV_STUB_ANSWERS="$(stub "$(riskans "$r")")" sh "$TG" --todo "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
 tgr 0.71 lane-r --model sonnet
-if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.71 requested=default verdict=warn source=bounce upgrade=advised" ] && printf '%s' "$ERR" | grep -qF 'bounce DIGEST lands on a high-risk surface (risky 0.71 >= 0.7)'; then ok "#15 bounce, risky 0.71 >= 0.7, sonnet: upgrade=advised (exact verdict line)"; else bad "#15 bounce risky sonnet" "rc=$RC out=$OUT err=$ERR"; fi
+if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.71 requested=default verdict=warn source=bounce upgrade=advised suggest=opus/high" ] && printf '%s' "$ERR" | grep -qF 'bounce DIGEST lands on a high-risk surface (risky 0.71 >= 0.7)'; then ok "#15 bounce, risky 0.71 >= 0.7, sonnet: upgrade=advised (exact verdict line)"; else bad "#15 bounce risky sonnet" "rc=$RC out=$OUT err=$ERR"; fi
 tgr 0.93 lane-r
-if [ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q 'requested=default verdict=warn source=bounce upgrade=advised$'; then ok "#15 bounce, risky 0.93, no --model (default tier): upgrade=advised"; else bad "#15 bounce default" "rc=$RC out=$OUT"; fi
+if [ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q 'requested=default verdict=warn source=bounce upgrade=advised suggest=opus/high$'; then ok "#15 bounce, risky 0.93, no --model (default tier): upgrade=advised"; else bad "#15 bounce default" "rc=$RC out=$OUT"; fi
 tgr 0.93 lane-r --model opus
-if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.93 requested=top verdict=warn source=bounce" ]; then ok "#15 bounce, risky 0.93, opus (top): no upgrade=advised, the L10 warning only"; else bad "#15 bounce opus" "rc=$RC out=$OUT"; fi
+if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.93 requested=top verdict=warn source=bounce suggest=opus/high" ]; then ok "#15 bounce, risky 0.93, opus (top): no upgrade=advised, the L10 warning only"; else bad "#15 bounce opus" "rc=$RC out=$OUT"; fi
 tgr 0.54 lane-r --model sonnet
-if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.54 requested=default verdict=ok source=bounce" ]; then ok "#15 bounce, risky 0.54 < 0.7: unchanged (verdict=ok, no upgrade)"; else bad "#15 bounce low risk" "rc=$RC out=$OUT"; fi
+if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.54 requested=default verdict=ok source=bounce suggest=sonnet/high" ]; then ok "#15 bounce, risky 0.54 < 0.7: unchanged (verdict=ok, no upgrade)"; else bad "#15 bounce low risk" "rc=$RC out=$OUT"; fi
 tgr 0.93 lane-p --model sonnet
 if [ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q 'risky=0.93 requested=default verdict=warn source=body' && ! printf '%s' "$OUT" | grep -q 'upgrade=advised' && printf '%s' "$ERR" | grep -q 'MANDATORY-REVIEW'; then ok "#15 non-bounce (fresh brief), risky 0.93: unchanged (L10 warning, no upgrade=advised)"; else bad "#15 non-bounce" "rc=$RC out=$OUT err=$ERR"; fi
 tgr 0.93 lane-r --model haiku
-if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.93 requested=cheap verdict=warn source=bounce upgrade=advised" ]; then ok "#15 bounce, risky 0.93, haiku (conf 0.3 under the downgrade bar): upgrade=advised, exact verdict line"; else bad "#15 bounce haiku" "rc=$RC out=$OUT"; fi
+if [ $RC -eq 0 ] && [ "$OUT" = "TIER-GAUGE: jev-1.13.0 tier=ordinary conf=0.3 risky=0.93 requested=cheap verdict=warn source=bounce upgrade=advised suggest=opus/high" ]; then ok "#15 bounce, risky 0.93, haiku (conf 0.3 under the downgrade bar): upgrade=advised, exact verdict line"; else bad "#15 bounce haiku" "rc=$RC out=$OUT"; fi
 
 OUT=$(sh "$TG" --brief-file "$TMP/brief.md" --model haiku 2>"$TMP/err"); RC=$?
 if [ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q 'verdict=ungauged'; then ok "no key: ungauged, exit 0, never refuses"; else bad "ungauged" "rc=$RC out=$OUT"; fi

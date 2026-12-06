@@ -243,7 +243,7 @@ Exports made INSIDE a Claude session die with that shell call: each tool call st
 
 ```bash
 # inside Herdr, in the pane shell:
-conduct <org-name>                 # doctrinal launch built in: injects --model opusplan --advisor opus (explicit flags win; empty CONDUCT_MODEL/CONDUCT_ADVISOR suppresses)
+conduct <org-name>                 # doctrinal launch built in: injects --model opus --effort high --autocompact 1m with the advisor off (explicit flags win; an empty CONDUCT_MODEL/CONDUCT_EFFORT/CONDUCT_AUTOCOMPACT suppresses)
 conduct <org-name> --model sonnet  # further args pass through to claude and override the injected defaults
 ```
 
@@ -364,4 +364,4 @@ Run this FROM a pane that is itself the registered `orchestrator` — a `conduct
    then close or reap the probe's pane and agent as usual.
 4. If a pending wake existed for the probe at unregister time, expect a new `dropped:unregistered` line in `rings.jsonl`. Confirm it is there, not silently swallowed.
 
-5. Conductor model probe (once per box, after S3): launch `conduct probe-org --model opusplan --advisor opus` in a scratch pane, have it enter plan mode, produce a two-line plan for a trivial task, and exit plan mode. Known answer (measured 2026-08-16, CC 2.1.233, herdr 0.7.5 — reconfirm once per box, this can drift with CC updates): (a) it does NOT proceed past plan exit unattended — the pane parks `blocked` on the "Would you like to proceed?" dialog even under `conduct`'s injected opusplan/advisor flags, because those don't include `--permission-mode bypassPermissions`; an org that needs unattended planning must launch with bypassPermissions explicitly (`conduct <org> --permission-mode bypassPermissions`) and re-verify there, since that combination is itself unconfirmed. (b) confirmed: statusline model is Opus during the plan phase, Sonnet after exit — if a pane capture can't show the statusline clearly, just ask the agent directly ("what model are you running as right now?") and read its answer. (c) advisor consultation did not fire for a trivial two-line plan on the reference box — inconclusive whether it ever surfaces in the transcript at all; treat as still open, not confirmed-silent. Then clean up: remove `~/.herdr-org/probe-org` and close the scratch pane.
+5. Conductor model probe (once per box, after S3): launch `conduct probe-org` in a scratch pane and ask it "what model and effort are you running at, and do you have an advisor tool?". Expected (1.9.0 defaults): Opus, effort high, no advisor tool; the statusline shows the model too. Then clean up: remove `~/.herdr-org/probe-org` and close the scratch pane. (The pre-1.9.0 opusplan probe, measured 2026-08-16, found the pane parks `blocked` on the plan-exit "Would you like to proceed?" dialog without `--permission-mode bypassPermissions`; plan mode still behaves that way.)

@@ -1,0 +1,56 @@
+#!/bin/sh
+# conduct.test.sh: the conductor's injected launch defaults (1.9.0). A fake
+# `claude` first on PATH records its argv and the advisor env var, so no real
+# session starts and no tokens are spent.
+#
+# Run: sh plugin/tests/conduct/conduct.test.sh
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+CONDUCT="$HERE/../../scripts/conduct"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin" "$TMP/home"
+cat >"$TMP/bin/claude" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >"$CONDUCT_TEST_OUT"
+printf 'advisor_off=%s\n' "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-}" >>"$CONDUCT_TEST_OUT"
+EOF
+chmod +x "$TMP/bin/claude"
+
+PASS=0; FAIL=0
+ok() { PASS=$((PASS + 1)); echo "ok   $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; echo "     $2"; }
+
+# Run conduct with a clean env: only the vars the test names reach it.
+run() {
+  env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" "$@" sh "$CONDUCT" testorg 2>/dev/null
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out")
+}
+runargs() {
+  env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" sh "$CONDUCT" testorg "$@" 2>/dev/null
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out")
+}
+
+run
+[ "$ARGS" = "--autocompact 1m --effort high --model opus" ] && ok "bare conduct: --model opus --effort high --autocompact 1m" || bad "defaults" "args=$ARGS"
+[ "$ENVL" = "advisor_off=1" ] && ok "bare conduct: advisor tool off in the env" || bad "advisor off" "$ENVL"
+printf '%s' "$ARGS" | grep -q opusplan && bad "opusplan" "args=$ARGS" || ok "no opusplan"
+
+runargs --model fable --effort=xhigh --autocompact 500k --resume
+[ "$ARGS" = "--model fable --effort=xhigh --autocompact 500k --resume" ] && ok "explicit --model/--effort/--autocompact win, nothing injected twice" || bad "explicit" "args=$ARGS"
+
+runargs --advisor fable
+[ "$ARGS" = "--autocompact 1m --effort high --model opus --advisor fable" ] && [ "$ENVL" = "advisor_off=" ] && ok "explicit --advisor: kept, env var not set" || bad "explicit advisor" "args=$ARGS env=$ENVL"
+
+run CONDUCT_ADVISOR=fable
+[ "$ARGS" = "--advisor fable --autocompact 1m --effort high --model opus" ] && [ "$ENVL" = "advisor_off=" ] && ok "CONDUCT_ADVISOR=fable: advisor injected, env var not set" || bad "env advisor" "args=$ARGS env=$ENVL"
+
+run CONDUCT_EFFORT= CONDUCT_AUTOCOMPACT=
+[ "$ARGS" = "--model opus" ] && ok "empty CONDUCT_EFFORT / CONDUCT_AUTOCOMPACT: no injection" || bad "suppress" "args=$ARGS"
+
+run ORGCLAUDE_MODEL=sonnet
+[ "$ARGS" = "--autocompact 1m --effort high --model sonnet" ] && ok "ORGCLAUDE_MODEL fallback honored" || bad "fallback" "args=$ARGS"
+
+echo "conduct: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
