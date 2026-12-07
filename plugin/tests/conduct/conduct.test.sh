@@ -16,6 +16,7 @@ cat >"$TMP/bin/claude" <<'EOF'
 printf '%s\n' "$*" >"$CONDUCT_TEST_OUT"
 printf 'advisor_off=%s\n' "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-}" >>"$CONDUCT_TEST_OUT"
 printf 'acw=%s\n' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" >>"$CONDUCT_TEST_OUT"
+printf 'cm=%s\n' "${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE-unset}" >>"$CONDUCT_TEST_OUT"
 EOF
 chmod +x "$TMP/bin/claude"
 
@@ -26,11 +27,11 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; echo "     $2"; }
 # Run conduct with a clean env: only the vars the test names reach it.
 run() {
   env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" "$@" sh "$CONDUCT" testorg 2>/dev/null
-  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out")
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out"); CM=$(sed -n 4p "$TMP/out")
 }
 runargs() {
   env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" sh "$CONDUCT" testorg "$@" 2>/dev/null
-  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out")
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out"); CM=$(sed -n 4p "$TMP/out")
 }
 
 run
@@ -63,6 +64,16 @@ runargs --autocompact 500k
 [ "$ACW" = "acw=unset" ] && ok "explicit --autocompact: env var not set" || bad "acw explicit" "$ACW"
 run CONDUCT_AUTOCOMPACT=
 [ "$ACW" = "acw=unset" ] && ok "empty CONDUCT_AUTOCOMPACT: env var not set" || bad "acw suppress" "$ACW"
+
+# Code Mode off for the conductor (1.9.2): Remote Control refuses a Code Mode
+# session, and the operator drives the conductor remotely. Workers keep the
+# box default (their panes never see this env).
+run
+[ "$CM" = "cm=0" ] && ok "bare conduct: CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0" || bad "code mode off" "$CM"
+run CONDUCT_CODE_MODE=1
+[ "$CM" = "cm=1" ] && ok "CONDUCT_CODE_MODE=1: Code Mode on" || bad "code mode on" "$CM"
+run CONDUCT_CODE_MODE=
+[ "$CM" = "cm=unset" ] && ok "empty CONDUCT_CODE_MODE: the box setting decides" || bad "code mode suppress" "$CM"
 
 echo "conduct: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

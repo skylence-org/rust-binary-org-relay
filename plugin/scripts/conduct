@@ -109,9 +109,17 @@ fi
 # CONDUCT_AUTOCOMPACT override a default and an EMPTY one suppresses that
 # injection; CONDUCT_ADVISOR=<m> asks for an advisor. The pre-rename
 # ORGCLAUDE_* names are honored as a fallback.
+# Code Mode is OFF for the conductor (1.9.2, operator order 2026-12-07):
+# Remote Control refuses a Code Mode session, and the operator drives the
+# conductor remotely. The box's settings.json turns it on for every other
+# session; lanes keep it, since their panes never inherit this env.
+# CONDUCT_CODE_MODE=1 turns it back on; an EMPTY value leaves the box setting.
+# A session started in Code Mode resumes only in Code Mode, so a conductor
+# from before 1.9.2 needs CONDUCT_CODE_MODE=1 to --resume.
 want_model=${CONDUCT_MODEL-${ORGCLAUDE_MODEL-opus}}
 want_effort=${CONDUCT_EFFORT-high}
 want_autocompact=${CONDUCT_AUTOCOMPACT-1m}
+want_code_mode=${CONDUCT_CODE_MODE-0}
 want_advisor=${CONDUCT_ADVISOR-${ORGCLAUDE_ADVISOR-}}
 has_advisor=0
 for a in "$@"; do
@@ -139,4 +147,8 @@ elif [ "$has_advisor" -eq 0 ]; then
   export CLAUDE_CODE_DISABLE_ADVISOR_TOOL
 fi
 
+if [ -n "$want_code_mode" ]; then
+  CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=$want_code_mode
+  export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE
+fi
 exec claude "$@"
