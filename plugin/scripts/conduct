@@ -124,7 +124,14 @@ for a in "$@"; do
 done
 if [ -n "$want_model" ]; then set -- --model "$want_model" "$@"; fi
 if [ -n "$want_effort" ]; then set -- --effort "$want_effort" "$@"; fi
-if [ -n "$want_autocompact" ]; then set -- --autocompact "$want_autocompact" "$@"; fi
+# The env var carries the same window because a mod (the status-bar HUD) can
+# read the env but not the launch flag; without it the HUD measured a 1M
+# conductor against the 400k default.
+if [ -n "$want_autocompact" ]; then
+  set -- --autocompact "$want_autocompact" "$@"
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW=$want_autocompact
+  export CLAUDE_CODE_AUTO_COMPACT_WINDOW
+fi
 if [ -n "$want_advisor" ]; then
   set -- --advisor "$want_advisor" "$@"
 elif [ "$has_advisor" -eq 0 ]; then
