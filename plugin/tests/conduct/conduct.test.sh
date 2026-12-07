@@ -15,6 +15,7 @@ cat >"$TMP/bin/claude" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >"$CONDUCT_TEST_OUT"
 printf 'advisor_off=%s\n' "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-}" >>"$CONDUCT_TEST_OUT"
+printf 'acw=%s\n' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" >>"$CONDUCT_TEST_OUT"
 EOF
 chmod +x "$TMP/bin/claude"
 
@@ -25,11 +26,11 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; echo "     $2"; }
 # Run conduct with a clean env: only the vars the test names reach it.
 run() {
   env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" "$@" sh "$CONDUCT" testorg 2>/dev/null
-  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out")
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out")
 }
 runargs() {
   env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" sh "$CONDUCT" testorg "$@" 2>/dev/null
-  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out")
+  ARGS=$(sed -n 1p "$TMP/out"); ENVL=$(sed -n 2p "$TMP/out"); ACW=$(sed -n 3p "$TMP/out")
 }
 
 run
@@ -51,6 +52,17 @@ run CONDUCT_EFFORT= CONDUCT_AUTOCOMPACT=
 
 run ORGCLAUDE_MODEL=sonnet
 [ "$ARGS" = "--autocompact 1m --effort high --model sonnet" ] && ok "ORGCLAUDE_MODEL fallback honored" || bad "fallback" "args=$ARGS"
+
+# The injected window also rides CLAUDE_CODE_AUTO_COMPACT_WINDOW: a mod (the
+# status-bar HUD) can read the env but never the launch flag.
+run
+[ "$ACW" = "acw=1m" ] && ok "bare conduct: CLAUDE_CODE_AUTO_COMPACT_WINDOW=1m beside --autocompact 1m" || bad "acw default" "$ACW"
+run CONDUCT_AUTOCOMPACT=600k
+[ "$ARGS" = "--autocompact 600k --effort high --model opus" ] && [ "$ACW" = "acw=600k" ] && ok "CONDUCT_AUTOCOMPACT=600k: flag and env agree" || bad "acw override" "args=$ARGS $ACW"
+runargs --autocompact 500k
+[ "$ACW" = "acw=unset" ] && ok "explicit --autocompact: env var not set" || bad "acw explicit" "$ACW"
+run CONDUCT_AUTOCOMPACT=
+[ "$ACW" = "acw=unset" ] && ok "empty CONDUCT_AUTOCOMPACT: env var not set" || bad "acw suppress" "$ACW"
 
 echo "conduct: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
