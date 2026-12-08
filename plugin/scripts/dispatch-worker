@@ -258,6 +258,11 @@ fi
   echo "dispatch-worker: HERDR_ENV!=1, run inside a Herdr-managed pane" >&2
   exit 1
 }
+[ -n "${HERDR_PANE_ID:-}" ] || {
+  echo "dispatch-worker: HERDR_PANE_ID is empty, so the new pane would land next to whatever pane herdr picks, possibly in another workspace. Run from the orchestrator's own pane, or pass HERDR_PANE_ID=<your pane id> (herdr agent list shows it) in this command's env." >&2
+  exit 1
+}
+HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-${HERDR_PANE_ID%%:*}}
 [ "$KIND" = "claude" ] || {
   echo "dispatch-worker: --kind $KIND is not dispatchable: the pointer rides the launch arguments and only the claude CLI takes one; nothing is ever typed into a composer (L11)." >&2
   exit 2
@@ -580,7 +585,7 @@ fi
 # dispatch had no --todo; orch* labels excluded); a
 # reaped pane drops out of the list, so the layout self-heals, no state file.
 if [ -n "$DIR" ]; then
-  set -- pane split --current --direction "$DIR" --no-focus
+  set -- pane split --pane "$HERDR_PANE_ID" --direction "$DIR" --no-focus
 else
   panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
   sel=""
@@ -600,10 +605,8 @@ else
   [ "$n_workers" -gt 0 ] 2>/dev/null || last_worker=""
   if [ -n "$last_worker" ] && [ $((n_workers % 2)) -ne 0 ]; then
     set -- pane split --pane "$last_worker" --direction right --no-focus
-  elif [ -n "${HERDR_PANE_ID:-}" ]; then
-    set -- pane split --pane "$HERDR_PANE_ID" --direction down --no-focus
   else
-    set -- pane split --current --direction down --no-focus
+    set -- pane split --pane "$HERDR_PANE_ID" --direction down --no-focus
   fi
 fi
 if [ -n "$CWD" ]; then
