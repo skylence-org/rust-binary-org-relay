@@ -579,6 +579,19 @@ printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-f --stdin
 sh "$TGS" --todo lane-f --round-only >/dev/null 2>&1; tgrc=$?
 dw --name lane-f --todo lane-f --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
 [ $tgrc -ne 0 ] && [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == null' >/dev/null && printf '%s' "$ERR" | grep -q "round-only exited $tgrc" && ok "m-f: tier-gauge --round-only exiting $tgrc warns (the pointer omits the round; pass --bounce N)" || bad "m-f gauge failure" "tgrc=$tgrc rc=$RC out=$OUT err=$ERR"
+# Placement needs the caller's pane. A shell that is not the orchestrator's
+# pane (an MCP tool shell, a daemon) has HERDR_PANE_ID empty; the split then
+# went to whatever pane herdr picked, in another workspace.
+bd create lane-p --title "p" --body-file "$TMP/brief.md"
+HERDR_PANE_ID= dw --name lane-p --todo lane-p --no-gauge -- --permission-mode bypassPermissions
+[ $RC -ne 0 ] && printf '%s' "$ERR" | grep -q 'HERDR_PANE_ID' && ! grep -q '^pane split' "$HERDR_STUB_LOG" && ! grep -q '^agent start' "$HERDR_STUB_LOG" && ok "empty HERDR_PANE_ID: refused before any split, naming the fix" || bad "pane guard" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+HERDR_PANE_ID= dw --name lane-p --todo lane-p --direction right --no-gauge -- --permission-mode bypassPermissions
+[ $RC -ne 0 ] && ! grep -q '^pane split' "$HERDR_STUB_LOG" && ok "empty HERDR_PANE_ID with --direction: refused too (no --current split)" || bad "pane guard direction" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+# The worker list is read from the caller's own workspace even when
+# HERDR_WORKSPACE_ID is not exported: the workspace is the pane id's prefix.
+unset HERDR_WORKSPACE_ID
+HERDR_PANE_ID=wq9:p1 dw --name lane-p --todo lane-p --no-gauge -- --permission-mode bypassPermissions
+grep -q '^pane list --workspace wq9$' "$HERDR_STUB_LOG" && grep -q '^pane split --pane wq9:p1 ' "$HERDR_STUB_LOG" && ok "workspace taken from the pane id: pane list and split stay in it" || bad "workspace scope" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
