@@ -272,6 +272,16 @@ zsh -ic 'which conduct board dispatch-worker waker-ctl'
 ```
 All four must resolve. Any `not found` means re-diff the block against the snippet above line-by-line — don't assume the markers being present proves the body between them is complete.
 
+**Windows (PowerShell or cmd), 1.9.4.** Neither shell runs an sh script. `scripts/windows/` holds a launcher pair for them: `conduct.cmd` starts Git Bash on the `conduct` next to it, and that one runs the real `scripts/conduct` of the newest installed plugin version (the mtime rule above). Copy both once to a folder on `PATH`; `~\.local\bin` is where the native installer puts `claude.exe`:
+
+```powershell
+$w = (Get-Item "$HOME\.claude\plugins\cache\*\herdr-agent-org\*\scripts\windows" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+Copy-Item "$w\conduct", "$w\conduct.cmd" "$HOME\.local\bin\"
+Get-Command conduct   # Source must end in conduct.cmd
+```
+
+It needs Git for Windows; a `bash.exe` outside `%ProgramFiles%\Git\bin` is named with `CLAUDE_CODE_GIT_BASH_PATH`. Measured 2026-12-10 on Windows 11 with Git for Windows bash 5.2 and a stub `claude`: `conduct <org>` from PowerShell and from cmd creates the board and starts claude with the injected defaults; a native process sees `HERDR_ORG_ROOT` as `C:/...`, and `board` reads that form as well as `/c/...`. Only `conduct` has a launcher: `board` and the other scripts stay sh and run from Git Bash as they are. S2 (daemon, wakers) is unmeasured on Windows.
+
 **Do NOT reimplement `conduct` as a shell function that warns on a missing board and starts claude anyway.** That was the original form and it cost ~25 minutes on 2026-07-30: the warning went to stderr microseconds before a full-screen TUI took the terminal, so the operator rarely saw it and the agent never did. From inside, the org simply had no board and every call fell back to `~/.herdr-org/default`. A typo'd org name was indistinguishable from a new one. Create the board or refuse to start; do not warn and continue.
 
 The equivalent by hand:
