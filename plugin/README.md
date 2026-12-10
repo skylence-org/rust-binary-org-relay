@@ -130,6 +130,12 @@ Exit codes: `2` usage error or invalid name, `1` board creation failed, `127`
 claude not on PATH. Otherwise conduct `exec`s claude, so the exit code you see
 is claude's own. Run with no arguments to print usage plus the existing orgs.
 
+Windows (1.9.4): PowerShell and cmd cannot run an sh script, so `scripts/windows/`
+ships a launcher pair, `conduct.cmd` and `conduct`. Copied once to a folder on
+`PATH`, it runs this `conduct` under Git Bash from the newest installed plugin
+version; [Setup](skills/herdr-setup/SKILL.md) S3 has the commands. It exits `127`
+as well when Git Bash or the plugin is missing.
+
 `conduct` exports `HERDR_ORG_ROOT`, puts `scripts/` on `PATH`, creates the board
 when it is missing, and then `exec`s claude. It is a script rather than a shell
 function on purpose: those two variables only need to reach the CLAUDE PROCESS —

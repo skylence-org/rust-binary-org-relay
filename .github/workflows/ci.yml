@@ -64,5 +64,23 @@ jobs:
         run: sh plugin/tests/hooks/org-stop-gate.test.sh
       - name: conduct launch-defaults suite
         run: sh plugin/tests/conduct/conduct.test.sh
+      - name: conduct Windows launcher suite (sh half)
+        run: sh plugin/tests/conduct/conduct-windows.test.sh
       - name: suites still stub Jev
         run: grep -q JEV_STUB_ANSWERS plugin/tests/jev/gauge.test.sh
+
+  # conduct through its Windows launcher. Git Bash and cmd.exe exist only
+  # here, and a Windows checkout gives the sh scripts CRLF line ends, as a
+  # plugin install on a box with core.autocrlf=true does.
+  plugin-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: conduct launch-defaults suite under Git Bash
+        run: sh plugin/tests/conduct/conduct.test.sh
+      - name: conduct Windows launcher suite (sh and cmd halves)
+        run: sh plugin/tests/conduct/conduct-windows.test.sh
