@@ -1,0 +1,4 @@
+# Static C runtime: the Windows binary runs on a box without the Visual C++
+# redistributable, as the musl builds run on any Linux.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
