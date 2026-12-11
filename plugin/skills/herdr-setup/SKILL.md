@@ -1,6 +1,6 @@
 ---
 name: herdr-setup
-description: 'One-shot playbook to bootstrap a fresh macOS box from "herdr installed" to "org-ready": preflight, org-relay message-bus wiring (daemon + claude MCP connection), native session-ping wiring (SendMessage/ListAgents, S2c), legacy org-waker wiring, optional ActivityWatch context (aw-context install + category sync), board bootstrap, ecosystem plugin picks, and an end-to-end verification checklist. Invoke when the operator says "set up herdr for the org".'
+description: 'One-shot playbook to bootstrap a fresh macOS box from "herdr installed" to "org-ready": preflight, org-relay message-bus wiring (daemon + claude MCP connection), native session-ping wiring (SendMessage/ListAgents, S2c), legacy org-waker wiring, optional ActivityWatch context (aw-context install + category sync), board bootstrap, ecosystem plugin picks, and an end-to-end verification checklist. Also holds the Windows steps that exist so far: starting the relay by hand (S2) and the conduct launcher (S3). Invoke when the operator says "set up herdr for the org".'
 ---
 
 # Herdr org bootstrap (one-shot)
