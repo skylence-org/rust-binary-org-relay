@@ -136,6 +136,11 @@ ships a launcher pair, `conduct.cmd` and `conduct`. Copied once to a folder on
 version; [Setup](skills/herdr-setup/SKILL.md) S3 has the commands. It exits `127`
 as well when Git Bash or the plugin is missing.
 
+Windows (1.9.5): the plugin also ships `bin/org-relay-windows-x64.exe` (x64,
+static C runtime), and `bin/org-relay` picks it under Git Bash. Nothing
+installs or supervises the relay there; [Setup](skills/herdr-setup/SKILL.md)
+S2 has the commands to start it by hand.
+
 `conduct` exports `HERDR_ORG_ROOT`, puts `scripts/` on `PATH`, creates the board
 when it is missing, and then `exec`s claude. It is a script rather than a shell
 function on purpose: those two variables only need to reach the CLAUDE PROCESS —

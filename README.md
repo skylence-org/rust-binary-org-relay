@@ -26,9 +26,18 @@ daemon serves every skill byte-for-byte.
 
 **Release:** bump `version` in Cargo.toml, merge, push tag `v<version>`. The
 Release workflow builds `org-relay-darwin-arm64`, `org-relay-darwin-x64`,
-`org-relay-linux-x64` and `org-relay-linux-arm64` (static musl), checks each
-reports a `clean` build, and attaches them plus `SHA256SUMS` to the release.
+`org-relay-linux-x64` and `org-relay-linux-arm64` (static musl) and, from
+1.9.5, `org-relay-windows-x64.exe` (static C runtime), checks each reports a
+`clean` build, and attaches them plus `SHA256SUMS` to the release.
 Then bump the pinned version in the marketplace's `herdr-plugins/org-relay/relay-ctl`.
+
+**Windows (1.9.5):** x64 only. `relay-ctl install-daemon` puts the daemon under
+launchd and Windows has no counterpart yet, so the Windows binary is started
+by hand from the plugin's `bin/` (herdr-setup S2 has the commands).
+`.gitattributes` pins `skills/` to LF: the files are compiled in, and a
+checkout with `core.autocrlf=true` fails the frontmatter parse. The nudge
+watchdog is off there: `nudge-deliver` is not next to an installed binary, and
+the watchdog runs it with `/bin/sh`.
 
 **Local build:** `cargo build --release`; point the plugin at it with
 `ORG_RELAY_BIN=$PWD/target/release/org-relay relay-ctl install-daemon`.
@@ -137,4 +146,4 @@ send → task handle → tasks/get result → gate re-arms for a fresh session �
 in-call timeout with retry:true). Deploy: `cargo build --release`, then re-run
 `sh relay-ctl install-daemon` so launchd runs the 1.0 binary.
 
-**Claude plugin:** `plugin/` is the herdr-agent-org Claude Code plugin (scripts, hooks, herdr-setup, its test suites). Each release publishes it with the four binaries (`plugin/bin/org-relay` picks one) to the `dist` branch, which the claudecode-jev-marketplace entry installs from. `tools/check-plugin.sh` holds its wiring invariants.
+**Claude plugin:** `plugin/` is the herdr-agent-org Claude Code plugin (scripts, hooks, herdr-setup, its test suites). Each release publishes it with the binaries (`plugin/bin/org-relay` picks one) to the `dist` branch, which the claudecode-jev-marketplace entry installs from. `tools/check-plugin.sh` holds its wiring invariants.
