@@ -1,7 +1,8 @@
 # Push a tag like v1.5.0 (matching Cargo.toml) to release: builds org-relay
-# for macOS (arm64, x64) and Linux (static musl, x64, arm64), refuses any
-# binary that does not attest a clean build, and attaches the binaries plus
-# SHA256SUMS to a GitHub release. The marketplace's relay-ctl downloads them.
+# for macOS (arm64, x64), Linux (static musl, x64, arm64) and Windows (x64,
+# static C runtime), refuses any binary that does not attest a clean build,
+# and attaches the binaries plus SHA256SUMS to a GitHub release. The
+# marketplace's relay-ctl downloads them.
 name: Release
 
 on:
@@ -27,6 +28,7 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, name: org-relay-darwin-x64 }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: org-relay-linux-x64, musl: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: org-relay-linux-arm64, musl: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: org-relay-windows-x64.exe, exe: .exe }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -56,7 +58,7 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}"
           # Outside the checkout: build.rs counts untracked files as dirty.
           mkdir -p "$RUNNER_TEMP/out"
-          cp "target/${{ matrix.target }}/release/org-relay" "$RUNNER_TEMP/out/${{ matrix.name }}"
+          cp "target/${{ matrix.target }}/release/org-relay${{ matrix.exe }}" "$RUNNER_TEMP/out/${{ matrix.name }}"
 
       # relay-ctl install-daemon refuses a dirty build; prove this one is clean.
       # (x64 macOS cross-builds on an arm runner; Rosetta may be absent.)
@@ -72,6 +74,17 @@ jobs:
       - name: Runs on old glibc (debian:11)
         if: matrix.musl
         run: docker run --rm -v "$RUNNER_TEMP/out:/b:ro" debian:11 /b/${{ matrix.name }} --version
+
+      # .cargo/config.toml links the C runtime in; a dynamic build would
+      # import VCRUNTIME140.dll and fail on a box without the redistributable.
+      - name: Needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if grep -a -q -i 'vcruntime140' "$RUNNER_TEMP/out/${{ matrix.name }}"; then
+            echo "::error::${{ matrix.name }} imports the Visual C++ runtime"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

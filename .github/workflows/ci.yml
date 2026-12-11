@@ -36,6 +36,25 @@ jobs:
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh
 
+  # The crate on Windows: the release ships org-relay-windows-x64.exe. Git for
+  # Windows checks out with core.autocrlf=true by default, which is why
+  # .gitattributes pins skills/ to LF. shell: bash is Git Bash: the smokes are
+  # sh scripts that call curl and jq.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: skills smoke (served over MCP, not guide-gated)
+        run: sh test/skills_smoke.sh
+      - name: concurrency smoke
+        run: sh test/concurrency_smoke.sh
+
   # The herdr-agent-org Claude plugin (plugin/), published with the binaries
   # on the dist branch. Shell only: stubbed herdr, stubbed Jev, temp dbs.
   plugin:
@@ -66,12 +85,15 @@ jobs:
         run: sh plugin/tests/conduct/conduct.test.sh
       - name: conduct Windows launcher suite (sh half)
         run: sh plugin/tests/conduct/conduct-windows.test.sh
+      # macos-latest is arm64; the release builds its x64 binary there too.
+      - name: org-relay launcher suite
+        run: sh plugin/tests/bin/org-relay.test.sh ${{ matrix.os == 'macos-latest' && 'darwin-arm64' || 'linux-x64' }}
       - name: suites still stub Jev
         run: grep -q JEV_STUB_ANSWERS plugin/tests/jev/gauge.test.sh
 
-  # conduct through its Windows launcher. Git Bash and cmd.exe exist only
-  # here, and a Windows checkout gives the sh scripts CRLF line ends, as a
-  # plugin install on a box with core.autocrlf=true does.
+  # conduct and bin/org-relay through their Windows paths. Git Bash and
+  # cmd.exe exist only here, and a Windows checkout gives the sh scripts CRLF
+  # line ends, as a plugin install on a box with core.autocrlf=true does.
   plugin-windows:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -84,3 +106,5 @@ jobs:
         run: sh plugin/tests/conduct/conduct.test.sh
       - name: conduct Windows launcher suite (sh and cmd halves)
         run: sh plugin/tests/conduct/conduct-windows.test.sh
+      - name: org-relay launcher suite
+        run: sh plugin/tests/bin/org-relay.test.sh windows-x64.exe

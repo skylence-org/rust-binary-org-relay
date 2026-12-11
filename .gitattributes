@@ -1,0 +1,4 @@
+# skills/ is compiled into the binary (include_str! in src/skills.rs) and the
+# frontmatter parser reads LF. Without this pin a Windows checkout with
+# core.autocrlf=true bakes CRLF into the build and no skill parses.
+skills/** text eol=lf
