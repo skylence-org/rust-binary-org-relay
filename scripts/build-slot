@@ -1,0 +1,135 @@
+#!/bin/sh
+# build-slot: machine-wide compile serializer (one build at a time).
+# Usage: build-slot cargo clippy --all-targets -- -D warnings
+#        build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ...
+# mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
+#
+# --worker-check (L7 amendment PROPOSAL, 0.1.11; dropped by reverting its
+# commits, command in the README): the ONE compile-only check a lane worker may run on its own crate
+# before [DONE]. Only `cargo check ...` or `cargo clippy ...` are accepted;
+# anything that runs tests (`test`, `nextest`, `--tests` with `test`), builds
+# artifacts (`build`, `run`, `bench`) or is not cargo is refused (exit 2). It
+# queues on the same lock as every gate build, so one compile still runs at a
+# time machine-wide, and it runs ONCE per lane and round: a second call for
+# the same --lane and --round is refused (exit 3; marker in
+# ${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-<lane>-r<round>), also
+# when two calls queued on the slot together (the marker is re-tested once
+# the lock is held, review M4). Tests stay orchestrator-only.
+set -u
+LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
+STALE="${BUILD_SLOT_STALE:-7200}"
+WORKER=0; LANE=""; ROUND=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --worker-check) WORKER=1; shift ;;
+    --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
+    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ "$#" -ge 1 ] || { echo "usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..." >&2; exit 2; }
+case " $* " in
+  *nextest*) echo "build-slot: cargo-nextest is OPERATOR-ONLY (banned 2026-06-06, froze the machine); not running it" >&2; exit 2 ;;
+esac
+MARKER=""
+if [ "$WORKER" -eq 1 ]; then
+  printf '%s' "$LANE" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "build-slot: --worker-check needs --lane <slug> (the lane todo slug)" >&2; exit 2; }
+  case "$ROUND" in [1-9]|[1-9][0-9]) ;; *) echo "build-slot: --round takes a round number, got '$ROUND'" >&2; exit 2 ;; esac
+  [ "$1" = cargo ] || { echo "build-slot: --worker-check runs cargo check or cargo clippy only, not '$1' (L7)" >&2; exit 2; }
+  case "${2:-}" in
+    check|clippy) ;;
+    *) echo "build-slot: --worker-check runs cargo check or cargo clippy only, not 'cargo ${2:-}'; tests and builds stay with the orchestrator's gate (L7)" >&2; exit 2 ;;
+  esac
+  for a in "$@"; do
+    case "$a" in test|build|run|bench) echo "build-slot: --worker-check refuses '$a' in the args; compile-only (L7)" >&2; exit 2 ;; esac
+  done
+  MARKER="${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-${LANE}-r${ROUND}"
+  if [ -e "$MARKER" ]; then
+    echo "build-slot: lane $LANE already ran its one --worker-check for round $ROUND ($(cat "$MARKER" 2>/dev/null)); report it, the orchestrator's gate does the rest (L7)" >&2
+    exit 3
+  fi
+fi
+announced=0
+# Reclaim ONLY the lock instance that was judged dead or stale (#23). Between
+# reading a holder's pid and acting on it, that holder can release normally
+# and another waiter can take the slot with a fresh lock; a bare rm -rf then
+# deletes that live lock and two callers run at once. So the lock is renamed
+# aside atomically, the moved instance is re-checked (the same pid it was
+# judged by, and for a stale one still past the TTL), and a lock that turns
+# out live is put back. When it cannot be put back (the slot was taken again
+# meanwhile), this call stops loudly and never runs (exit 4). Same mkdir lock
+# and pid file as before, so skyline_run's lock_path still interoperates.
+reclaim() {
+  aside="$LOCK.reclaim.$$"
+  mv "$LOCK" "$aside" 2>/dev/null || return 0   # already gone: retry mkdir
+  [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_MOVE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_MOVE"
+  apid=$(cat "$aside/pid" 2>/dev/null || true)
+  if [ "$apid" = "$2" ]; then
+    if [ "$1" = dead ]; then rm -rf "$aside"; return 0; fi
+    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null || echo "$anow")
+    if [ $((anow - amt)) -gt "$STALE" ]; then rm -rf "$aside"; return 0; fi
+  fi
+  # A live lock was moved aside: put it back.
+  if [ ! -e "$LOCK" ] && mv "$aside" "$LOCK" 2>/dev/null && [ ! -e "$aside" ] && [ ! -e "$LOCK/$(basename "$aside")" ]; then
+    return 0
+  fi
+  echo "build-slot: reclaim race (#23): a LIVE lock (pid ${apid:-none}) was moved aside from $LOCK and could not be put back because the slot was taken again; NOT running. Inspect $aside (or $LOCK/$(basename "$aside")) and $LOCK by hand." >&2
+  exit 4
+}
+# The slot is held only once THIS shell created the pid file with O_EXCL
+# (noclobber). A mkdir alone is not trusted: on ubuntu-26.04 CI, whose mkdir
+# is uutils coreutils 0.10.0, two waiters that woke together both got exit 0
+# from `mkdir` on the same path and both ran (measured 2026-11-30, 3 of 3
+# replays); the O_EXCL open is the kernel's
+# and lets exactly one through. A waiter that loses it waits like any other.
+while ! { mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null; }; do
+  pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  # Test hook (#23): widen the read->reclaim window so a suite can pin the
+  # interleaving (tests/gate/build-slot-lock.test.sh). Unset: no pause.
+  [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_READ:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_READ"
+  if [ -n "${pid:-}" ] && ! kill -0 "$pid" 2>/dev/null; then
+    reclaim dead "$pid"   # owner died
+    continue
+  fi
+  # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
+  # filesystem report, so a BSD-first chain never fell back on Linux and the
+  # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
+  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || echo "$now")
+  # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
+  # between mkdir and the pid write, or a reclaimer moved the dir back empty.
+  # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
+  if [ -z "${pid:-}" ] && [ $((now - mt)) -gt "${BUILD_SLOT_PIDLESS_GRACE:-30}" ]; then
+    reclaim dead ""
+    continue
+  fi
+  if [ $((now - mt)) -gt "$STALE" ]; then
+    reclaim stale "${pid:-}"   # stale beyond TTL
+    continue
+  fi
+  if [ "$announced" -eq 0 ]; then
+    echo "build-slot: waiting for $LOCK (held by pid ${pid:-unknown})" >&2
+    announced=1
+  fi
+  sleep 5
+done
+echo $$ > "$LOCK/pid" 2>/dev/null
+# Test hook (#26): widen the window between the pid write and the guard below.
+[ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE"
+# Guard (#26): a reclaimer may have removed or replaced the lock dir in the
+# open-to-write window. Unless the pid file names THIS shell, the slot is not
+# ours: stop before running (exit 4).
+[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] || { echo "build-slot: lock $LOCK was displaced right after it was taken (#26); NOT running" >&2; exit 4; }
+# Release ONLY an owned lock (#24 m1): if this lock was displaced (reclaim race,
+# exit 4 path) and another caller now holds the slot, its live lock stays.
+trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"' EXIT INT TERM
+# The marker is re-tested and written once the slot is held: a refused or
+# abandoned wait never spends the lane's one check, and of two calls that
+# queued together only the first to hold the lock runs (review M4).
+if [ -n "$MARKER" ]; then
+  if [ -e "$MARKER" ]; then
+    echo "build-slot: lane $LANE already ran its one --worker-check for round $ROUND ($(cat "$MARKER" 2>/dev/null)) while this call waited for the slot; report it, the orchestrator's gate does the rest (L7)" >&2
+    exit 3
+  fi
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$MARKER"
+fi
+"$@"

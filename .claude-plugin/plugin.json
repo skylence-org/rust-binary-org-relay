@@ -1,0 +1,24 @@
+{
+  "name": "herdr-agent-org",
+  "version": "1.9.6",
+  "description": "Skylence agent-org on the Herdr substrate, for Claude Code, with TypeSafe Jev measuring two laws the orchestrator used to judge from memory. Forked from multi-llm-marketplace's herdr-agent-org-claude 2.4.1 (seven role skills: orchestrator, herdr-worker, replacer, org-audit, architect, fleet, herdr control surface; filesystem board CLI; org-relay MCP bus; native ping plane; three session-discipline hooks) — all of that is unchanged. Added: scripts/tier-gauge, called by dispatch-worker before any pane exists (L17 TIER BY BRIEF, measured: one Jev request over the brief — work tier as a Choice over descriptions of the work, risk, brief-template lint — refuses a cheap tier on a non-mechanical brief, warns on a hard brief below the top tier, never auto-upgrades, files [TIER-GAUGE: ...] on the todo); scripts/review-gate-check at ACCEPT step 1 (L10 REVIEW GATE, measured: changed lines counted in code, four surface Nouls over the review package, MANDATORY-REVIEW / WAIVABLE / WAIVABLE-UNGAUGED); and scripts/jev, the shared POSIX-sh door to the API (fail-open, cached, audited, stub mode). One Jev request per lane per event, never per tool call; no TYPESAFE_API_KEY means the org runs exactly as upstream. Install INSTEAD OF herdr-agent-org-claude, not beside it. Requires herdr >= 0.7 and HERDR_ENV=1. 0.1.6: dispatch-worker stops on a hard brief below the top tier until --upgrade-reason or --keep-tier, adds --relaunch (model change by reap and relaunch, never a composer /model) and --accept-trust (content-free keys on the startup folder-trust dialog), puts the exact board command in the pointer, and records its own lane for the stop gate; the gate no longer holds a keyless or --help dispatch in flight forever; board fails with one line naming the fix instead of falling back to ~/.herdr-org/default; review packages and review-gate-check diff three-dot; review lanes skip the milestone lint; doctrine: rulings travel by relay, list before delete, rule on the divergence class, a DIGEST per bounce, which-wins on mechanism vs test, push beats promote in PR lanes, long commands go to the background, reviews probe the real entry point. 0.1.7: tier-gauge gauges a bounced or replacer lane on its latest [BOUNCE] DIGEST and ruling (source=bounce), never the original brief, and adds --show-brief; the stop gate holds a keyless line only for an unfinished named lane in this workspace, ends a keyed line whose agent is gone, and marks stages inside for/if/else/{ }; the README gains a CALIBRATION section for the tier criteria overlay. 0.1.8: dispatch-worker --replacer [--bounce N] builds the replacer/bounce pointer (herdr-replacer skill, exact board command, lane tree tip, round auto-detected from [BOUNCE r/n]); scripts/integration-gate is the L7 merged-state gate outside build-slot (local detached merge of the base, one log per command, failing tests named, --known-fail, tip always restored, MERGE-CONFLICT exit 3, relay-ctl job wake); scripts/review-package writes the whole-PR (three-dot) or delta (two-dot) review package and templates/reviewer-delta-brief.md scopes a round-2 reviewer to the bounce FIXES; scripts/jev-questions.json ships the two-session tier calibration.",
+  "author": {
+    "name": "Skylence",
+    "url": "https://github.com/skylence-org"
+  },
+  "homepage": "https://github.com/skylence-org/claudecode-jev-marketplace",
+  "repository": "https://github.com/skylence-org/claudecode-jev-marketplace",
+  "license": "MIT",
+  "keywords": [
+    "agent-org",
+    "herdr",
+    "orchestrator",
+    "multi-agent",
+    "claude",
+    "typesafe",
+    "jev",
+    "system-one",
+    "no-fusion",
+    "build-slot"
+  ]
+}

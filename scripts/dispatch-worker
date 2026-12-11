@@ -1,0 +1,976 @@
+#!/bin/sh
+# dispatch-worker: split a sibling pane, start a named agent, send a pointer
+# prompt, and report what the agent actually came up as.
+#
+# Usage:
+#   dispatch-worker --name NAME [--kind KIND] [--cwd PATH] [--direction right|down] \
+#                   [--todo SLUG] [--prompt TEXT] [--timeout MS] [--model M] [--relay-to ORCH] \
+#                   [--wake-target ORCH] [--beat-note TEXT] [--upgrade-reason TEXT] [--no-gauge] \
+#                   [--keep-tier TEXT] [--accept-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
+#   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
+#                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
+#   --relaunch carries only what is passed again: the old lane's other agent
+#   args (--effort, --advisor, ...) and its waker registration are dropped
+#   unless repeated on the relaunch.
+#
+# With no --direction, placement is automatic: the first worker splits the
+# orchestrator pane DOWN, later workers split the last live worker pane
+# RIGHT, and after every 2 live workers a fresh row is seeded below the
+# orchestrator (rows of at most 2). An explicit --direction forces a legacy
+# split of the current pane and skips the layout logic.
+#
+# Lane kind is claude (L11). The doctrinal defaults are filled in when you
+# did not pass them, so silence at dispatch cannot resolve to whatever the box
+# happens to be installed at (marketplace#32; 0.1.11: the box's settings.json
+# effortLevel and advisorModel leaked into lanes, [LAW-FRICTION: L17] on
+# i56-ra-channel):
+#   no --model  -> --model sonnet (--reviewer: --model opus)
+#   no --effort -> the model's own default effort (1.9.0): haiku -> medium,
+#                  sonnet, opus, fable -> high, anything else -> medium.
+#                  Measured (Anthropic, Opus/Sonnet 5.5): Sonnet at medium
+#                  scored 7-15 points below its high; Haiku at low skips
+#                  checks; Opus xhigh bought ~1 point for ~2.5x the cost.
+#   no --advisor -> the pane gets CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1, so a box
+#                   default advisorModel never reaches the lane (Claude Code has
+#                   no flag that turns the advisor OFF; --advisor <m> only turns
+#                   it on; the env var is undocumented, probed on 2.1.332)
+# Asking for anything above that default REQUIRES --upgrade-reason: a model
+# above sonnet (opus, fable; opus is the default for --reviewer), or an effort
+# above the chosen model's default. The reason is filed on the lane todo as
+# [MODEL: ...] / [EFFORT: ...] per L17.
+# --reviewer marks a reviewer lane (L10): opus at high is its default; a
+# reviewer below opus (sonnet for a small or mechanical diff) needs
+# --keep-tier "<why>", filed as [TIER-KEPT: ...].
+# An --advisor <m> in the agent args is likewise above the default (none) and
+# requires --upgrade-reason; it is filed on the lane todo as [ADVISOR: ...].
+#
+# RELAY TARGET (0.1.11): the pointer names the exact relay_send `to=` for the
+# close-out: the orchestrator's RELAY name, the agent= of its relay_await,
+# which need not be any herdr agent name (review I3: the binary-skyline
+# orchestrator pane has herdr name null). --relay-to NAME, else
+# $HERDR_ORG_RELAY_TO (exported in the pane shell at Board bootstrap). The
+# caller pane's herdr agent name is only a stderr note when it differs;
+# --wake-target is never a fallback (it is a herdr name too). Unresolved warns
+# on stderr and the pointer says "the orchestrator's relay name ... from the
+# brief" (relay 2079 went to a native session name and sat unread ~1h).
+#
+# LAUNCH BUDGET (0.1.11): herdr types `claude <args> '<pointer>'` into the pane
+# shell: bare `claude`, the plain args as given, the pointer single-quoted
+# with each ' as '\'' (captured live 2026-11-30, herdr 0.7.5, through zsh
+# preexec in a probe pane: 173 bytes, equal to launch_len; pinned in
+# tests/jev/dispatch.test.sh, review M6), and the macOS tty input limit is
+# 1024 bytes: a pty probe (executed 2026-11-30) delivered a typed 1023-byte
+# line plus its newline, and nothing at all for 1024, 1025 or 1100 bytes plus
+# newline.
+# Live, the ~1070-byte replacer line truncated at ~1058 with its quote
+# unclosed, identically on every attempt (lore 565), so claude never started
+# (`timed out waiting for agent startup`). Pointers name the board command
+# once, and a DEFAULT pointer whose launch line is over $DISPATCH_LAUNCH_MAX
+# bytes (default 900) is filed on the todo as a **[POINTER]** comment and a
+# short one that points at it is launched; a custom --prompt over budget, or
+# one with no --todo, is refused (exit 2, review M3). That budget is the
+# fix. A start that still times out closes its pane, files [INCIDENT] on the
+# todo, and is retried ONCE in a fresh split (transient timeouts only); a
+# failed start closes the pane it split, and so, best-effort, does an
+# interrupt (the trap runs after the foreground start returns; never on
+# SIGKILL).
+#
+# TIER GAUGE (herdr-agent-org): with --todo, the brief is measured once by
+# scripts/tier-gauge (one Jev request: work tier, risk, brief-template lint)
+# before the pane is split. A cheap tier (--model haiku) on a
+# brief the gauge reads as not mechanical is REFUSED (exit 2), the same hard
+# stop as a missing --upgrade-reason. A HARD brief on a non-top tier
+# (verdict line `upgrade=advised`) also stops before any pane exists, until
+# the orchestrator chooses: --model opus --upgrade-reason "<why>" (files
+# [MODEL: ...]) or --keep-tier "<why>" (files [TIER-KEPT: model=<m>
+# brief_tier=<tier>, <why>]).
+# The gauge never auto-upgrades. A missing template item only warns. The
+# verdict line is filed on the todo as
+# [TIER-GAUGE: ...]. Jev unavailable (no TYPESAFE_API_KEY) means ungauged and
+# the dispatch proceeds as before. --no-gauge skips it; file the L13 reason.
+#
+# RELAUNCH (change a just-started worker's model without a composer /model):
+# --relaunch NAME reaps that lane's current pane and starts the same agent
+# name in the same lane tree (the agent's cwd unless --cwd) with the same
+# todo (its '<name>: <todo>' pane label unless --todo) and the default launch
+# pointer. --model M is shorthand for `-- --model M`; with no agent args the
+# relaunch passes --permission-mode bypassPermissions. An upgrade needs
+# --upgrade-reason ([MODEL: ...]); anything else needs --keep-tier
+# ([TIER-KEPT: model=<m> brief_tier=ungauged|<tier>, <why>]); both file [RELAUNCH: <old pane> -> <new
+# pane>, <why>]. Refused when the todo is verified/complete or the lane tree
+# is missing.
+#
+# A Claude lane worker also needs full-auto args, which are NOT applied for you:
+#   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
+#     -- --permission-mode bypassPermissions
+#
+# The --cwd should be the lane tree the orchestrator already created MCP-first
+# (skyline_workspace_create with an absolute from_path), not a bare checkout.
+#
+# Requires HERDR_ENV=1. Prints a JSON summary on stdout.
+# Also labels the new pane "<name>: <todo>" so the lane stays identifiable in
+# the sidebar after its agent is reaped (L18).
+# Board side-effects when --todo is set: set-owner, set-status in_progress, and
+# the upgrade filing when there is one.
+# After the launch, dispatch-worker waits up to 15s for the agent to reach
+# working and reports submit=launch-arg|launch-arg-unconfirmed in the JSON
+# summary; unconfirmed means read the pane, then reap and re-dispatch (L11).
+# FOLDER TRUST: a lane tree Claude Code has never seen opens on its "Quick
+# safety check ... one you trust?" dialog (trust is per directory; a parent's
+# entry does not inherit). The summary then reports state=trust-prompt and
+# trust=prompt. --accept-trust answers it with content-free keys only, the
+# one L11 exception besides esc, chosen from the frame: `enter` ONLY while the
+# frame shows "❯ ... Yes, I trust this folder"; while "❯ ... No, exit" is
+# selected, the key that moves toward Yes (`up` when Yes is listed above No,
+# else `down`), and when the selection does not move, ONE retry with the
+# opposite key (it covers a lost key, an unsupported key name, and a list that
+# wraps; `up` as a herdr key name is by reading, `down` was used live); no key
+# at all while neither line shows as selected. At most two moves. Every
+# decision reads a SETTLED frame, two identical consecutive reads 0.5 s apart,
+# so a transient ❯ Yes painted between two queued moves never earns an enter
+# (review M1), and enter is never sent after the second, flipped move: a
+# settled Yes then can be the first key's repaint with the flipped key still
+# queued (review M1-r2). Reports trust=accepted once enter went to a selected
+# Yes, and trust=unconfirmed when it never did (enter not sent).
+# The default pointer carries the exact board command for the lane
+# (env HERDR_ORG_ROOT=<root> <abs>/board), so a worker's skyline-routed
+# shell, which has neither scripts/ on PATH nor HERDR_ORG_ROOT, can paste it.
+# REPLACER (marketplace#11): --replacer swaps the default pointer for the
+# replacer/bounce pointer: the lane tree's tip (git -C <cwd> rev-parse --short
+# HEAD), the exact board command, the herdr-replacer skill, and, on a bounce,
+# the round, with the order to implement ONLY that bounce comment's FIXES.
+# It needs --todo and a --cwd that is a git tree, and refuses --prompt
+# (exit 2). --bounce N (1, 2 or 3) names the round; without it the round is
+# `tier-gauge --todo <slug> --round-only`, the parser the gauge itself uses:
+# the LAST comment whose first line starts with `**[BOUNCE r/n]` or
+# `[BOUNCE 4 / ESCALATION]`, after the board's own `## Comments`. Round 4
+# points at the ESCALATION comment. No bounce comment omits the clause; a
+# failing tier-gauge or a detected round outside 1-4 warns and omits it.
+# Every other flag applies unchanged; the JSON summary adds replacer, tip,
+# bounce.
+# The lane is also appended to this session's org-stop-gate marker, so a
+# dispatch run from inside a script is not invisible to the gate.
+# With --wake-target (or HERDR_ORG_WAKER_TARGET set) and the org-waker herdr
+# plugin installed, the lane is registered so its settle, block, or death
+# rings the conductor (L6); optional --beat-note TEXT is stored with the
+# registration and appended to every wake ring as `NOTE: <text>`.
+# Absent wake-target or plugin, dispatch proceeds unregistered.
+set -eu
+
+HERDR="${HERDR_BIN_PATH:-herdr}"
+NAME=""
+KIND="claude"
+CWD=""
+DIR=""   # empty = auto layout (down below orchestrator, then right, rows of 2)
+TODO=""
+PROMPT=""
+TIMEOUT="60000"
+UPGRADE_REASON=""
+WAKE_TARGET="${HERDR_ORG_WAKER_TARGET:-}"
+BEAT_NOTE=""
+EXTRA_ARGS=""
+NO_GAUGE=0
+ACCEPT_TRUST=0
+KEEP_TIER=""
+RELAUNCH=""
+REPLACER=0
+BOUNCE_N=""
+TIP=""
+TOP_MODEL=""
+RELAY_TO=""
+LAUNCH_MAX="${DISPATCH_LAUNCH_MAX:-900}"
+NO_ADVISOR=0
+REVIEWER=0
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+BOARD=""
+if command -v board >/dev/null 2>&1; then
+  BOARD="board"
+elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -x "$CLAUDE_PLUGIN_ROOT/scripts/board" ]; then
+  BOARD="$CLAUDE_PLUGIN_ROOT/scripts/board"
+elif [ -x "$HERE/board" ]; then
+  BOARD="$HERE/board"
+fi
+
+usage() {
+  awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0"
+  exit 2
+}
+
+# Value following FLAG in a space-joined argument string, or empty. Both the
+# `FLAG VALUE` and the `FLAG=VALUE` forms count (review M2: `--effort=high`
+# was missed and a second --effort medium appended).
+arg_value() {
+  printf '%s\n' "$2" | awk -v f="$1" '{for(i=1;i<=NF;i++){ if($i==f && i<NF){print $(i+1); exit} if(index($i, f "=")==1){print substr($i, length(f)+2); exit} }}'
+}
+
+# The doctrine's default effort for a model (1.9.0, see the header).
+model_effort() {
+  case "$1" in
+    *haiku*) echo medium ;;
+    *sonnet*|*opus*|*fable*|*mythos*) echo high ;;
+    *) echo medium ;;
+  esac
+}
+effort_rank() {
+  case "$1" in low) echo 1 ;; medium) echo 2 ;; high) echo 3 ;; xhigh) echo 4 ;; max) echo 5 ;; *) echo 0 ;; esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --name) NAME=$2; shift 2 ;;
+    --kind) KIND=$2; shift 2 ;;
+    --cwd) CWD=$2; shift 2 ;;
+    --direction) DIR=$2; shift 2 ;;
+    --todo) TODO=$2; shift 2 ;;
+    --prompt) PROMPT=$2; shift 2 ;;
+    --timeout) TIMEOUT=$2; shift 2 ;;
+    --upgrade-reason) UPGRADE_REASON=$2; shift 2 ;;
+    --keep-tier) KEEP_TIER=$2; shift 2 ;;
+    --relaunch) RELAUNCH=$2; NAME=$2; shift 2 ;;
+    --model) TOP_MODEL=$2; shift 2 ;;
+    --wake-target) WAKE_TARGET=$2; shift 2 ;;
+    --beat-note) BEAT_NOTE=$2; shift 2 ;;
+    --relay-to) RELAY_TO=$2; shift 2 ;;
+    --no-gauge) NO_GAUGE=1; shift ;;
+    --accept-trust) ACCEPT_TRUST=1; shift ;;
+    --replacer) REPLACER=1; shift ;;
+    --reviewer) REVIEWER=1; shift ;;
+    --bounce) BOUNCE_N=$2; shift 2 ;;
+    --) shift; EXTRA_ARGS=$*; break ;;
+    -h|--help) usage ;;
+    *) echo "dispatch-worker: unknown arg $1" >&2; usage ;;
+  esac
+done
+# A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
+# the reviewer default cannot be lost by a forgotten flag (L10).
+case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
+
+[ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
+# herdr rejects an invalid agent name immediately with a clear error; catching
+# it before the pane split saves the 10-try retry loop that turned this
+# deterministic input error into a generic failure (marketplace#128).
+if [ "${#NAME}" -gt 32 ] || ! printf '%s' "$NAME" | LC_ALL=C grep -qE '^[a-z][a-z0-9_-]*$'; then
+  echo "dispatch-worker: invalid --name '$NAME' (${#NAME} chars): agent names match ^[a-z][a-z0-9_-]{0,31}$ (1-32 chars)." >&2
+  echo "dispatch-worker: too long? trim the SLUG and keep any i<issue-nr>- prefix (the issue number is what must survive, L18)." >&2
+  exit 2
+fi
+[ "${HERDR_ENV:-}" = "1" ] || {
+  echo "dispatch-worker: HERDR_ENV!=1, run inside a Herdr-managed pane" >&2
+  exit 1
+}
+[ -n "${HERDR_PANE_ID:-}" ] || {
+  echo "dispatch-worker: HERDR_PANE_ID is empty, so the new pane would land next to whatever pane herdr picks, possibly in another workspace. Run from the orchestrator's own pane, or pass HERDR_PANE_ID=<your pane id> (herdr agent list shows it) in this command's env." >&2
+  exit 1
+}
+HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-${HERDR_PANE_ID%%:*}}
+[ "$KIND" = "claude" ] || {
+  echo "dispatch-worker: --kind $KIND is not dispatchable: the pointer rides the launch arguments and only the claude CLI takes one; nothing is ever typed into a composer (L11)." >&2
+  exit 2
+}
+if [ "$REPLACER" -eq 1 ]; then
+  [ -z "$PROMPT" ] || { echo "dispatch-worker: --replacer builds its own pointer; drop --prompt." >&2; exit 2; }
+  [ -n "$TODO" ] || { echo "dispatch-worker: --replacer needs --todo <slug> (the lane the replacer inherits)." >&2; exit 2; }
+  [ -n "$CWD" ] || [ -n "$RELAUNCH" ] || { echo "dispatch-worker: --replacer needs --cwd <lane tree> (its tip is named in the pointer)." >&2; exit 2; }
+fi
+if [ -n "$BOUNCE_N" ]; then
+  [ "$REPLACER" -eq 1 ] || { echo "dispatch-worker: --bounce only applies with --replacer." >&2; exit 2; }
+  case "$BOUNCE_N" in 1|2|3) ;; *) echo "dispatch-worker: --bounce takes 1, 2 or 3, got '$BOUNCE_N' (round 4 is the [BOUNCE 4 / ESCALATION] comment; omit --bounce and it is detected)." >&2; exit 2 ;; esac
+fi
+
+if [ -n "$TOP_MODEL" ]; then
+  [ -z "$(arg_value --model "$EXTRA_ARGS")" ] || { echo "dispatch-worker: --model given both as a flag and in the agent args" >&2; exit 2; }
+  EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $TOP_MODEL"
+fi
+
+# RELAUNCH: resolve the live lane before anything is measured or spawned.
+OLD_PANE=""
+if [ -n "$RELAUNCH" ]; then
+  agent_json=$($HERDR agent get "$NAME" 2>/dev/null) || agent_json=""
+  OLD_PANE=$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || OLD_PANE=""
+  [ -n "$OLD_PANE" ] || { echo "dispatch-worker: --relaunch $NAME: no live agent by that name (herdr agent get); dispatch it fresh instead." >&2; exit 2; }
+  refuse() { echo "dispatch-worker: --relaunch $NAME: $1; nothing was closed." >&2; exit 2; }
+  [ "$OLD_PANE" != "${HERDR_PANE_ID:-}" ] || refuse "pane $OLD_PANE is this caller's own pane"
+  panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
+  in_ws=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '[.result.panes[]? | select(.pane_id == $p)] | length' 2>/dev/null) || in_ws=0
+  [ "${in_ws:-0}" -gt 0 ] 2>/dev/null || refuse "pane $OLD_PANE is not in this workspace's pane list"
+  label=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '.result.panes[]? | select(.pane_id == $p) | .label // empty' 2>/dev/null | head -1) || label=""
+  AGENT_CWD=$(printf '%s' "$agent_json" | jq -r '.result.agent.cwd // empty' 2>/dev/null) || AGENT_CWD=""
+  if [ -z "$TODO" ]; then
+    case "$label" in "$NAME: "*) TODO=${label#"$NAME: "} ;; esac
+  fi
+  [ -n "$TODO" ] || refuse "pane $OLD_PANE carries no '$NAME: <todo>' label; pass --todo"
+  # The pane must be this lane's: its '<name>: <todo>' label, or, for an
+  # unlabelled pane only, an explicit --cwd equal to the agent's own cwd.
+  if [ "$label" != "$NAME: $TODO" ]; then
+    { [ -z "$label" ] && [ -n "$CWD" ] && [ "$CWD" = "$AGENT_CWD" ]; } \
+      || refuse "pane $OLD_PANE is labelled '${label}', not '$NAME: $TODO', so it is not this lane's pane"
+  fi
+  [ -n "$CWD" ] || CWD=$AGENT_CWD
+  { [ -n "$CWD" ] && [ -d "$CWD" ]; } || { echo "dispatch-worker: --relaunch $NAME: lane tree '${CWD}' is missing; refusing to relaunch into nothing." >&2; exit 2; }
+  [ -n "$BOARD" ] || { echo "dispatch-worker: --relaunch needs the board CLI to read todo $TODO" >&2; exit 1; }
+  st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
+  case "$st" in
+    verified|complete) echo "dispatch-worker: --relaunch $NAME: todo $TODO is $st; a finished lane is reaped, never relaunched (L4)." >&2; exit 2 ;;
+    "") echo "dispatch-worker: --relaunch $NAME: todo $TODO not found on the board (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})." >&2; exit 2 ;;
+  esac
+  case " $EXTRA_ARGS " in *" --permission-mode "*) ;; *) EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--permission-mode bypassPermissions" ;; esac
+fi
+if [ "$REPLACER" -eq 1 ]; then
+  TIP=$(git -C "$CWD" rev-parse --short HEAD 2>/dev/null) || TIP=""
+  [ -n "$TIP" ] || { echo "dispatch-worker: --replacer: --cwd '$CWD' is not a git tree with a commit; the pointer must name the lane tree's tip." >&2; exit 2; }
+  if [ -z "$BOUNCE_N" ]; then
+    # One parser (review I4): the round comes from tier-gauge, never a second
+    # reading of the trail here.
+    if [ -x "$HERE/tier-gauge" ]; then
+      tg_rc=0
+      BOUNCE_N=$("$HERE/tier-gauge" --todo "$TODO" --round-only 2>/dev/null) || tg_rc=$?
+      if [ "$tg_rc" -ne 0 ]; then
+        echo "dispatch-worker: --replacer: tier-gauge --round-only exited $tg_rc; the pointer omits the round (pass --bounce N)." >&2
+        BOUNCE_N=""
+      fi
+      # Empty is a lane with no bounce; anything but 1-4 is a misread round.
+      case "$BOUNCE_N" in
+        ""|1|2|3|4) ;;
+        *) echo "dispatch-worker: --replacer: detected round '$BOUNCE_N' is outside 1-4; the pointer omits it (pass --bounce N)." >&2; BOUNCE_N="" ;;
+      esac
+    else
+      echo "dispatch-worker: --replacer: no scripts/tier-gauge to read the bounce round with; the pointer omits it (pass --bounce N)." >&2
+    fi
+  fi
+fi
+
+MODEL=$(arg_value --model "$EXTRA_ARGS")
+EFFORT=$(arg_value --effort "$EXTRA_ARGS")
+[ -n "$EFFORT" ] || EFFORT=$(arg_value --reasoning-effort "$EXTRA_ARGS")
+ADVISOR=$(arg_value --advisor "$EXTRA_ARGS")
+
+DEFAULTED=""
+case "$KIND" in
+  claude)
+    if [ -z "$MODEL" ]; then
+      if [ "$REVIEWER" -eq 1 ]; then MODEL=opus; else MODEL=sonnet; fi
+      EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $MODEL"
+      DEFAULTED="model=$MODEL"
+    fi
+    # The box's settings.json effortLevel is not the doctrine default (L17);
+    # the default follows the model (1.9.0).
+    if [ -z "$EFFORT" ]; then
+      EFFORT=$(model_effort "$MODEL")
+      EXTRA_ARGS="$EXTRA_ARGS --effort $EFFORT"
+      DEFAULTED="${DEFAULTED:+$DEFAULTED,}effort=$EFFORT"
+    fi
+    # No --advisor: the pane env turns the advisor tool off, so the box's
+    # advisorModel never reaches the lane (see the header).
+    [ -n "$ADVISOR" ] || { NO_ADVISOR=1; DEFAULTED="${DEFAULTED:+$DEFAULTED,}advisor=off"; }
+    ;;
+esac
+if [ -n "$EFFORT" ] && [ "$(effort_rank "$EFFORT")" -eq 0 ]; then
+  echo "dispatch-worker: unknown effort '$EFFORT' (low, medium, high, xhigh, max)." >&2
+  exit 2
+fi
+
+# Anything above the doctrine default is an explicit, filed act (L17).
+MODEL_UP=0
+EFFORT_UP=0
+ADVISOR_UP=0
+case "$MODEL" in
+  ""|*sonnet*|*haiku*) ;;
+  *opus*) [ "$REVIEWER" -eq 1 ] || MODEL_UP=1 ;;
+  *) MODEL_UP=1 ;;
+esac
+[ "$(effort_rank "$EFFORT")" -gt "$(effort_rank "$(model_effort "$MODEL")")" ] && EFFORT_UP=1
+# A reviewer below opus is a filed downgrade (L10, L17).
+case "$MODEL" in
+  *sonnet*|*haiku*)
+    if [ "$REVIEWER" -eq 1 ] && [ -z "$KEEP_TIER" ]; then
+      echo "dispatch-worker: --reviewer on $MODEL is below the reviewer default (opus at high): pass --keep-tier \"<why this diff needs no opus>\" (files [TIER-KEPT: ...], L17)." >&2
+      exit 2
+    fi ;;
+esac
+[ -n "$ADVISOR" ] && ADVISOR_UP=1
+if [ "$MODEL_UP" -eq 1 ] || [ "$EFFORT_UP" -eq 1 ] || [ "$ADVISOR_UP" -eq 1 ]; then
+  if [ -z "$UPGRADE_REASON" ]; then
+    echo "dispatch-worker: model=${MODEL:-default} effort=${EFFORT:-default} advisor=${ADVISOR:-none} is above the doctrine default." >&2
+    echo "dispatch-worker: pass --upgrade-reason \"<why this lane needs it>\"; it is filed on the todo (L17)." >&2
+    exit 2
+  fi
+fi
+if [ -n "$RELAUNCH" ] && [ "$MODEL_UP" -eq 0 ] && [ "$EFFORT_UP" -eq 0 ] && [ "$ADVISOR_UP" -eq 0 ] && [ -z "$KEEP_TIER" ]; then
+  echo "dispatch-worker: --relaunch $NAME at model=$MODEL is no upgrade: pass --keep-tier \"<why>\" (files [TIER-KEPT: ...], L17)." >&2
+  exit 2
+fi
+
+MARKERS=""
+[ "$MODEL_UP" -eq 1 ] && MARKERS="[MODEL: $MODEL, $UPGRADE_REASON]"
+[ "$EFFORT_UP" -eq 1 ] && MARKERS="${MARKERS:+$MARKERS }[EFFORT: $EFFORT, $UPGRADE_REASON]"
+[ "$ADVISOR_UP" -eq 1 ] && MARKERS="${MARKERS:+$MARKERS }[ADVISOR: $ADVISOR, $UPGRADE_REASON]"
+
+# TIER GAUGE (L17, measured): one Jev request over the brief, before any pane
+# exists, so a refusal costs nothing to undo. tier-gauge exits 3 to refuse a
+# cheap tier on a non-mechanical brief; any other non-zero (no board, no jq)
+# leaves the lane ungauged and the dispatch proceeds as it always did.
+GAUGE=""
+TG="$(dirname "$0")/tier-gauge"
+if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ]; then
+  if GAUGE=$("$TG" --todo "$TODO" ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"}); then
+    :
+  else
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      echo "dispatch-worker: refused by tier-gauge (L17): $GAUGE" >&2
+      echo "dispatch-worker: dispatch at the default tier, rewrite the brief to transcription grade, or pass --no-gauge with an [L13 LAW-FRICTION] filing on the todo." >&2
+      exit 2
+    fi
+    GAUGE=""
+  fi
+fi
+# A HARD brief, or a bounce DIGEST on a high-risk surface (marketplace#15),
+# below the top tier is a choice the orchestrator makes before the pane
+# exists, never a warning read after the worker has started.
+# The filing names both the model kept and the brief's measured tier, so one
+# format serves the gauge stop and a --relaunch (brief_tier=ungauged there).
+BRIEF_TIER=$(printf '%s' "$GAUGE" | sed -n 's/.* tier=\([a-z]*\).*/\1/p')
+case "$GAUGE" in
+  *"upgrade=advised"*)
+    [ -n "$KEEP_TIER" ] || { echo "dispatch-worker: tier-gauge advises an upgrade below the top tier (a HARD brief, or a bounce on a high-risk surface) ($GAUGE): pass --model opus --upgrade-reason \"<why>\" or --keep-tier \"<why>\" (L17)." >&2; exit 2; }
+    ;;
+esac
+[ -n "$KEEP_TIER" ] && MARKERS="${MARKERS:+$MARKERS }[TIER-KEPT: model=$MODEL brief_tier=${BRIEF_TIER:-ungauged}, $KEEP_TIER]"
+# TIER-AUTO (1.9.0): with model AND effort both left to the doctrine, a fresh
+# worker lane whose brief the gauge reads as mechanical (above the downgrade
+# bar) runs on its suggested haiku at medium. Downgrade only: the gauge never
+# upgrades, and a reviewer, replacer or relaunch keeps its tier.
+case "$DEFAULTED" in
+  model=sonnet,effort=high*)
+    if [ "$REVIEWER" -eq 0 ] && [ "$REPLACER" -eq 0 ] && [ -z "$RELAUNCH" ]; then
+      case "$GAUGE" in
+        *" suggest=haiku/medium"*)
+          EXTRA_ARGS="${EXTRA_ARGS%--model sonnet --effort high}--model haiku --effort medium"
+          MODEL=haiku; EFFORT=medium
+          DEFAULTED="model=haiku,effort=medium${DEFAULTED#model=sonnet,effort=high}"
+          MARKERS="${MARKERS:+$MARKERS }[TIER-AUTO: haiku/medium, gauge reads the brief as mechanical]"
+          ;;
+      esac
+    fi ;;
+esac
+
+# Without it the worker's board calls fail (board has no default org since
+# 0.1.6; before that they silently landed in ~/.herdr-org/default and lost
+# milestones, marketplace#125): fail at spawn time instead. Skyline-routed
+# shells drop the pane env; measure yours once (ps eww -p <claude-pid> |
+# grep '^HERDR_') and pass it via the tool call's env parameter.
+[ -n "${HERDR_ORG_ROOT:-}" ] || {
+  echo "dispatch-worker: HERDR_ORG_ROOT is not set in this process; refusing to spawn a worker that could not reach its board (marketplace#125)." >&2
+  exit 1
+}
+
+# RELAY TARGET (W3, review I3): the exact relay_send `to=` for the close-out
+# is the orchestrator's RELAY name (the agent= of its relay_await), never a
+# herdr name guessed from a pane and never a native session name.
+if [ -z "$RELAY_TO" ]; then RELAY_TO="${HERDR_ORG_RELAY_TO:-}"; fi
+if [ -n "$RELAY_TO" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+  PANE_AGENT=$($HERDR agent list 2>/dev/null | jq -r --arg p "$HERDR_PANE_ID" '.result.agents[]? | select(.pane_id==$p) | .name // empty' 2>/dev/null | head -1) || PANE_AGENT=""
+  if [ -n "$PANE_AGENT" ] && [ "$PANE_AGENT" != "$RELAY_TO" ]; then
+    echo "dispatch-worker: note: this pane's herdr agent is '$PANE_AGENT', the relay name is '$RELAY_TO'; the pointer says relay_send to=\"$RELAY_TO\". If you relay_await under another agent=, fix --relay-to / HERDR_ORG_RELAY_TO." >&2
+  fi
+fi
+if [ -n "$RELAY_TO" ]; then
+  RELAY_TXT="Close-out relay_send to=\"${RELAY_TO}\" (the orchestrator's relay name; never a native ping name)."
+else
+  echo "dispatch-worker: no relay target: pass --relay-to <name> or export HERDR_ORG_RELAY_TO=<name>, the agent= of the orchestrator's relay_await (W3); the pointer cannot name the close-out relay_send to=." >&2
+  RELAY_TXT="Close-out relay_send to= the orchestrator's relay name (the agent= of its relay_await) from the brief, never a native ping name."
+fi
+
+# Plain text, never a leading slash: a send that STARTS with a slash command is
+# eaten by Claude's command palette and the task text is silently dropped.
+# BOARD_CMD works as typed in any shell and split on spaces as an argv array.
+# It appears ONCE per pointer: three copies put the replacer pointer over the
+# tty's 1024-byte line limit (LAUNCH BUDGET, header).
+BOARD_CMD="env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $HERE/board"
+BOARD_USE="(minus get, that is your board command in every shell, skyline-routed too; comment ${TODO} \"...\" for milestones)"
+LEAD=""
+if [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
+  case "$BOUNCE_N" in
+    "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;
+    4) ROUND_TXT=", bounce 4 (escalation)"; READ_ORDER="starting from the latest [BOUNCE 4 / ESCALATION] comment and its DIGEST, and implement ONLY its FIXES" ;;
+    *) ROUND_TXT=", bounce ${BOUNCE_N}/3"; READ_ORDER="starting from the latest [BOUNCE ${BOUNCE_N}/3] comment and its DIGEST, and implement ONLY its FIXES" ;;
+  esac
+  LEAD="you are the REPLACER for todo ${TODO}${ROUND_TXT}: the previous worker is gone, your cwd (the lane tree) holds its committed work at tip ${TIP}. Invoke the herdr-agent-org replacer skill (herdr-replacer) first."
+  PROMPT="${LEAD} Then read the brief, ${BOARD_CMD} get ${TODO} ${BOARD_USE}, ${READ_ORDER}. ${RELAY_TXT}"
+elif [ -z "$PROMPT" ] && [ -n "$TODO" ]; then
+  LEAD="you own todo ${TODO}."
+  PROMPT="${LEAD} Read the brief, ${BOARD_CMD} get ${TODO} ${BOARD_USE}, then invoke the herdr-worker skill and implement it. ${RELAY_TXT}"
+fi
+[ -n "$PROMPT" ] || {
+  echo "dispatch-worker: --prompt or --todo required" >&2
+  exit 2
+}
+
+# LAUNCH BUDGET (header): the line herdr types, `claude <args> '<pointer>'`,
+# with each ' in the pointer costing 3 more bytes as '\'' (exact for plain
+# args; matches the live capture pinned in the test suite).
+launch_len() {
+  q=$(printf '%s' "$1" | tr -cd "'" | wc -c | tr -d ' ')
+  b=$(printf '%s %s' "$EXTRA_ARGS" "$1" | wc -c | tr -d ' ')
+  echo $(( 7 + b + 2 + 3 * q ))
+}
+POINTER_FILED=0
+if [ "$(launch_len "$PROMPT")" -gt "$LAUNCH_MAX" ]; then
+  [ -n "$TODO" ] && [ -n "$BOARD" ] && [ -n "$LEAD" ] || {
+    echo "dispatch-worker: the launch line would be $(launch_len "$PROMPT") bytes, over the ${LAUNCH_MAX}-byte budget (a tty drops the Enter of a 1024-byte line, so claude never starts). Only the default pointer is filed as [POINTER] when too long; a custom --prompt over budget is refused: shorten it and put the detail on the board." >&2
+    exit 2
+  }
+  FULL_PROMPT=$PROMPT
+  PROMPT="${LEAD} Your full pointer is the newest [POINTER] comment in: ${BOARD_CMD} get ${TODO}"
+  if [ "$(launch_len "$PROMPT")" -gt "$LAUNCH_MAX" ]; then
+    echo "dispatch-worker: even the short pointer is $(launch_len "$PROMPT") bytes, over the ${LAUNCH_MAX}-byte budget: the board command path is too long; shorten HERDR_ORG_ROOT or the plugin path." >&2
+    exit 2
+  fi
+  printf '**[POINTER]** %s\n' "$FULL_PROMPT" | "$BOARD" comment "$TODO" --stdin >/dev/null 2>&1 || {
+    echo "dispatch-worker: could not file the [POINTER] comment on $TODO; refusing to launch a pointer that points at nothing." >&2
+    exit 1
+  }
+  POINTER_FILED=1
+fi
+
+# RELAUNCH: the old lane goes before the layout is read, so its pane is not
+# counted and its name is free for the new agent.
+WHY="${UPGRADE_REASON:-$KEEP_TIER}"
+# After the reap, a failed split or start would leave the lane dead with no
+# record: file it, and hand back the exact re-dispatch.
+# $2, when set, is a split pane whose close failed: it may still start claude
+# with the same pointer, so it is closed by hand BEFORE the re-dispatch
+# (review I2-r2). $3, when set, is a split pane where an agent is VISIBLE and
+# was deliberately left open: it is read, never closed on our say-so, and no
+# re-dispatch happens while it runs this lane (review F4, bounce 1).
+relaunch_failed() {
+  repl=""
+  if [ "$REPLACER" -eq 1 ]; then
+    # Round 4 has no --bounce form: the re-dispatch detects it again.
+    case "$BOUNCE_N" in 1|2|3) repl=" --replacer --bounce $BOUNCE_N" ;; *) repl=" --replacer" ;; esac
+  fi
+  redo="dispatch-worker --name $NAME --todo $TODO --cwd $CWD${RELAY_TO:+ --relay-to $RELAY_TO}${UPGRADE_REASON:+ --upgrade-reason \"$UPGRADE_REASON\"}${KEEP_TIER:+ --keep-tier \"$KEEP_TIER\"}$repl -- $EXTRA_ARGS"
+  if [ -n "${3:-}" ]; then
+    live="an agent is visible in pane $3 (NOT closed): read it (herdr pane read $3 --source visible) and decide by hand; do NOT re-dispatch while it runs this lane's pointer. Only if it does not"
+  elif [ -n "${2:-}" ]; then
+    live="pane $2 may still start claude with this lane's pointer: close pane $2 by hand (herdr pane close $2), THEN re-dispatch"
+  else
+    live="the lane has no live agent. Re-dispatch"
+  fi
+  echo "dispatch-worker: --relaunch $NAME: $1 AFTER pane $OLD_PANE was reaped; $live: $redo" >&2
+  if [ -n "${3:-}" ]; then
+    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** agent visible in pane $3, NOT closed: read it (herdr pane read $3 --source visible), do NOT re-dispatch while it runs this lane; only if it does not: $redo" >/dev/null 2>&1 || true; }
+  else
+    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** ${2:+close pane $2 by hand, then }re-dispatch: $redo" >/dev/null 2>&1 || true; }
+  fi
+  exit 1
+}
+if [ -n "$OLD_PANE" ]; then
+  [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
+  $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || { echo "dispatch-worker: --relaunch $NAME: herdr pane close $OLD_PANE failed" >&2; exit 1; }
+  [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE reaped, $WHY]** $NAME closed for a relaunch at model=$MODEL" >/dev/null 2>&1 || true; }
+  i=0
+  while [ "$i" -lt 10 ] && $HERDR agent get "$NAME" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+fi
+
+# Panes are launched by the herdr server and do NOT inherit this process's
+# environment (measured on herdr 0.7.5, 2026-07-28), so the board root and
+# PATH must ride the split explicitly or the worker resolves neither.
+# PLACEMENT (operator orders 2026-07-28): with no explicit --direction the
+# layout is automatic: the first worker splits the orchestrator pane DOWN;
+# later workers split the most recent live worker pane RIGHT; when the live
+# worker count is a multiple of 2 the row is full and a fresh row is seeded
+# by splitting the orchestrator DOWN again. Worker panes are recognized by
+# the '<name>: <todo>' label this script sets (bare '<name>' when the
+# dispatch had no --todo; orch* labels excluded); a
+# reaped pane drops out of the list, so the layout self-heals, no state file.
+if [ -n "$DIR" ]; then
+  set -- pane split --pane "$HERDR_PANE_ID" --direction "$DIR" --no-focus
+else
+  panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
+  sel=""
+  if [ -n "$panes_json" ]; then
+    sel=$(printf '%s\n' "$panes_json" | jq -r --arg self "${HERDR_PANE_ID:-}" '
+      [.result.panes[]
+       | select(.pane_id != $self)
+       | select((.label // "") | test("^[a-z][a-z0-9_-]*(: |$)"))
+       | select((.label // "") | test("^orch") | not)]
+      | "\(length) \(last | .pane_id // "")"' 2>/dev/null) || sel=""
+  fi
+  [ -n "$sel" ] || sel="0 "
+  n_workers=${sel%% *}
+  last_worker=${sel#* }
+  # command substitution strips the trailing space of "0 ", leaving sel="0":
+  # the suffix parse then yields last_worker="0", so clear it explicitly.
+  [ "$n_workers" -gt 0 ] 2>/dev/null || last_worker=""
+  if [ -n "$last_worker" ] && [ $((n_workers % 2)) -ne 0 ]; then
+    set -- pane split --pane "$last_worker" --direction right --no-focus
+  else
+    set -- pane split --pane "$HERDR_PANE_ID" --direction down --no-focus
+  fi
+fi
+if [ -n "$CWD" ]; then
+  set -- "$@" --cwd "$CWD"
+elif [ -n "${PWD:-}" ]; then
+  set -- "$@" --cwd "$PWD"
+fi
+set -- "$@" --env "HERDR_ORG_ROOT=$HERDR_ORG_ROOT"
+set -- "$@" --env "PATH=$PATH"
+[ "$NO_ADVISOR" -eq 1 ] && set -- "$@" --env "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1"
+
+# A failed start closes the pane it split, and so (best-effort: the trap runs
+# after the foreground start returns, never on SIGKILL) does an interrupt: a
+# bare shell holding a typed pointer is a stray nobody owns (peer
+# orch-bench-m3 inbox 2026-11-30, lesson 4). Disarmed once the agent started.
+pane_id=""
+STARTED=0
+CLOSE_FAILED=""
+close_split() {
+  if [ "$STARTED" -eq 0 ] && [ -n "$pane_id" ]; then
+    # Review I2: a failed close is recorded, never swallowed: the pane may
+    # still start claude late with the same pointer.
+    $HERDR pane close "$pane_id" >/dev/null 2>&1 || CLOSE_FAILED=$pane_id
+  fi
+  pane_id=""
+}
+trap close_split EXIT
+trap 'exit 130' INT TERM
+
+# marketplace#29: is a live Claude TUI (or its folder-trust dialog) in the
+# frame read after a start timeout? Prints "agent" or nothing. Counts a row
+# only by its SHAPE, after leading spaces: a permission-mode footer (bypass,
+# accept edits, plan; real accept-edits frame pinned in the tests), the
+# default footer `? for shortcuts`, a spinner row with `esc to interrupt`, the
+# banner behind its glyph (`▗ ▗ ▖ ▖  Claude Code v2.1.333` in v2.1.333,
+# `│ ✻ Welcome to Claude Code` earlier), or a trust-dialog row (the real
+# dialog draws ONLY the selected option, so `❯ No, exit` stands alone).
+# A row that is the echo of the typed launch line never counts: from the row
+# where `claude` starts the typed text, each following row whose text (spaces
+# ignored: a wrap trims them) continues the typed text is echo, while an
+# interleaved row (Restored session) is skipped without ending the echo.
+# With no launch row in view, a row whose text lies inside the typed text is
+# treated as echo only when it is ABOVE the first TUI-shaped row (#31): that
+# row and every row below it are the TUI, whatever the pointer names.
+frame_seen() {
+  fs_typed=$(printf 'claude %s %s' "$EXTRA_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
+  printf '%s\n' "$1" | DW_TYPED=$fs_typed awk '
+    function shape(r) {
+      sub(/^[ \t]+/, "", r)
+      if (index(r, "? for shortcuts") == 1) return 1
+      if (index(r, "⏵⏵ bypass permissions on") == 1 || index(r, "⏵⏵ accept edits on") == 1 || index(r, "⏸ plan mode on") == 1) return 1
+      if (index(r, "Quick safety check:") == 1 || index(r, "Enter to confirm · Esc to cancel") == 1) return 1
+      if (index(r, "❯ Yes, I trust this folder") == 1 || index(r, "❯ No, exit") == 1) return 1
+      if (index(r, "esc to interrupt") && r ~ /^(✻|✽|✶|✳|✢|·|\*) /) return 1
+      if ((index(r, "Welcome to Claude Code") || r ~ /Claude Code v[0-9]/) && r ~ /^(│|╭|▐|▗|▘|▝|▛|▜|✻)/) return 1
+      return 0
+    }
+    BEGIN { t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0; n = 0 }
+    { L[++n] = $0 }
+    END {
+      # marketplace#31: with no launch row in view, a row inside the typed
+      # text is echo only ABOVE the first TUI-shaped row; that row and
+      # everything below it is the TUI, even when the pointer names its text.
+      first = n + 1
+      for (i = 1; i <= n; i++) if (shape(L[i])) { first = i; break }
+      for (i = 1; i <= n; i++) {
+        c = L[i]; gsub(/[ \t\r]/, "", c)
+        if (c == "") continue
+        j = index(c, "claude")
+        if (j && index(t, substr(c, j)) == 1) { pos = length(c) - j + 1; continue }
+        if (pos >= 0 && pos < length(t) && index(substr(t, pos + 1), c) == 1) { pos += length(c); continue }
+        if (pos < 0 && i < first && index(t, c)) continue
+        if (shape(L[i])) { hit = 1; break }
+      }
+      if (hit) print "agent"
+    }'
+}
+
+ATTEMPT=1
+while :; do
+  split_json=$($HERDR "$@") || split_json=""
+  pane_id=$(printf '%s\n' "$split_json" | jq -r '.result.pane.pane_id // empty' 2>/dev/null) || pane_id=""
+  [ -n "$pane_id" ] || {
+    [ -n "$OLD_PANE" ] && relaunch_failed "herdr pane split failed"
+    echo "dispatch-worker: failed to parse pane_id from:" >&2
+    printf '%s\n' "$split_json" >&2
+    exit 1
+  }
+
+  # A freshly split pane's shell needs a beat before `agent start` accepts it
+  # (agent_pane_busy: "not an available shell"; hit live 2026-07-28). Retry with
+  # a short backoff instead of racing the shell prompt.
+  tries=0
+  while :; do
+    # The pointer rides the launch arguments: `claude "prompt"` starts the TUI
+    # with the prompt auto-submitted as the first message (documented CLI
+    # behavior), so nothing is typed into the composer (L11).
+    start_rc=0
+    if [ -n "$EXTRA_ARGS" ]; then
+      # shellcheck disable=SC2086
+      start_out=$($HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $EXTRA_ARGS "$PROMPT" 2>&1) || start_rc=$?
+    else
+      start_out=$($HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- "$PROMPT" 2>&1) || start_rc=$?
+    fi
+    [ "$start_rc" -eq 0 ] && break
+    # Only the fresh-pane readiness race is retried here; every other failure
+    # is deterministic, and retrying it 10x buries the real error herdr already
+    # reported cleanly (marketplace#128).
+    case "$start_out" in
+      *agent_pane_busy*|*"not an available shell"*) ;;
+      *) break ;;
+    esac
+    tries=$((tries + 1))
+    [ "$tries" -lt 10 ] || break
+    sleep 1
+  done
+  [ "$start_rc" -eq 0 ] && break
+  # START TIMEOUT (marketplace#18): `timed out waiting for agent startup`, seen
+  # when the fresh pane's shell was still restoring its session (`Restored
+  # session: <date>` interleaved with the typed claude line). The pane it
+  # created is read ONCE (never typed into, L11):
+  #   a live agent shows (Claude TUI or its trust dialog): NOT retried and NOT
+  #     closed, since closing would kill the worker that did start;
+  #     [DISPATCH-FAILED: <pane>, ...], exit 1;
+  #   anything else (Restored session, a bare shell, an unreadable frame):
+  #     first attempt closes that pane and retries ONCE in a fresh split,
+  #     filing [DISPATCH-RETRY: <pane>, <why>]; a second timeout closes its
+  #     pane the same way (a failed close names the stray pane, 0.1.11 I2;
+  #     orchestrator ruling on relay 2245: no orphan split survives), files
+  #     [DISPATCH-FAILED: <pane>, ...], exit 1.
+  case "$start_out" in
+    *"timed out"*)
+      dead=$pane_id
+      frame=$($HERDR pane read "$dead" --source visible --lines 40 --format text 2>/dev/null) || frame=""
+      # Review F1 (bounce 1) + marketplace#29: the visible frame also holds the
+      # shell's echo of the typed launch line, `claude ... '<pointer>'` (herdr
+      # quotes each ' as '\''), hard-cut at the pane width, sometimes with
+      # session-restore output interleaved or a row's trailing space trimmed.
+      # A pointer naming "? for shortcuts" or "esc to interrupt" must not make
+      # a bare shell read as an agent, so frame_seen counts only TUI ROW shapes
+      # and never a row that is part of that echo.
+      seen=$(frame_seen "$frame" "$PROMPT")
+      [ -n "$seen" ] || seen="bare shell, no agent"
+      case "$seen" in agent) ;; *) case "$frame" in
+        *"Restored session"*) seen="Restored session, no agent" ;;
+        "") seen="frame unreadable" ;;
+      esac ;; esac
+      why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen): $(printf '%s' "$start_out" | tr '\n' ' ' | cut -c1-200)"
+      if [ "$seen" = agent ]; then
+        # A live agent must not be killed: leave the pane, disarm the trap.
+        STARTED=1
+        left="an agent is visible in pane $dead, NOT retried and NOT closed"
+        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+          "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
+        fi
+        echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left. Read it (herdr pane read $dead --source visible) and decide by hand before any re-dispatch." >&2
+        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; $left" "" "$dead"
+        exit 1
+      fi
+      if [ "$ATTEMPT" -eq 2 ]; then
+        close_split
+        if [ -n "$CLOSE_FAILED" ]; then left="second attempt; pane $dead NOT closed: herdr pane close failed, close it by hand"; else left="second attempt; pane $dead closed, no third try"; fi
+        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+          "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
+        fi
+        echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left." >&2
+        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out twice; $left" "${CLOSE_FAILED:-}"
+        exit 1
+      fi
+      close_split
+      # The filing is written after the close and carries its real outcome.
+      if [ -n "$CLOSE_FAILED" ]; then
+        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+          "$BOARD" comment "$TODO" "**[INCIDENT]** dispatch-worker: $why_txt; pane $dead NOT closed (herdr pane close failed), no retry" >/dev/null 2>&1 || true
+        fi
+        echo "dispatch-worker: agent start timed out on pane $dead and herdr pane close $dead failed: NOT retrying, since a claude that starts late in that pane holds the same pointer (two workers on one todo). Close pane $dead by hand, then re-dispatch." >&2
+        # Review I2-r2: a relaunch already reaped its old pane; file it.
+        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; pane $dead NOT closed: herdr pane close failed" "$dead"
+        exit 1
+      fi
+      echo "dispatch-worker: [DISPATCH-RETRY: $dead, $seen] agent start timed out; closed it, retrying ONCE in a fresh split: $start_out" >&2
+      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+        "$BOARD" comment "$TODO" "**[DISPATCH-RETRY: $dead, $seen]** dispatch-worker: $why_txt; pane closed, retrying once in a fresh split" >/dev/null 2>&1 || true
+      fi
+      # The name is still bound to the dead pane for a beat (same wait as
+      # --relaunch): start the retry only once herdr has released it.
+      i=0
+      while [ "$i" -lt 10 ] && $HERDR agent get "$NAME" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+      ATTEMPT=2
+      continue
+      ;;
+  esac
+  how="agent start failed on pane $pane_id"
+  [ "$tries" -ge 10 ] && how="agent start failed after $tries tries on pane $pane_id"
+  [ "$ATTEMPT" -eq 2 ] && how="$how (second attempt)"
+  # Review I2-r2: close the split FIRST, so a relaunch's record carries the
+  # real close outcome instead of leaving it to the EXIT trap.
+  dead=$pane_id
+  close_split
+  if [ -n "$CLOSE_FAILED" ]; then closed="pane $dead NOT closed: herdr pane close failed, close it by hand"; else closed="pane closed"; fi
+  [ -n "$OLD_PANE" ] && relaunch_failed "$how; $closed" "${CLOSE_FAILED:-}"
+  echo "dispatch-worker: $how: $start_out ($closed)" >&2
+  exit 1
+done
+STARTED=1
+
+# Lane marker (org-stop-gate.sh): org-lane-mark.sh sees only a dispatch typed
+# into the tool call, never one run from inside a script, so record the lane
+# here too, after the start succeeded. The session is $CLAUDE_CODE_SESSION_ID
+# (the hook's session_id) or, in a shell that dropped it, the pane map the hook
+# keeps; neither found means nothing is recorded. A duplicate of the hook's own
+# line is harmless: one doorbell closes both.
+SID="${CLAUDE_CODE_SESSION_ID:-}"
+if [ -z "$SID" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+  SID=$(cat "/tmp/claude-herdr-org-pane-$(printf '%s' "$HERDR_PANE_ID" | tr -c 'A-Za-z0-9_-' '_')" 2>/dev/null) || SID=""
+fi
+if [ -n "$SID" ]; then
+  printf '%s dispatch %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${TODO:--}" "$NAME" >> "/tmp/claude-herdr-org-lanes-$SID" 2>/dev/null || true
+fi
+
+# L18: label the pane too. The agent name carries sidebar identity while the
+# agent lives; the pane label outlives it, so a reaped lane stays legible.
+$HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
+
+# org-waker (L6): a registered lane's settle, block, or death rings the
+# conductor. Soft dependency: skipped without a --wake-target or the plugin;
+# the fallback-wait doctrine covers that org.
+WAKER="skipped"
+WCTL="$(dirname "$0")/waker-ctl"
+if [ -n "$WAKE_TARGET" ] && [ -x "$WCTL" ] && "$WCTL" present 2>/dev/null; then
+  if "$WCTL" register --pane "$pane_id" --lane "$NAME" --target "$WAKE_TARGET" ${TODO:+--todo "$TODO"} ${BEAT_NOTE:+--beat-note "$BEAT_NOTE"} >/dev/null 2>&1; then
+    WAKER="registered"
+  fi
+fi
+
+# The pointer rode the launch args; there is nothing to type and nothing to
+# recover (L11). Confirm the session actually started processing it. A
+# session that never reached working may be parked on the folder-trust dialog.
+SUBMIT="launch-arg"
+TRUST="none"
+read_frame() { $HERDR agent read "$NAME" --source visible --lines 40 --format text 2>/dev/null || true; }
+# Which trust option the frame shows as selected: yes | no | none.
+trust_sel() {
+  if printf '%s\n' "$1" | grep -q '❯.*Yes, I trust this folder'; then echo yes
+  elif printf '%s\n' "$1" | grep -q '❯.*No, exit'; then echo no
+  else echo none; fi
+}
+# The key that moves a selected No toward Yes: up when Yes is listed above No.
+trust_key() {
+  y=$(printf '%s\n' "$1" | grep -n 'Yes, I trust this folder' | head -1 | cut -d: -f1)
+  n=$(printf '%s\n' "$1" | grep -n 'No, exit' | head -1 | cut -d: -f1)
+  if [ -n "$y" ] && [ -n "$n" ] && [ "$y" -lt "$n" ]; then echo up; else echo down; fi
+}
+# A SETTLED frame: two identical consecutive reads 0.5 s apart (review M1: a
+# TUI stalled over 3 s queues both moves, and a read between them can show a
+# transient ❯ Yes whose enter would land on No). Never settled within ~3 s
+# prints nothing, which reads as no selection.
+settled_frame() {
+  sf_a=$(read_frame); sf_k=0
+  while [ "$sf_k" -lt 6 ]; do
+    sleep 0.5; sf_b=$(read_frame)
+    [ "$sf_a" = "$sf_b" ] && { printf '%s\n' "$sf_b"; return 0; }
+    sf_a=$sf_b; sf_k=$((sf_k + 1))
+  done
+}
+if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
+  SUBMIT="launch-arg-unconfirmed"
+  frame=$(read_frame)
+  case "$frame" in
+    *"trust this folder"*|*"one you trust"*)
+      TRUST="prompt"
+      if [ "$ACCEPT_TRUST" -eq 1 ]; then
+        # The key comes from a settled frame (mark 589: the option order and
+        # the preselected row are not stable; i1171-doctor-sky 2026-11-30 was
+        # left on `No, exit`): enter only on a selected Yes, a move only from
+        # a selected No, at most two moves, never a key while nothing shows,
+        # and never enter after the second (flipped) move (review M1-r2).
+        moves=0; waits=0; FLIP_YES=0
+        while :; do
+          frame=$(settled_frame); sel=$(trust_sel "$frame")
+          case "$sel" in
+            yes)
+              # Review M1-r2: after the flipped second key, a settled Yes can
+              # still be the first key's repaint with the flipped key queued
+              # behind it, so that enter would land on No. Enter is sent only
+              # in a pass with at most one key sent.
+              [ "$moves" -lt 2 ] || { TRUST="unconfirmed"; FLIP_YES=1; break; }
+              $HERDR agent send-keys "$NAME" enter >/dev/null 2>&1 || true
+              TRUST="accepted"
+              $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1 && SUBMIT="launch-arg"
+              break
+              ;;
+            no)
+              [ "$moves" -lt 2 ] || { TRUST="unconfirmed"; break; }
+              key=$(trust_key "$frame")
+              # The retry flips the key: a lost or unsupported key, or a list
+              # that wraps, still reaches Yes, and enter still needs ❯ Yes.
+              if [ "$moves" -eq 1 ]; then case "$key" in up) key=down ;; *) key=up ;; esac; fi
+              $HERDR agent send-keys "$NAME" "$key" >/dev/null 2>&1 || true
+              moves=$((moves + 1))
+              # Give the repaint up to 3 settled reads to leave No.
+              i=0
+              while [ "$i" -lt 3 ]; do [ "$(trust_sel "$(settled_frame)")" = no ] || break; i=$((i + 1)); done
+              ;;
+            *)
+              waits=$((waits + 1))
+              [ "$waits" -lt 4 ] || { TRUST="unconfirmed"; break; }
+              ;;
+          esac
+        done
+      fi
+      ;;
+  esac
+fi
+
+# Report the state the caller should sanity-check instead of assuming the
+# send landed.
+state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || echo unknown)
+case "$TRUST" in
+  prompt)
+    state="trust-prompt"
+    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
+    ;;
+  unconfirmed)
+    state="trust-prompt"
+    if [ "${FLIP_YES:-0}" -eq 1 ]; then
+      echo "dispatch-worker: --accept-trust: the frame settled on \"Yes, I trust this folder\" only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
+    else
+      echo "dispatch-worker: --accept-trust: after ${moves:-0} move key(s) the frame never showed the selected \"Yes, I trust this folder\" line, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
+    fi
+    ;;
+esac
+
+if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+  # Silenced: stdout is the JSON summary contract, board chatter must not join it.
+  "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
+  "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+  [ -n "$MARKERS" ] && { "$BOARD" comment "$TODO" "**$MARKERS** dispatched as $NAME (kind $KIND, pane $pane_id)" >/dev/null || true; }
+  [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
+  # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
+  [ -n "$GAUGE" ] && { "$BOARD" comment "$TODO" "**[$GAUGE]** at dispatch of $NAME" >/dev/null || true; }
+fi
+
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s}\n' \
+  "$(printf '%s' "$NAME" | jq -Rs .)" \
+  "$(printf '%s' "$pane_id" | jq -Rs .)" \
+  "$(printf '%s' "$KIND" | jq -Rs .)" \
+  "$(printf '%s' "$TODO" | jq -Rs .)" \
+  "$(printf '%s' "$state" | jq -Rs .)" \
+  "$(printf '%s' "$MODEL" | jq -Rs .)" \
+  "$(printf '%s' "$EFFORT" | jq -Rs .)" \
+  "$(printf '%s' "$ADVISOR" | jq -Rs .)" \
+  "$(printf '%s' "$DEFAULTED" | jq -Rs .)" \
+  "$(printf '%s' "$MARKERS" | jq -Rs .)" \
+  "$(printf '%s' "$GAUGE" | jq -Rs .)" \
+  "$(printf '%s' "$WAKER" | jq -Rs .)" \
+  "$(printf '%s' "$SUBMIT" | jq -Rs .)" \
+  "$(printf '%s' "$TRUST" | jq -Rs .)" \
+  "$(printf '%s' "$OLD_PANE" | jq -Rs .)" \
+  "$([ "$REPLACER" -eq 1 ] && echo true || echo false)" \
+  "$(printf '%s' "$TIP" | jq -Rs .)" \
+  "${BOUNCE_N:-null}" \
+  "$(printf '%s' "$RELAY_TO" | jq -Rs .)" \
+  "$([ "$NO_ADVISOR" -eq 1 ] && echo true || echo false)" \
+  "$([ "$POINTER_FILED" -eq 1 ] && echo true || echo false)" \
+  "$(launch_len "$PROMPT")" \
+  "$ATTEMPT"
