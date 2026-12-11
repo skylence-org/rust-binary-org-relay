@@ -23,6 +23,9 @@ done
 fail=0
 ok() { echo "skills: ok   $1"; }
 bad() { echo "skills: FAIL $1: $2"; fail=1; }
+# A native jq.exe can write CRLF (the windows-latest runner's does), which
+# breaks the list and the byte-for-byte compare below. -b keeps LF.
+jq() { command jq -b "$@"; }
 
 H=$(mktemp)
 INIT=$(curl -s -m 15 -D "$H" -X POST "$URL" \
