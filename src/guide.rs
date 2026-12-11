@@ -162,7 +162,8 @@ queue, never instead of it:
 
 ## Environment
 
-ORG_RELAY_DB (db path; the launchd plist pins the box-wide default),
+ORG_RELAY_DB (db path; on macOS the launchd plist pins the box-wide default,
+on Windows the daemon is started by hand with it set: herdr-setup S2),
 ORG_RELAY_PORT (7431), ORG_RELAY_NUDGE=0 (disable watchdog),
 ORG_RELAY_NUDGE_HELPER (nudge-deliver override), ORG_RELAY_AUDIT/ACCESS/NUDGE
 (stream overrides). Client side: raise CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT in
