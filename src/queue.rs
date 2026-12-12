@@ -571,7 +571,7 @@ pub fn inbox(
          WHERE recipient = ?1 AND consumed_at IS NULL ORDER BY id"
     };
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([agent], |r| row_json(r))?;
+    let rows = stmt.query_map([agent], row_json)?;
     rows.collect()
 }
 

@@ -42,10 +42,6 @@ pub fn nudge_helper() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Canonical nudge text. COUNT-FREE on purpose: deterministic per recipient,
-/// so nudge-deliver can exact-match its own parked copy and recover it with an
-/// empty submit; short enough that the '[Pasted text #N]' placeholder class
-
 /// Live herdr agent names, one subprocess per watchdog tick. None when herdr
 /// is missing or errors — the caller treats that as "cannot disprove
 /// coverage" and leaves suppression intact.
@@ -67,6 +63,10 @@ fn live_agent_names() -> Option<std::collections::HashSet<String>> {
             .collect(),
     )
 }
+
+/// Canonical nudge text. COUNT-FREE on purpose: deterministic per recipient,
+/// so nudge-deliver can exact-match its own parked copy and recover it with an
+/// empty submit; short enough that the '[Pasted text #N]' placeholder class
 /// from the waker era cannot appear.
 pub fn nudge_text(agent: &str) -> String {
     format!("[RELAY-NUDGE] unconsumed relay messages are queued for you. Run relay_inbox(agent=\"{agent}\"), act on them, then relay_consume the handled ids.")
@@ -87,7 +87,7 @@ pub fn nudge_due(
     if last_consume_age_s.is_some_and(|a| a < NUDGE_GRACE_S) {
         return false;
     }
-    !since_last_nudge_s.is_some_and(|s| s < cooldown_s)
+    since_last_nudge_s.is_none_or(|s| s >= cooldown_s)
 }
 
 fn deliver_nudge(helper: &std::path::Path, recipient: &str) -> String {
