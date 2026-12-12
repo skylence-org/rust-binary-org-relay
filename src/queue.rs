@@ -57,8 +57,16 @@ pub struct AwaitGuard {
 impl AwaitGuard {
     pub fn new(agent: &str) -> Self {
         let at = Instant::now();
-        awaiters().lock().unwrap().entry(agent.to_string()).or_default().push(at);
-        AwaitGuard { agent: agent.to_string(), at }
+        awaiters()
+            .lock()
+            .unwrap()
+            .entry(agent.to_string())
+            .or_default()
+            .push(at);
+        AwaitGuard {
+            agent: agent.to_string(),
+            at,
+        }
     }
 }
 impl Drop for AwaitGuard {
@@ -88,12 +96,19 @@ fn seen() -> &'static Mutex<HashMap<String, Instant>> {
 }
 
 pub fn mark_seen(agent: &str) {
-    seen().lock().unwrap().insert(agent.to_string(), Instant::now());
+    seen()
+        .lock()
+        .unwrap()
+        .insert(agent.to_string(), Instant::now());
 }
 
 /// Seconds since this daemon last heard from `agent`; None = not since start.
 pub fn last_seen_s(agent: &str) -> Option<u64> {
-    seen().lock().unwrap().get(agent).map(|t| t.elapsed().as_secs())
+    seen()
+        .lock()
+        .unwrap()
+        .get(agent)
+        .map(|t| t.elapsed().as_secs())
 }
 
 // ── Task-backed coverage (SEP-2663 holds) ───────────────────────────────────
@@ -122,7 +137,10 @@ impl TaskCoverGuard {
     pub fn new(task_id: &str, agent: &str) -> Self {
         task_covers().lock().unwrap().insert(
             task_id.to_string(),
-            TaskCover { agent: agent.to_string(), last_poll: Instant::now() },
+            TaskCover {
+                agent: agent.to_string(),
+                last_poll: Instant::now(),
+            },
         );
         TaskCoverGuard(task_id.to_string())
     }
@@ -217,7 +235,11 @@ pub fn awaiting_detail() -> Vec<Value> {
         .unwrap()
         .iter()
         .map(|(agent, holds)| {
-            let oldest = holds.iter().map(|t| t.elapsed().as_secs()).max().unwrap_or(0);
+            let oldest = holds
+                .iter()
+                .map(|t| t.elapsed().as_secs())
+                .max()
+                .unwrap_or(0);
             json!({"agent": agent, "holds": holds.len(), "kind": "hold",
                 "oldest_age_s": oldest, "agent_live": agent_is_live(agent)})
         })
@@ -258,7 +280,12 @@ pub fn notify_recipient(agent: &str) {
 }
 
 pub fn now_iso() -> String {
-    fmt_iso(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs())
+    fmt_iso(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
 }
 
 /// Format an epoch-seconds instant as the second-precision ISO-8601 shape
@@ -276,7 +303,20 @@ pub fn fmt_iso(secs: u64) -> String {
         y += 1;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let ml = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let ml = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut m = 0usize;
     while rem >= ml[m] {
         rem -= ml[m];
@@ -297,8 +337,12 @@ pub fn db_path() -> String {
     if let Ok(p) = std::env::var("ORG_RELAY_DB") {
         return p;
     }
-    let root = std::env::var("HERDR_ORG_ROOT")
-        .unwrap_or_else(|_| format!("{}/.herdr-org/default", std::env::var("HOME").unwrap_or_default()));
+    let root = std::env::var("HERDR_ORG_ROOT").unwrap_or_else(|_| {
+        format!(
+            "{}/.herdr-org/default",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
     format!("{root}/relay.db")
 }
 
@@ -401,7 +445,8 @@ pub fn parse_since(s: &str) -> Result<String, String> {
     if s.is_empty() {
         return Ok(String::new());
     }
-    let bad = || format!("since must be an ISO stamp (2026-10-31T06:00:00Z) or Ns|Nm|Nh|Nd, got {s:?}");
+    let bad =
+        || format!("since must be an ISO stamp (2026-10-31T06:00:00Z) or Ns|Nm|Nh|Nd, got {s:?}");
     if !s.is_ascii() {
         return Err(bad());
     }
@@ -415,7 +460,10 @@ pub fn parse_since(s: &str) -> Result<String, String> {
     };
     if mult > 0 {
         if let Ok(n) = num.parse::<u64>() {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
             return Ok(fmt_iso(now.saturating_sub(n.saturating_mul(mult))));
         }
     }
@@ -465,7 +513,10 @@ pub fn stats(conn: &Connection, agent: Option<&str>, since: &str) -> rusqlite::R
             total += n;
             delivered += d;
             consumed += c;
-            by_kind.insert(kind, json!({"sent": n, "delivered": d, "consumed": c, "unconsumed": n - c}));
+            by_kind.insert(
+                kind,
+                json!({"sent": n, "delivered": d, "consumed": c, "unconsumed": n - c}),
+            );
         }
     }
     let latency = |col: &str| -> rusqlite::Result<Value> {
@@ -507,7 +558,11 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     }))
 }
 
-pub fn inbox(conn: &Connection, agent: &str, include_consumed: bool) -> rusqlite::Result<Vec<Value>> {
+pub fn inbox(
+    conn: &Connection,
+    agent: &str,
+    include_consumed: bool,
+) -> rusqlite::Result<Vec<Value>> {
     let sql = if include_consumed {
         "SELECT id, ts, sender, recipient, lane, kind, body, consumed_at FROM messages
          WHERE recipient = ?1 ORDER BY id"
@@ -534,7 +589,10 @@ pub fn req_str(args: &Value, key: &str) -> Result<String, String> {
 // second-precision strings compare lexicographically in timestamp order, so
 // the cutoff is a plain string comparison.
 pub fn prune_consumed(retain_days: u64) -> Result<usize, String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
     let cutoff = fmt_iso(now.saturating_sub(retain_days.saturating_mul(86_400)));
     let conn = open_db().map_err(|e| e.to_string())?;
     conn.execute(
@@ -623,7 +681,11 @@ pub fn log_event(stream: &str, mut ev: Value) {
         let _ = std::fs::create_dir_all(d);
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = writeln!(f, "{ev}");
     }
 }
@@ -684,7 +746,10 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             let to = req_str(args, "to")?;
             let kind = req_str(args, "kind")?;
             let body = req_str(args, "body")?;
-            let lane = args.get("lane").and_then(|v| v.as_str()).map(str::to_string);
+            let lane = args
+                .get("lane")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             conn.execute(
                 "INSERT INTO messages (ts, sender, recipient, lane, kind, body) VALUES (?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![now_iso(), sender, to, lane, kind, body],
@@ -692,15 +757,21 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
             let id = conn.last_insert_rowid();
             mark_seen(&sender);
-            log_event("audit", json!({"event":"send","id":id,"sender":sender,"recipient":to,
-                "lane":lane,"kind":kind,"body_bytes":body.len()}));
+            log_event(
+                "audit",
+                json!({"event":"send","id":id,"sender":sender,"recipient":to,
+                "lane":lane,"kind":kind,"body_bytes":body.len()}),
+            );
             let live = awaiter_active(&to);
             notify_recipient(&to);
             Ok(send_result(id, &to, live))
         }
         "relay_inbox" => {
             let agent = req_str(args, "agent")?;
-            let all = args.get("include_consumed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let all = args
+                .get("include_consumed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let peek = args.get("peek").and_then(|v| v.as_bool()).unwrap_or(false);
             let msgs = inbox_read(&conn, &agent, all, peek).map_err(|e| e.to_string())?;
             Ok(json!({"agent": agent, "count": msgs.len(), "messages": msgs, "peek": peek}))
@@ -725,8 +796,11 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                     )
                     .map_err(|e| e.to_string())?;
             }
-            log_event("audit", json!({"event":"consume","agent":agent,"ids":ids,
-                "consumed":n,"requested":ids.len()}));
+            log_event(
+                "audit",
+                json!({"event":"consume","agent":agent,"ids":ids,
+                "consumed":n,"requested":ids.len()}),
+            );
             Ok(json!({"consumed": n, "of": ids.len()}))
         }
         "relay_status" => {
@@ -758,11 +832,13 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .filter_map(Result::ok)
                 .collect();
-            Ok(json!({"db": db_path(), "queues": rows, "awaiting": awaiting_names(),
+            Ok(
+                json!({"db": db_path(), "queues": rows, "awaiting": awaiting_names(),
                       "awaiting_detail": awaiting_detail(),
                       "build": crate::build_info(),
                       "nudge": {"enabled": crate::nudge::nudge_enabled(),
-                                "helper": crate::nudge::nudge_helper().map(|p| p.to_string_lossy().into_owned())}}))
+                                "helper": crate::nudge::nudge_helper().map(|p| p.to_string_lossy().into_owned())}}),
+            )
         }
         "relay_stats" => {
             let agent = args
@@ -771,15 +847,28 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let since = parse_since(args.get("since").and_then(|v| v.as_str()).map(str::trim).unwrap_or(""))?;
+            let since = parse_since(
+                args.get("since")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or(""),
+            )?;
             stats(&conn, agent.as_deref(), &since).map_err(|e| e.to_string())
         }
         "relay_audit_tail" => {
-            let stream = args.get("stream").and_then(|v| v.as_str()).unwrap_or("audit").to_string();
+            let stream = args
+                .get("stream")
+                .and_then(|v| v.as_str())
+                .unwrap_or("audit")
+                .to_string();
             if stream != "audit" && stream != "access" && stream != "nudge" {
                 return Err("stream must be \"audit\", \"access\", or \"nudge\"".into());
             }
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 1000) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 1000) as usize;
             let ev = tail_stream(&stream, limit);
             Ok(json!({"stream": stream, "enabled": stream_enabled(&stream),
                       "count": ev.len(), "events": ev}))
@@ -789,7 +878,9 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             if stream != "audit" && stream != "access" && stream != "nudge" {
                 return Err("stream must be \"audit\", \"access\", or \"nudge\"".into());
             }
-            let enabled = args.get("enabled").and_then(|v| v.as_bool())
+            let enabled = args
+                .get("enabled")
+                .and_then(|v| v.as_bool())
                 .ok_or("enabled must be a boolean")?;
             set_stream(&stream, enabled)?;
             Ok(json!({"stream": stream, "enabled": stream_enabled(&stream),
@@ -797,12 +888,16 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                       "note": "an ORG_RELAY_<STREAM> env var, if set, overrides this file"}))
         }
         "relay_observability_status" => {
-            let f = |s: &str| json!({"enabled": stream_enabled(s),
+            let f = |s: &str| {
+                json!({"enabled": stream_enabled(s),
                 "path": obs_dir().join(format!("{s}.jsonl")).to_string_lossy(),
-                "bytes": std::fs::metadata(obs_dir().join(format!("{s}.jsonl"))).map(|m| m.len()).unwrap_or(0)});
-            Ok(json!({"audit": f("audit"), "access": f("access"), "nudge": f("nudge"),
+                "bytes": std::fs::metadata(obs_dir().join(format!("{s}.jsonl"))).map(|m| m.len()).unwrap_or(0)})
+            };
+            Ok(
+                json!({"audit": f("audit"), "access": f("access"), "nudge": f("nudge"),
                       "config": cfg_path_string(),
-                      "max_log_bytes": MAX_LOG_BYTES, "max_backups": MAX_BACKUPS}))
+                      "max_log_bytes": MAX_LOG_BYTES, "max_backups": MAX_BACKUPS}),
+            )
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -839,8 +934,11 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
     let after_id = parse_after_id(args)?;
     let _guard = direct_cover.then(|| AwaitGuard::new(&agent));
     mark_seen(&agent);
-    log_event("audit", json!({"event":"await_start","agent":agent,"timeout_s":timeout_s,
-        "after_id":after_id, "mode": if direct_cover { "hold" } else { "task" }}));
+    log_event(
+        "audit",
+        json!({"event":"await_start","agent":agent,"timeout_s":timeout_s,
+        "after_id":after_id, "mode": if direct_cover { "hold" } else { "task" }}),
+    );
     let notify = notifier_for(&agent);
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_s);
@@ -853,7 +951,10 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
             let c = open_db().map_err(|e| format!("db open failed: {e}"))?;
             let all = inbox(&c, &a, false).map_err(|e| e.to_string())?;
             let (kept, deferred) = filter_after(all, after_id);
-            let ids: Vec<i64> = kept.iter().filter_map(|m| m.get("id").and_then(|v| v.as_i64())).collect();
+            let ids: Vec<i64> = kept
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
+                .collect();
             let _ = mark_delivered(&c, &ids);
             Ok((kept, deferred))
         })
@@ -863,14 +964,19 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
         if !msgs.is_empty() {
             // Wake LATENCY: how long this agent was covered, and how old the
             // oldest delivered message was.
-            let oldest_age = msgs.first()
-                .and_then(|m| m.get("ts")).and_then(|v| v.as_str())
+            let oldest_age = msgs
+                .first()
+                .and_then(|m| m.get("ts"))
+                .and_then(|v| v.as_str())
                 .and_then(age_ms_since);
-            log_event("audit", json!({"event":"await_wake","agent":agent,
+            log_event(
+                "audit",
+                json!({"event":"await_wake","agent":agent,
                 "waited_ms":started.elapsed().as_millis() as u64,
                 "count":msgs.len(),
                 "ids": msgs.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
-                "oldest_msg_age_ms": oldest_age, "after_id": after_id, "deferred": deferred}));
+                "oldest_msg_age_ms": oldest_age, "after_id": after_id, "deferred": deferred}),
+            );
             return Ok(json!({
                 "agent": agent, "count": msgs.len(), "messages": msgs,
                 "after_id": after_id, "deferred": deferred,
@@ -879,8 +985,11 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
         }
         let now = Instant::now();
         if now >= deadline {
-            log_event("audit", json!({"event":"await_timeout","agent":agent,
-                "waited_ms":started.elapsed().as_millis() as u64,"timeout_s":timeout_s}));
+            log_event(
+                "audit",
+                json!({"event":"await_timeout","agent":agent,
+                "waited_ms":started.elapsed().as_millis() as u64,"timeout_s":timeout_s}),
+            );
             return Ok(json!({"agent": agent, "count": 0, "messages": [],
                 "timed_out": true, "retry": true, "after_id": after_id, "deferred": deferred,
                 "note": "no messages within timeout_s; re-arm one long relay_await as the last call of this turn"}));
@@ -948,16 +1057,24 @@ mod tests {
         let _g = AwaitGuard::new("ghost-filter-probe");
         // No snapshot: no evidence, coverage stands.
         set_live_agents(None);
-        assert!(awaiter_active("ghost-filter-probe"), "no snapshot must not filter");
+        assert!(
+            awaiter_active("ghost-filter-probe"),
+            "no snapshot must not filter"
+        );
         assert!(awaiting_names().contains(&"ghost-filter-probe".to_string()));
         // Fresh snapshot without the name: provably dead, filtered everywhere.
         let mut s = std::collections::HashSet::new();
         s.insert("someone-else".to_string());
         set_live_agents(Some(s));
-        assert!(!awaiter_active("ghost-filter-probe"), "dead name must not count as coverage");
+        assert!(
+            !awaiter_active("ghost-filter-probe"),
+            "dead name must not count as coverage"
+        );
         assert!(!awaiting_names().contains(&"ghost-filter-probe".to_string()));
         let detail = awaiting_detail();
-        let row = detail.iter().find(|r| r["agent"] == "ghost-filter-probe")
+        let row = detail
+            .iter()
+            .find(|r| r["agent"] == "ghost-filter-probe")
             .expect("detail keeps the ghost for forensics");
         assert_eq!(row["agent_live"], false);
         // Fresh snapshot WITH the name: coverage restored.
@@ -976,12 +1093,18 @@ mod tests {
         c.execute_batch("INSERT INTO messages (ts, sender, recipient, kind, body) VALUES ('2026-10-31T10:00:00Z','peer','peek-orphan','doorbell','x');")
             .unwrap();
         let delivered = |c: &Connection| -> Option<String> {
-            c.query_row("SELECT delivered_at FROM messages WHERE id = 1", [], |r| r.get(0)).unwrap()
+            c.query_row("SELECT delivered_at FROM messages WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
         };
         assert_eq!(inbox_read(&c, "peek-orphan", false, true).unwrap().len(), 1);
         assert_eq!(last_seen_s("peek-orphan"), None, "a peek is not a sighting");
         assert_eq!(delivered(&c), None, "a peek is not a delivery");
-        assert_eq!(inbox_read(&c, "peek-orphan", false, false).unwrap().len(), 1);
+        assert_eq!(
+            inbox_read(&c, "peek-orphan", false, false).unwrap().len(),
+            1
+        );
         assert!(last_seen_s("peek-orphan").is_some());
         assert!(delivered(&c).is_some());
     }
@@ -1002,7 +1125,11 @@ mod tests {
         init_schema(&c).unwrap();
         init_schema(&c).unwrap();
         let cols: i64 = c
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'delivered_at'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'delivered_at'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(cols, 1);
     }
@@ -1014,7 +1141,11 @@ mod tests {
         c.execute_batch("INSERT INTO messages (ts, sender, recipient, kind, body) VALUES ('2026-10-31T10:00:00Z','w','orch','doorbell','a');")
             .unwrap();
         assert_eq!(mark_delivered(&c, &[1]).unwrap(), 1);
-        assert_eq!(mark_delivered(&c, &[1]).unwrap(), 0, "the first hand-over is the stamp");
+        assert_eq!(
+            mark_delivered(&c, &[1]).unwrap(),
+            0,
+            "the first hand-over is the stamp"
+        );
     }
 
     #[test]
@@ -1042,7 +1173,10 @@ mod tests {
         assert_eq!(s["send_to_consume_s"]["max"], 60);
         assert_eq!(stats(&c, None, "").unwrap()["total"], 4);
         assert_eq!(stats(&c, None, "2026-11-01T00:00:00Z").unwrap()["total"], 0);
-        assert_eq!(stats(&c, Some("nobody"), "").unwrap()["send_to_consume_s"]["median"], Value::Null);
+        assert_eq!(
+            stats(&c, Some("nobody"), "").unwrap()["send_to_consume_s"]["median"],
+            Value::Null
+        );
     }
 
     #[test]
@@ -1055,17 +1189,27 @@ mod tests {
     #[test]
     fn parse_since_accepts_iso_and_relative_and_rejects_the_rest() {
         assert_eq!(parse_since("").unwrap(), "");
-        assert_eq!(parse_since("2026-10-31T06:00:00Z").unwrap(), "2026-10-31T06:00:00Z");
+        assert_eq!(
+            parse_since("2026-10-31T06:00:00Z").unwrap(),
+            "2026-10-31T06:00:00Z"
+        );
         let rel = parse_since("2h").unwrap();
         assert_eq!(rel.len(), 20, "an ISO stamp in the db's shape: {rel}");
         assert!(parse_since("bogus").is_err());
-        assert!(parse_since("5\u{e9}").is_err(), "non-ascii never panics on split_at");
+        assert!(
+            parse_since("5\u{e9}").is_err(),
+            "non-ascii never panics on split_at"
+        );
         assert!(parse_since("2026-10-31").is_err());
     }
 
     #[test]
     fn last_seen_records_and_unknown_is_none() {
-        assert_eq!(last_seen_s("seen-never-probe"), None, "not seen since start");
+        assert_eq!(
+            last_seen_s("seen-never-probe"),
+            None,
+            "not seen since start"
+        );
         mark_seen("seen-probe");
         assert!(last_seen_s("seen-probe").is_some_and(|s| s <= 1));
     }

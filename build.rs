@@ -10,7 +10,12 @@ include!("src/remote.rs");
 
 fn git(args: &[&str]) -> Option<String> {
     let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
-    let out = Command::new("git").arg("-C").arg(&dir).args(args).output().ok()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
