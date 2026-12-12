@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.." || exit 1
 fail=0
 err() { echo "plugin: $*"; fail=1; }
 ORG=plugin
-SK=skills
+SK=$ORG/skills
 
 need() { f=$1; shift; for p in "$@"; do grep -qF -- "$p" "$f" || err "$f missing invariant: $p"; done; }
 
@@ -25,7 +25,7 @@ need "$ORG/scripts/dispatch-worker" "tier-gauge" "--no-gauge" "TIER-GAUGE" "ADVI
 need "$ORG/scripts/tier-gauge" "exit 3" "ungauged" "downgrade_bar"
 need "$ORG/scripts/review-gate-check" "MANDATORY-REVIEW" "WAIVABLE-UNGAUGED" "gate_lines"
 need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU"
-need "$ORG/scripts/fleet-ctl" "plugin_herdr-agent-org_relay:herdr-orchestrator"
+need "$ORG/scripts/fleet-ctl" "herdr-agent-org:herdr-orchestrator"
 need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
 for f in "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
@@ -33,10 +33,14 @@ done
 for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/bin/org-relay"; do
   [ -x "$f" ] || err "$f is not executable"
 done
-# The plugin ships no role skill of its own except herdr-setup: the rest are
-# served by this binary, and a file copy would shadow the served one.
-for d in "$ORG"/skills/*/; do
-  [ "$(basename "$d")" = herdr-setup ] || err "$d: role skills belong in skills/ (served over MCP), not plugin/skills/"
+# Every role skill is a plain plugin skill (herdr-agent-org:<name>), one copy:
+# a top-level skills/ would be a second, unserved one, and the binary no longer
+# serves skills over MCP (1.10.0).
+for n in herdr-orchestrator herdr-worker herdr-replacer architect herdr-fleet herdr-control herdr-org-audit herdr-setup; do
+  f="$ORG/skills/$n/SKILL.md"
+  [ -f "$f" ] || { err "$f missing: role skills live in plugin/skills/"; continue; }
+  [ "$(sed -n 's/^name: *//p' "$f" | head -1)" = "$n" ] || err "$f: frontmatter name is not $n"
 done
+[ -e skills ] && err "top-level skills/ exists: role skills belong in plugin/skills/"
 
 if [ "$fail" = 0 ]; then echo "plugin: OK"; else echo "plugin: FAILED"; exit 1; fi

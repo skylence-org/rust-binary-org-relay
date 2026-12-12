@@ -26,9 +26,8 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 PLUGIN=$(cd "$HERE/../.." && pwd)
 DW="$PLUGIN/scripts/dispatch-worker"
-# The role skills are served by the org-relay binary; their source is the
-# repo-root skills/ next to plugin/.
-SKILLS="${ORG_SKILLS_DIR:-$PLUGIN/../skills}"
+# The role skills are plugin skills, next to herdr-setup.
+SKILLS="${ORG_SKILLS_DIR:-$PLUGIN/skills}"
 
 command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not installed"; exit 0; }
 

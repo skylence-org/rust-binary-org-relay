@@ -11,18 +11,19 @@ as of 1.0.
 moved here from `herdr-plugins/org-relay` in skylence-org/claudecode-jev-marketplace
 (history kept). The herdr plugin itself (`herdr-plugin.toml`, `relay-ctl`,
 `nudge-deliver`) stays in the marketplace and downloads the binary from this
-repo's GitHub releases. Every change to `src/`, `build.rs`, `skills/` or `plugin/` bumps
+repo's GitHub releases. Every change to `src/`, `build.rs` or `plugin/` bumps
 the crate version (one version per build; CI enforces it on pull requests).
 
-**Skills (1.6.0+):** the herdr agent-org role skills live in
-`skills/<name>/SKILL.md` (each dir named after its frontmatter `name`) and are
-compiled in (`src/skills.rs`), served over MCP per SEP-2640: `skills/list`,
-`skills/get` and `skill://<name>/SKILL.md` resources, never guide-gated. In
-Claude Code they appear as `plugin_herdr-agent-org_relay:<name>`.
-`herdr-setup` stays a file in the marketplace plugin because it installs this
-daemon. `tests/conduct` pressure-tests the skill text on a live model
-(`--self-test` runs stubbed in CI); `test/skills_smoke.sh` checks the running
-daemon serves every skill byte-for-byte.
+**Skills:** the herdr agent-org role skills live in
+`plugin/skills/<name>/SKILL.md` (each dir named after its frontmatter `name`),
+plain plugin skills that Claude Code lists as `herdr-agent-org:<name>`, so they
+load with the plugin and survive the daemon being down. From 1.6.0 to 1.9.6 the
+binary compiled them in and served them over MCP (SEP-2640); 1.10.0 drops that
+(`src/skills.rs`, the `skills/list` and `skills/get` handlers, `skill://`
+resources, `test/skills_smoke.sh`), and `tools/check-plugin.sh` fails if a role
+skill is missing from `plugin/skills/` or a top-level `skills/` comes back.
+`tests/conduct` pressure-tests the skill text on a live model (`--self-test`
+runs stubbed in CI).
 
 **Release:** bump `version` in Cargo.toml, merge, push tag `v<version>`. The
 Release workflow builds `org-relay-darwin-arm64`, `org-relay-darwin-x64`,
@@ -34,8 +35,9 @@ Then bump the pinned version in the marketplace's `herdr-plugins/org-relay/relay
 **Windows (1.9.5):** x64 only. `relay-ctl install-daemon` puts the daemon under
 launchd and Windows has no counterpart yet, so the Windows binary is started
 by hand from the plugin's `bin/` (herdr-setup S2 has the commands).
-`.gitattributes` pins `skills/` to LF: the files are compiled in, and a
-checkout with `core.autocrlf=true` fails the frontmatter parse. The nudge
+`.gitattributes` pins `plugin/skills/` to LF: a checkout with
+`core.autocrlf=true` would give the skills CRLF (1.9.5 and 1.9.6 compiled them in
+and failed the frontmatter parse; 1.10.0 no longer compiles them). The nudge
 watchdog is off there: `nudge-deliver` is not next to an installed binary, and
 the watchdog runs it with `/bin/sh`.
 
