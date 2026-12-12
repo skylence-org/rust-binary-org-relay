@@ -10,7 +10,9 @@
 # Code's security prompt on the operator's behalf.
 #
 # Each DIR that is a git repo, and each git repo directly inside a DIR, is
-# marked. Repos laid out as <root>/<org>/<repo>: trust-repos <root>/*
+# marked; a DIR that is a file is skipped with a note, and a path that does
+# not exist stops the run. Repos laid out as <root>/<org>/<repo>:
+# trust-repos <root>/*
 #
 # Claude Code keys trust on the git repo root, a parent folder's trust does not
 # reach the repos inside it, and no flag or setting skips the prompt. Its
@@ -35,7 +37,9 @@ jq -e 'type == "object"' "$CFG" >/dev/null 2>&1 || { echo "trust-repos: $CFG is 
 
 repos=""
 for d in "$@"; do
-  [ -d "$d" ] || { echo "trust-repos: not a directory: $d" >&2; exit 2; }
+  [ -e "$d" ] || { echo "trust-repos: no such path: $d" >&2; exit 2; }
+  # A glob like <root>/* also matches files next to the org folders.
+  [ -d "$d" ] || { echo "trust-repos: skipped, not a directory: $d" >&2; continue; }
   for c in "$d" "$d"/*/; do
     c=${c%/}
     if [ -e "$c/.git" ]; then
