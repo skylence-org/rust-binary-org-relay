@@ -27,11 +27,23 @@ mod tests {
             redact_remote("https://user:ghp_SECRET@github.com/skylence-org/repo.git"),
             "https://github.com/skylence-org/repo.git"
         );
-        assert_eq!(redact_remote("https://ghp_SECRET@github.com/o/r"), "https://github.com/o/r");
-        assert_eq!(redact_remote("https://github.com/o/r.git"), "https://github.com/o/r.git");
-        assert_eq!(redact_remote("git@github.com:o/r.git"), "git@github.com:o/r.git");
+        assert_eq!(
+            redact_remote("https://ghp_SECRET@github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            redact_remote("https://github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            redact_remote("git@github.com:o/r.git"),
+            "git@github.com:o/r.git"
+        );
         assert_eq!(redact_remote("ssh://git@host:22/o/r"), "ssh://host:22/o/r");
-        assert_eq!(redact_remote("https://host/path@with-at"), "https://host/path@with-at");
+        assert_eq!(
+            redact_remote("https://host/path@with-at"),
+            "https://host/path@with-at"
+        );
         assert_eq!(redact_remote("unknown"), "unknown");
     }
 }

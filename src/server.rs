@@ -27,10 +27,9 @@ use std::sync::OnceLock;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation,
-    ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerInfo, Tool, UpdateTaskParams,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
@@ -38,7 +37,9 @@ use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 
-use crate::guide::{guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS};
+use crate::guide::{
+    guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
+};
 use crate::queue::{self, TaskCoverGuard, AWAIT_MAX_S};
 
 /// Tools that refuse until the session has read relay://guide. The guide is
@@ -74,7 +75,9 @@ fn extensions_carry_session(ext: &rmcp::model::Extensions) -> bool {
 
 impl RelayServer {
     pub fn new() -> Self {
-        RelayServer { guide_read: AtomicBool::new(false) }
+        RelayServer {
+            guide_read: AtomicBool::new(false),
+        }
     }
 
     fn on_guide_read(&self) {
@@ -86,7 +89,9 @@ impl RelayServer {
     /// request has no session to remember a read in, so no gate applies.
     fn guide_gate(&self, tool: &str, sessionful: bool) -> Option<CallToolResult> {
         if sessionful && GATED_TOOLS.contains(&tool) && !self.guide_read.load(Ordering::Relaxed) {
-            return Some(CallToolResult::error(vec![ContentBlock::text(GUIDE_GATE_REFUSAL)]));
+            return Some(CallToolResult::error(vec![ContentBlock::text(
+                GUIDE_GATE_REFUSAL,
+            )]));
         }
         None
     }
@@ -232,8 +237,8 @@ pub fn build_tools() -> Vec<Tool> {
 }
 
 impl ServerHandler for RelayServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -269,15 +274,17 @@ impl ServerHandler for RelayServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         if request.uri == GUIDE_URI {
             self.on_guide_read();
-            Ok(ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
-                uri: GUIDE_URI.to_owned(),
-                mime_type: Some("text/markdown".to_owned()),
-                text: GUIDE_RESOURCE.to_owned(),
-                meta: None,
-            }])
-            .with_ttl_ms(3_600_000)
-            .with_cache_scope(CacheScope::Private)
-            .into())
+            Ok(
+                ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                    uri: GUIDE_URI.to_owned(),
+                    mime_type: Some("text/markdown".to_owned()),
+                    text: GUIDE_RESOURCE.to_owned(),
+                    meta: None,
+                }])
+                .with_ttl_ms(3_600_000)
+                .with_cache_scope(CacheScope::Private)
+                .into(),
+            )
         } else {
             Err(ErrorData::resource_not_found(
                 format!("unknown resource: {}", request.uri),
@@ -388,8 +395,7 @@ impl ServerHandler for RelayServer {
                         // horizons, zero observable failures). Ghost holds are
                         // instead filtered OUT of coverage views by the
                         // watchdog's live-agent snapshot (queue.rs).
-                        let mut tick =
-                            tokio::time::interval(std::time::Duration::from_secs(20));
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
                         tick.tick().await; // discard the immediate first tick
                         let mut beats = 0f64;
                         loop {
@@ -421,7 +427,9 @@ impl ServerHandler for RelayServer {
                 let a = args.clone();
                 let out = tokio::task::spawn_blocking(move || queue::op_sync(&n, &a))
                     .await
-                    .map_err(|e| ErrorData::internal_error(format!("tool task failed: {e}"), None))?;
+                    .map_err(|e| {
+                        ErrorData::internal_error(format!("tool task failed: {e}"), None)
+                    })?;
                 let out = match out {
                     Ok(v) => ok_result(v),
                     Err(e) => err_result(e),
@@ -497,10 +505,19 @@ mod tests {
         assert!(extensions_carry_session(&with));
 
         let mut without = rmcp::model::Extensions::new();
-        without.insert(parts_with_headers(&[("mcp-protocol-version", "2026-07-28")]));
-        assert!(!extensions_carry_session(&without), "stateless request has no session");
+        without.insert(parts_with_headers(&[(
+            "mcp-protocol-version",
+            "2026-07-28",
+        )]));
+        assert!(
+            !extensions_carry_session(&without),
+            "stateless request has no session"
+        );
 
-        assert!(!extensions_carry_session(&rmcp::model::Extensions::new()), "no parts, no session");
+        assert!(
+            !extensions_carry_session(&rmcp::model::Extensions::new()),
+            "no parts, no session"
+        );
     }
 
     #[test]
@@ -517,18 +534,30 @@ mod tests {
     fn guide_gate_never_blocks_status_or_observability() {
         let srv = RelayServer::new();
         for tool in NEVER_GATED {
-            assert!(srv.guide_gate(tool, true).is_none(), "{tool} must never be gated");
+            assert!(
+                srv.guide_gate(tool, true).is_none(),
+                "{tool} must never be gated"
+            );
         }
     }
 
     #[test]
     fn guide_gate_opens_after_read_and_refusal_is_stateless() {
         let srv = RelayServer::new();
-        assert!(srv.guide_gate("relay_send", true).is_some(), "first call unread");
-        assert!(srv.guide_gate("relay_send", true).is_some(), "second call unread");
+        assert!(
+            srv.guide_gate("relay_send", true).is_some(),
+            "first call unread"
+        );
+        assert!(
+            srv.guide_gate("relay_send", true).is_some(),
+            "second call unread"
+        );
         srv.on_guide_read();
         for tool in ALL_GATED {
-            assert!(srv.guide_gate(tool, true).is_none(), "gate must open for {tool}");
+            assert!(
+                srv.guide_gate(tool, true).is_none(),
+                "gate must open for {tool}"
+            );
         }
     }
 
@@ -538,7 +567,10 @@ mod tests {
         // read — the gate must not apply or it refuses forever.
         let srv = RelayServer::new();
         for tool in ALL_GATED {
-            assert!(srv.guide_gate(tool, false).is_none(), "{tool} must pass without a session");
+            assert!(
+                srv.guide_gate(tool, false).is_none(),
+                "{tool} must pass without a session"
+            );
         }
     }
 

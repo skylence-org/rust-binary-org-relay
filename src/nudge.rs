@@ -17,7 +17,10 @@ use crate::queue::{
 
 pub fn nudge_enabled() -> bool {
     match std::env::var("ORG_RELAY_NUDGE") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
         Err(_) => true,
     }
 }
@@ -39,16 +42,15 @@ pub fn nudge_helper() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Canonical nudge text. COUNT-FREE on purpose: deterministic per recipient,
-/// so nudge-deliver can exact-match its own parked copy and recover it with an
-/// empty submit; short enough that the '[Pasted text #N]' placeholder class
-
 /// Live herdr agent names, one subprocess per watchdog tick. None when herdr
 /// is missing or errors — the caller treats that as "cannot disprove
 /// coverage" and leaves suppression intact.
 fn live_agent_names() -> Option<std::collections::HashSet<String>> {
     let herdr = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into());
-    let out = std::process::Command::new(herdr).args(["agent", "list"]).output().ok()?;
+    let out = std::process::Command::new(herdr)
+        .args(["agent", "list"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -61,6 +63,10 @@ fn live_agent_names() -> Option<std::collections::HashSet<String>> {
             .collect(),
     )
 }
+
+/// Canonical nudge text. COUNT-FREE on purpose: deterministic per recipient,
+/// so nudge-deliver can exact-match its own parked copy and recover it with an
+/// empty submit; short enough that the '[Pasted text #N]' placeholder class
 /// from the waker era cannot appear.
 pub fn nudge_text(agent: &str) -> String {
     format!("[RELAY-NUDGE] unconsumed relay messages are queued for you. Run relay_inbox(agent=\"{agent}\"), act on them, then relay_consume the handled ids.")
@@ -81,7 +87,7 @@ pub fn nudge_due(
     if last_consume_age_s.is_some_and(|a| a < NUDGE_GRACE_S) {
         return false;
     }
-    !since_last_nudge_s.is_some_and(|s| s < cooldown_s)
+    since_last_nudge_s.is_none_or(|s| s >= cooldown_s)
 }
 
 fn deliver_nudge(helper: &std::path::Path, recipient: &str) -> String {
@@ -101,7 +107,10 @@ fn deliver_nudge(helper: &std::path::Path, recipient: &str) -> String {
     }
 }
 
-fn nudge_tick(helper: &std::path::Path, last: &mut HashMap<String, (Instant, String)>) -> Result<(), String> {
+fn nudge_tick(
+    helper: &std::path::Path,
+    last: &mut HashMap<String, (Instant, String)>,
+) -> Result<(), String> {
     let conn = open_db().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
@@ -128,19 +137,35 @@ fn nudge_tick(helper: &std::path::Path, last: &mut HashMap<String, (Instant, Str
     // cleared ⇒ coverage trusted as-is (fail-quiet, never nudge-spam).
     set_live_agents(live_agent_names());
     for (recipient, unconsumed, oldest_ts, last_consume) in rows {
-        let oldest_age_s = oldest_ts.as_deref().and_then(age_ms_since).map(|ms| ms / 1000).unwrap_or(0);
-        let consume_age_s = last_consume.as_deref().and_then(age_ms_since).map(|ms| ms / 1000);
+        let oldest_age_s = oldest_ts
+            .as_deref()
+            .and_then(age_ms_since)
+            .map(|ms| ms / 1000)
+            .unwrap_or(0);
+        let consume_age_s = last_consume
+            .as_deref()
+            .and_then(age_ms_since)
+            .map(|ms| ms / 1000);
         let cooldown = match last.get(&recipient) {
             Some((_, o)) if o == "no-agent" => NUDGE_NOAGENT_COOLDOWN_S,
             _ => NUDGE_COOLDOWN_S,
         };
         let since = last.get(&recipient).map(|(t, _)| t.elapsed().as_secs());
-        if !nudge_due(awaiter_active(&recipient), oldest_age_s, consume_age_s, since, cooldown) {
+        if !nudge_due(
+            awaiter_active(&recipient),
+            oldest_age_s,
+            consume_age_s,
+            since,
+            cooldown,
+        ) {
             continue;
         }
         let outcome = deliver_nudge(helper, &recipient);
-        log_event("nudge", json!({"event": "nudge", "recipient": recipient, "outcome": outcome,
-            "unconsumed": unconsumed, "oldest_unconsumed_age_s": oldest_age_s}));
+        log_event(
+            "nudge",
+            json!({"event": "nudge", "recipient": recipient, "outcome": outcome,
+            "unconsumed": unconsumed, "oldest_unconsumed_age_s": oldest_age_s}),
+        );
         last.insert(recipient, (Instant::now(), outcome));
     }
     Ok(())
@@ -165,8 +190,20 @@ mod tests {
 
     #[test]
     fn nudge_waits_for_grace() {
-        assert!(!nudge_due(false, NUDGE_GRACE_S - 1, None, None, NUDGE_COOLDOWN_S));
-        assert!(nudge_due(false, NUDGE_GRACE_S, None, None, NUDGE_COOLDOWN_S));
+        assert!(!nudge_due(
+            false,
+            NUDGE_GRACE_S - 1,
+            None,
+            None,
+            NUDGE_COOLDOWN_S
+        ));
+        assert!(nudge_due(
+            false,
+            NUDGE_GRACE_S,
+            None,
+            None,
+            NUDGE_COOLDOWN_S
+        ));
     }
 
     #[test]
@@ -182,19 +219,49 @@ mod tests {
         let _serial = crate::queue::snapshot_lock().lock().unwrap();
         set_live_agents(None);
         let _g = AwaitGuard::new("task-held");
-        assert!(!nudge_due(awaiter_active("task-held"), 10_000, None, None, NUDGE_COOLDOWN_S));
+        assert!(!nudge_due(
+            awaiter_active("task-held"),
+            10_000,
+            None,
+            None,
+            NUDGE_COOLDOWN_S
+        ));
     }
 
     #[test]
     fn recent_consume_suppresses() {
-        assert!(!nudge_due(false, 10_000, Some(NUDGE_GRACE_S - 1), None, NUDGE_COOLDOWN_S));
-        assert!(nudge_due(false, 10_000, Some(NUDGE_GRACE_S), None, NUDGE_COOLDOWN_S));
+        assert!(!nudge_due(
+            false,
+            10_000,
+            Some(NUDGE_GRACE_S - 1),
+            None,
+            NUDGE_COOLDOWN_S
+        ));
+        assert!(nudge_due(
+            false,
+            10_000,
+            Some(NUDGE_GRACE_S),
+            None,
+            NUDGE_COOLDOWN_S
+        ));
     }
 
     #[test]
     fn cooldown_suppresses() {
-        assert!(!nudge_due(false, 10_000, None, Some(NUDGE_COOLDOWN_S - 1), NUDGE_COOLDOWN_S));
-        assert!(nudge_due(false, 10_000, None, Some(NUDGE_COOLDOWN_S), NUDGE_COOLDOWN_S));
+        assert!(!nudge_due(
+            false,
+            10_000,
+            None,
+            Some(NUDGE_COOLDOWN_S - 1),
+            NUDGE_COOLDOWN_S
+        ));
+        assert!(nudge_due(
+            false,
+            10_000,
+            None,
+            Some(NUDGE_COOLDOWN_S),
+            NUDGE_COOLDOWN_S
+        ));
     }
 
     #[test]

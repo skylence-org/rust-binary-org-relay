@@ -218,7 +218,10 @@ mod tests {
             "relay_stats",
             "relay-ctl purge",
         ] {
-            assert!(GUIDE_RESOURCE.contains(phrase), "guide must contain {phrase:?}");
+            assert!(
+                GUIDE_RESOURCE.contains(phrase),
+                "guide must contain {phrase:?}"
+            );
         }
     }
 }

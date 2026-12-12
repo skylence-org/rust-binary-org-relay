@@ -80,7 +80,10 @@ fn build_router() -> axum::Router {
         })
         .await
         .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-        ([(axum::http::header::CONTENT_TYPE, "application/json")], body)
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
     }
     // Plain-HTTP mirror of relay_send for non-MCP producers on this box —
     // CI notify steps, shell hooks — that have one message to drop and no
@@ -101,22 +104,21 @@ fn build_router() -> axum::Router {
                 );
             }
         };
-        let (code, out) = tokio::task::spawn_blocking(move || {
-            match queue::op_sync("relay_send", &args) {
+        let (code, out) =
+            tokio::task::spawn_blocking(move || match queue::op_sync("relay_send", &args) {
                 Ok(v) => (axum::http::StatusCode::OK, v.to_string()),
                 Err(e) => (
                     axum::http::StatusCode::BAD_REQUEST,
                     serde_json::json!({"error": e}).to_string(),
                 ),
-            }
-        })
-        .await
-        .unwrap_or_else(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("{{\"error\":\"{e}\"}}"),
-            )
-        });
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{{\"error\":\"{e}\"}}"),
+                )
+            });
         (code, json_ct, out)
     }
     // SESSION KEEP-ALIVE (field-measured 2026-08-05, todo-app org debrief):
@@ -179,7 +181,10 @@ async fn main() {
         println!("org-relay {VERSION} {GIT_SHA} {GIT_DIRTY} {BUILT_AT} {GIT_REMOTE}");
         return;
     }
-    let port = std::env::var("ORG_RELAY_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(7431);
+    let port = std::env::var("ORG_RELAY_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(7431);
     if let Err(e) = queue::open_db() {
         eprintln!("org-relay: cannot open {}: {e}", queue::db_path());
         std::process::exit(1);
@@ -192,7 +197,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("org-relay: serving MCP on http://{addr}/mcp  (db: {})", queue::db_path());
+    eprintln!(
+        "org-relay: serving MCP on http://{addr}/mcp  (db: {})",
+        queue::db_path()
+    );
     if !nudge::nudge_enabled() {
         eprintln!("org-relay: nudge watchdog OFF (ORG_RELAY_NUDGE)");
     } else if let Some(h) = nudge::nudge_helper() {
