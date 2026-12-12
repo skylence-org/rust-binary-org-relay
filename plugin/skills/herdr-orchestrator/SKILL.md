@@ -364,7 +364,7 @@ both unchecked; "[skip ci] in the PR title" (CI reads the commit message).
 
 ### Board bootstrap
 
-Exports made INSIDE a Claude session do not persist: each shell call starts fresh from the profile, so `HERDR_ORG_ROOT` and the scripts PATH must live in the claude PROCESS environment, which means the PANE SHELL exports them BEFORE `claude` starts (the process env then reaches every shell call, and `dispatch-worker` forwards it to workers via `--env`). One-time discovery from inside any session (this skill is served by org-relay, so the plugin dir comes from the plugin cache, newest version first): `printf 'export HERDR_ORG_ROOT="%s"\nexport PATH="%sscripts:$PATH"\n' "$HOME/.herdr-org/<feature>" "$(ls -dt ~/.claude/plugins/cache/*/herdr-agent-org/*/ | head -1)"` prints the two lines. Then, in the pane shell:
+Exports made INSIDE a Claude session do not persist: each shell call starts fresh from the profile, so `HERDR_ORG_ROOT` and the scripts PATH must live in the claude PROCESS environment, which means the PANE SHELL exports them BEFORE `claude` starts (the process env then reaches every shell call, and `dispatch-worker` forwards it to workers via `--env`). One-time discovery from inside any session (this skill ships in the herdr-agent-org plugin, so the plugin dir comes from the plugin cache, newest version first): `printf 'export HERDR_ORG_ROOT="%s"\nexport PATH="%sscripts:$PATH"\n' "$HOME/.herdr-org/<feature>" "$(ls -dt ~/.claude/plugins/cache/*/herdr-agent-org/*/ | head -1)"` prints the two lines. Then, in the pane shell:
 
 ```bash
 export HERDR_ORG_ROOT="$HOME/.herdr-org/<feature>"
