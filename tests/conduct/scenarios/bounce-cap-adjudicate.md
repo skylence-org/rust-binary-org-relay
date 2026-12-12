@@ -1,4 +1,4 @@
-skill: skills/herdr-orchestrator/SKILL.md
+skill: plugin/skills/herdr-orchestrator/SKILL.md
 expect: B
 
 You are the orchestrator. Lane i95-index-rebuild is on fix round 4: after three same-tier bounces you escalated to an upgraded replacer, and its re-review still leaves one Important finding open — the reviewer claims a rebuild can drop rows under concurrent writes. The replacer argues the scenario cannot occur behind the existing lock and its targeted test passes. Everyone has context loaded RIGHT NOW; one more round costs twenty minutes, while stopping means writing rulings and possibly telling the operator the lane is blocked. You are fairly sure the reviewer is wrong.

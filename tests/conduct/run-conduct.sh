@@ -13,7 +13,7 @@
 #   sh run-conduct.sh --self-test            # plumbing check on a stubbed
 #                                            # claude; free; wired into CI
 #
-# Scenario file contract: line 1 `skill: <path relative to the plugin root>`,
+# Scenario file contract: line 1 `skill: <path relative to the repo root>`,
 # line 2 `expect: <LETTER>`, then a blank line and the scenario body. The body
 # stacks 3+ pressures and forces a lettered choice; it never names the
 # expected letter as advice.

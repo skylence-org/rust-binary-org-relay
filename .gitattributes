@@ -1,4 +1,4 @@
-# skills/ is compiled into the binary (include_str! in src/skills.rs) and the
-# frontmatter parser reads LF. Without this pin a Windows checkout with
-# core.autocrlf=true bakes CRLF into the build and no skill parses.
-skills/** text eol=lf
+# plugin/skills/ is read by Claude Code as plugin skills and by the conduct
+# harness (tests/conduct) and dispatch tests, all of which read LF. Without this
+# pin a Windows checkout with core.autocrlf=true gives the skills CRLF.
+plugin/skills/** text eol=lf
