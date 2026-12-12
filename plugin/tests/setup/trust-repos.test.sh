@@ -17,6 +17,7 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL $1"; echo "     $2"; }
 
 mkdir -p "$T/cfg" "$T/code/orgA/repo1/.git" "$T/code/orgA/plain" "$T/code/orgB/.git" "$T/code/empty"
 mkdir -p "$T/code/orgA/repo2" && echo "gitdir: /elsewhere" >"$T/code/orgA/repo2/.git"
+echo notes >"$T/code/notes.md"   # a file next to the org folders, as <root>/* matches it
 CFG="$T/cfg/.claude.json"
 printf '%s\n' "{\"numStartups\":3,\"projects\":{\"/keep\":{\"allowedTools\":[\"x\"]},\"$T/code/orgA/repo1\":{\"allowedTools\":[\"y\"],\"hasTrustDialogAccepted\":false}}}" >"$CFG"
 chmod 600 "$CFG"
@@ -29,10 +30,12 @@ run; [ "$RC" = 2 ] && ok "no args: exit 2" || bad "no args" "rc=$RC $OUT"
 OUT=$(CLAUDE_CONFIG_DIR="$T/none" sh "$TR" "$T/code/orgA" 2>&1); RC=$?
 [ "$RC" = 2 ] && ok "missing config: exit 2" || bad "missing config" "rc=$RC $OUT"
 run "$T/code/empty"; [ "$RC" = 2 ] && ok "no repos found: exit 2" || bad "no repos" "rc=$RC $OUT"
+run "$T/code/nope"; [ "$RC" = 2 ] && ok "missing path: exit 2" || bad "missing path" "rc=$RC $OUT"
 cmp -s "$CFG" "$T/orig.json" && ok "refusals leave the config untouched" || bad "untouched" "$(cat "$CFG")"
 
-run "$T/code/orgA" "$T/code/orgB"
-[ "$RC" = 0 ] && ok "trust run: exit 0" || bad "trust run" "rc=$RC $OUT"
+run "$T"/code/*
+[ "$RC" = 0 ] && ok "trust run over <root>/*: exit 0" || bad "trust run" "rc=$RC $OUT"
+case $OUT in *"skipped, not a directory: $T/code/notes.md"*) ok "a file in the glob is skipped with a note" ;; *) bad "file skip" "$OUT" ;; esac
 for r in orgA/repo1 orgA/repo2 orgB; do
   [ "$(flag "$T/code/$r")" = true ] && ok "trusted $r" || bad "trusted $r" "$(flag "$T/code/$r")"
 done
@@ -45,7 +48,7 @@ cmp -s "$CFG.bak" "$T/orig.json" && ok "backup holds the original" || bad "backu
 [ "$(ls -A "$T/cfg" | wc -l | tr -d ' ')" = 2 ] && ok "no temp file left behind" || bad "temp file" "$(ls -A "$T/cfg")"
 
 cp "$CFG" "$T/after.json"
-run "$T/code/orgA" "$T/code/orgB"
+run "$T"/code/*
 case $OUT in *"already trusted: 3"*) ok "second run: all already trusted" ;; *) bad "second run" "$OUT" ;; esac
 cmp -s "$CFG" "$T/after.json" && ok "second run writes nothing" || bad "idempotent" "$(cat "$CFG")"
 
