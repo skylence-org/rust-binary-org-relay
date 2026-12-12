@@ -322,6 +322,19 @@ Unset means stop and redo the bootstrap above; never improvise with ad-hoc expor
 
 Also remember a split worker pane does NOT inherit the requesting pane's environment (measured herdr 0.7.5, 2026-07-28): `dispatch-worker` forwards `HERDR_ORG_ROOT` and `PATH` via `--env` from your own process env.
 
+## S3b Pre-trust the operator's repos (operator runs it, never an agent)
+
+The first `conduct` (or `fleet-ctl spawn`) in a repo Claude Code has not seen yet stops on its folder-trust prompt ("Is this a project you created or one you trust?"). Claude Code keys trust on the git repo root, a parent folder's trust does not reach the repos inside it, and no flag or setting skips the prompt (Claude Code docs, checked at 2.1.346). The documented manual route is `projects["<repo root>"].hasTrustDialogAccepted = true` in `~/.claude.json`, and `trust-repos` (on `PATH` from S3) writes exactly that:
+
+```bash
+trust-repos <root>/*      # repos laid out as <root>/<org>/<repo>
+trust-repos <root>        # repos directly under <root>
+```
+
+**This is the operator's step.** Setting the flag answers Claude Code's security prompt for the operator, so an agent running this skill prints the command for the operator to run (`! trust-repos ...` inside Claude Code) and never runs it itself, not even when asked. List only repos the operator wrote: a trusted repo's hooks, MCP servers and settings run without asking.
+
+It backs the file up to `~/.claude.json.bak`, writes through a 0600 temp file that must parse, then re-reads the file to confirm every flag is there, and writes nothing when every repo is already trusted. Running Claude sessions also rewrite `~/.claude.json`: if a new pane still shows the prompt, close the other sessions and run it again. Repos cloned later prompt once unless it is re-run. Worker worktrees are their own repo roots and are not covered; `dispatch-worker --accept-trust` still handles those. Not yet measured live: the docs describe the flag, but no box has confirmed a prompt-free first `conduct` after it.
+
 ## S4 Recommended ecosystem plugins (surveyed 2026-07-28)
 
 These are the OPERATOR's call: this skill instructs, it does not auto-install anything below.

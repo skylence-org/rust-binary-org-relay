@@ -30,7 +30,7 @@ need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugi
 for f in "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
 done
-for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/bin/org-relay"; do
+for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/scripts/trust-repos" "$ORG/bin/org-relay"; do
   [ -x "$f" ] || err "$f is not executable"
 done
 # Every role skill is a plain plugin skill (herdr-agent-org:<name>), one copy:

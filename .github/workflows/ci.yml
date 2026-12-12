@@ -77,6 +77,8 @@ jobs:
         run: bash plugin/tests/gate/build-slot.test.sh
       - name: stop-gate suite
         run: sh plugin/tests/hooks/org-stop-gate.test.sh
+      - name: trust-repos suite
+        run: sh plugin/tests/setup/trust-repos.test.sh
       - name: conduct launch-defaults suite
         run: sh plugin/tests/conduct/conduct.test.sh
       - name: conduct Windows launcher suite (sh half)

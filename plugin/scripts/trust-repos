@@ -1,0 +1,67 @@
+#!/bin/sh
+# trust-repos: pre-accept Claude Code's folder-trust prompt ("Is this a
+# project you created or one you trust?") for your own git repos, so the first
+# `conduct` in a repo Claude Code has not seen yet starts without it.
+#
+#   trust-repos DIR [DIR...]
+#
+# OPERATOR ONLY. Run it yourself (inside Claude Code, prefix it with !). An
+# agent never runs it, not even when asked: setting the flag answers Claude
+# Code's security prompt on the operator's behalf.
+#
+# Each DIR that is a git repo, and each git repo directly inside a DIR, is
+# marked. Repos laid out as <root>/<org>/<repo>: trust-repos <root>/*
+#
+# Claude Code keys trust on the git repo root, a parent folder's trust does not
+# reach the repos inside it, and no flag or setting skips the prompt. Its
+# documented manual route is projects["<repo root>"].hasTrustDialogAccepted =
+# true in ~/.claude.json ($CLAUDE_CONFIG_DIR/.claude.json when that is set),
+# and that is all this writes: a backup to .claude.json.bak, then a 0600 temp
+# file that must parse, renamed over the original, then a re-read to confirm.
+# Nothing is written when every repo is already trusted.
+#
+# A trusted repo's hooks, MCP servers and settings run without asking: list
+# only repos you wrote. Running Claude sessions also rewrite this file, so if a
+# new pane still asks, close the other sessions and run this again.
+#
+# Exit: 0 done or nothing to do, 1 a flag did not stick, 2 usage or bad input.
+set -eu
+
+command -v jq >/dev/null 2>&1 || { echo "trust-repos: jq is required" >&2; exit 2; }
+[ "$#" -ge 1 ] || { echo "usage: trust-repos DIR [DIR...]" >&2; exit 2; }
+CFG="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+[ -f "$CFG" ] || { echo "trust-repos: $CFG not found; start claude once first" >&2; exit 2; }
+jq -e 'type == "object"' "$CFG" >/dev/null 2>&1 || { echo "trust-repos: $CFG is not a JSON object; nothing written" >&2; exit 2; }
+
+repos=""
+for d in "$@"; do
+  [ -d "$d" ] || { echo "trust-repos: not a directory: $d" >&2; exit 2; }
+  for c in "$d" "$d"/*/; do
+    c=${c%/}
+    if [ -e "$c/.git" ]; then
+      repos="$repos$(cd "$c" && pwd -P)
+"
+    fi
+  done
+done
+[ -n "$repos" ] || { echo "trust-repos: no git repos in: $*" >&2; exit 2; }
+
+all=$(printf '%s' "$repos" | jq -R . | jq -sc unique)
+untrusted='[$p[] as $r | select(.projects[$r].hasTrustDialogAccepted != true) | $r]'
+todo=$(jq -c --argjson p "$all" "$untrusted" "$CFG")
+n_all=$(printf '%s' "$all" | jq length)
+n_todo=$(printf '%s' "$todo" | jq length)
+echo "already trusted: $((n_all - n_todo))"
+[ "$n_todo" -gt 0 ] || exit 0
+
+umask 077
+cp -p "$CFG" "$CFG.bak"
+tmp=$(mktemp "$CFG.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+jq --argjson p "$todo" 'reduce $p[] as $r (.; .projects[$r].hasTrustDialogAccepted = true)' "$CFG" >"$tmp"
+jq -e 'type == "object"' "$tmp" >/dev/null || { echo "trust-repos: the new file did not parse; $CFG unchanged" >&2; exit 1; }
+mv "$tmp" "$CFG"
+
+left=$(jq -c --argjson p "$todo" "$untrusted" "$CFG")
+printf '%s' "$todo" | jq -r '.[] | "trusted " + .'
+[ "$left" = "[]" ] || { echo "trust-repos: not kept (another Claude session rewrote $CFG?): $left" >&2; exit 1; }
