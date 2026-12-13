@@ -897,7 +897,7 @@ while :; do
       *"Restored session"*) seen="Restored session, no agent" ;;
       "") seen="frame unreadable" ;;
     esac ;; esac
-    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen), frame ${FRAME_FILE:+saved to $FRAME_FILE}${FRAME_FILE:-not saved}: $START_ERR"
+    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen), frame ${FRAME_FILE:+saved to }${FRAME_FILE:-not saved}: $START_ERR"
   fi
   have=$(pane_agent "$dead")
   if [ "$why" != not-ready ] && [ "$have" = none ] && [ "$seen" != agent ] && ! start_usage_error "$start_out"; then have=$(pane_agent_settled "$dead"); fi
