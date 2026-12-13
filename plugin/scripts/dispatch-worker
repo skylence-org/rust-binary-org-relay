@@ -101,8 +101,12 @@
 #     That holds for every start failure, not only a timeout: when herdr
 #     cannot vouch that a pane is empty, the pane stays open, whatever the
 #     start error said.
+# CLAIM TIMING (#27): the todo is claimed (owner, in_progress) before the start,
+# so every outcome below that ends started (exit 0 and exit 3 included) keeps the
+# claim; every other exit restores the todo's prior status and owner, unless the
+# board no longer shows this dispatch's claim.
 # A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
-# (pane label, lane marker, waker, todo owner and in_progress, and `herdr agent
+# (pane label, lane marker, waker, and `herdr agent
 # rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
 # on the todo: that marker means "look at this", so it is filed on exit 3 only.
 # An exit-0 recovery (herdr lists the agent working or idle) files no marker;
@@ -168,8 +172,15 @@
 # Requires HERDR_ENV=1. Prints a JSON summary on stdout.
 # Also labels the new pane "<name>: <todo>" so the lane stays identifiable in
 # the sidebar after its agent is reaped (L18).
-# Board side-effects when --todo is set: set-owner, set-status in_progress, and
-# the upgrade filing when there is one.
+# Board side-effects when --todo is set: set-owner and set-status in_progress,
+# made BEFORE `herdr agent start` (after a snapshot of the todo's status and
+# owner), never after it returns: a start can block for minutes, and a late write
+# set a lane the orchestrator had already verified back to in_progress (#27).
+# A dispatch that does not end started (every failure exit after the claim)
+# restores the snapshot, only while the board still shows this dispatch's claim
+# (owner == name, in_progress). Applies to a fresh dispatch, --replacer and
+# --relaunch alike; a todo already owned by name and in_progress is a no-op claim.
+# Then the upgrade filing when there is one.
 # After the launch, dispatch-worker waits up to 15s for the agent to reach
 # working and reports submit=launch-arg|launch-arg-unconfirmed in the JSON
 # summary; unconfirmed means read the pane, then reap and re-dispatch (L11).
@@ -730,7 +741,43 @@ close_split() {
   fi
   pane_id=""
 }
-trap close_split EXIT
+# CLAIM (#27): the todo is claimed BEFORE the first split and `agent start`,
+# never after: the start can block for minutes, and a late write undoes what
+# the orchestrator did meanwhile (verified + owner cleared, then set back to
+# in_progress). The todo's status and owner are snapshotted first; a dispatch
+# that does not end STARTED=1 gives the snapshot back, but only while the board
+# still shows this dispatch's claim (owner == NAME, in_progress), so a value
+# someone else wrote since is never overwritten. A todo already owned by NAME
+# and in_progress (a relaunch or replacer of a live lane) is a no-op claim and
+# its restore is a no-op. Safe to re-run: CLAIMED is cleared on the first
+# restore, and every dispatch takes its own snapshot.
+CLAIMED=0
+SNAP_STATUS=""
+SNAP_OWNER=""
+claim_todo() {
+  [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
+  cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=""
+  SNAP_STATUS=$(printf '%s' "$cl_json" | jq -r '.status // empty' 2>/dev/null) || SNAP_STATUS=""
+  SNAP_OWNER=$(printf '%s' "$cl_json" | jq -r '.owner // empty' 2>/dev/null) || SNAP_OWNER=""
+  # No readable snapshot (todo not on the board): claim as before, restore nothing.
+  if [ -n "$SNAP_STATUS" ] && { [ "$SNAP_OWNER" != "$NAME" ] || [ "$SNAP_STATUS" != in_progress ]; }; then CLAIMED=1; fi
+  # Silenced: stdout is the JSON summary contract, board chatter must not join it.
+  "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
+  "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+}
+release_claim() {
+  { [ "$CLAIMED" -eq 1 ] && [ "$STARTED" -eq 0 ]; } || return 0
+  CLAIMED=0
+  rc_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 0
+  printf '%s' "$rc_json" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1 || return 0
+  "$BOARD" set-status "$TODO" "$SNAP_STATUS" >/dev/null 2>&1 || true
+  "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
+}
+on_exit() {
+  close_split
+  release_claim
+}
+trap on_exit EXIT
 trap 'exit 130' INT TERM
 
 # marketplace#29: is a live Claude TUI (or its folder-trust dialog) in the
@@ -818,6 +865,7 @@ pane_agent_settled() {
   echo none
 }
 
+claim_todo
 ATTEMPT=1
 while :; do
   split_json=$($HERDR "$@") || split_json=""
@@ -1109,9 +1157,7 @@ EXIT_RC=0
 if [ -n "$RECOVERED" ] && [ "$LIVE_OK" -ne 1 ] && [ "$SUBMIT" != "launch-arg" ]; then EXIT_RC=3; fi
 if [ "$state" = "trust-prompt" ]; then EXIT_RC=3; fi
 if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
-  # Silenced: stdout is the JSON summary contract, board chatter must not join it.
-  "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
-  "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+  # The claim was made before the start (claim_todo); nothing is set here.
   [ -n "$MARKERS" ] && { "$BOARD" comment "$TODO" "**$MARKERS** dispatched as $NAME (kind $KIND, pane $pane_id)" >/dev/null || true; }
   [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
   # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
