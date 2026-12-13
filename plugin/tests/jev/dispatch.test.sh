@@ -615,6 +615,24 @@ if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' 
 pre pending someone-else; kn=$(nboard 'CLAIM-KEPT')
 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && [ "$(nboard 'CLAIM-KEPT')" = "$kn" ] && ! printf '%s' "$ERR" | grep -q 'unreadable'; then ok "J4 agent_not_found at release: no live agent, the board is restored, no [CLAIM-KEPT]"; else bad "J4 not found restores" "rc=$RC board=$(bstate) err=$ERR"; fi
+# K1 (#31 item 6, probe P2): another lane took the todo while the start blocked, then herdr is
+# unreadable at release: the board shows THEIR claim, so no [CLAIM-KEPT] is filed and nothing is touched.
+pre pending someone-else; kn=$(nboard 'CLAIM-KEPT')
+HERDR_STUB_AGENT_FAIL=1 HERDR_STUB_START=stolen dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"in_progress","owner":"thief"}' ] && [ "$(nboard 'CLAIM-KEPT')" = "$kn" ] && printf '%s' "$ERR" | grep -q 'herdr unreadable at release'; then ok "K1 herdr unreadable at release but another lane holds the todo: no [CLAIM-KEPT] filed, board untouched, stderr note only"; else bad "K1 stolen then unreadable" "rc=$RC board=$(bstate) kept=$(nboard 'CLAIM-KEPT') kn=$kn err=$ERR"; fi
+# K2 (#31 item 7, probe P1): the filed recovery command restores only while the owner is still the
+# dispatch's name: another lane's claim made after the failure is left alone, and a second run is a no-op.
+pre pending someone-else; rm -f "$HERDR_STUB_LOG.ssfail"
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1)
+rbc=$(printf '%s' "$rbl" | sed 's/.* run: //'); rm -f "$HERDR_STUB_LOG.ssfail"
+sh "$PLUGIN/scripts/board" set-owner lane-a other-lane >/dev/null 2>&1
+sh -c "$rbc" >/dev/null 2>&1; rc1=$?
+s1=$(bstate)
+sh "$PLUGIN/scripts/board" set-owner lane-a lane-a >/dev/null 2>&1
+sh -c "$rbc" >/dev/null 2>&1; rc2=$?; s2=$(bstate)
+sh -c "$rbc" >/dev/null 2>&1; rc3=$?; s3=$(bstate)
+if [ "$rc1" -eq 0 ] && [ "$s1" = '{"status":"pending","owner":"other-lane"}' ] && [ "$rc2" -eq 0 ] && [ "$s2" = '{"status":"pending","owner":"someone-else"}' ] && [ "$rc3" -eq 0 ] && [ "$s3" = "$s2" ] && printf '%s' "$rbl" | grep -qF 'only while the owner is still lane-a'; then ok "K2 the recovery command is guarded: another lane's owner untouched (rc 0), restores while the owner is still the dispatch's, a re-run is a no-op, the comment says the guard"; else bad "K2 guarded recovery" "rc1=$rc1 s1=$s1 rc2=$rc2 s2=$s2 rc3=$rc3 s3=$s3 rbl=$rbl"; fi
 # --timeout: short default, still overridable.
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
