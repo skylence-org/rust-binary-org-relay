@@ -6,7 +6,7 @@
 #   dispatch-worker --name NAME [--kind KIND] [--cwd PATH] [--direction right|down] \
 #                   [--todo SLUG] [--prompt TEXT] [--timeout MS] [--model M] [--relay-to ORCH] \
 #                   [--wake-target ORCH] [--beat-note TEXT] [--upgrade-reason TEXT] [--no-gauge] \
-#                   [--keep-tier TEXT] [--accept-trust] [--pre-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
+#                   [--keep-tier TEXT] [--accept-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
 #   --relaunch carries only what is passed again: the old lane's other agent
@@ -93,15 +93,19 @@
 #   herdr cannot be asked (agent list unreadable): the pane is left open and
 #     named, nothing is retried, exit 1. A retry could start a second worker
 #     on the same todo.
-# A started-but-unconfirmed pane still gets the post-start bookkeeping (pane
-# label, lane marker, waker, todo owner and in_progress, and `herdr agent
+# A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
+# (pane label, lane marker, waker, todo owner and in_progress, and `herdr agent
 # rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
-# on the todo. The visible frame of every start timeout is saved to
+# on the todo: that marker means "look at this", so it is filed on exit 3 only.
+# An exit-0 recovery (herdr lists the agent working or idle) files no marker;
+# start_note in the JSON and a stderr line carry the detail. The visible frame of every start timeout is saved to
 # $DISPATCH_FRAME_DIR (default /tmp)/dispatch-worker-<pane>.frame (":" -> "_").
 # --timeout only bounds herdr's readiness check (default 20000, was 60000):
 # the verdict above does not depend on it, so a longer wait buys nothing.
-# After a timeout with no agent listed yet, herdr's list is polled for up to
-# $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed.
+# After a failed start with no agent listed yet, herdr's list is polled for up to
+# $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed. Not
+# polled: agent_not_ready, and a usage error (unsupported agent argument,
+# invalid agent name), which no late agent can explain.
 #
 # EXIT CODES: 0 started (the JSON says submit=launch-arg or
 # launch-arg-unconfirmed), 1 failed (pane closed, or left open and named when
@@ -166,11 +170,6 @@
 # Yes, and trust=unconfirmed when it never did (enter not sent).
 # agent_not_ready (herdr 0.9.5): herdr refuses the start at once while the
 # dialog is up. The pane is kept and this same trust path runs on it.
-# --pre-trust adds the lane tree to ~/.claude.json first (scripts/trust-repos,
-# the operator's tool; read its header) so Claude Code never asks. It touches
-# the lane tree only, and only when that tree is a git root (has a .git
-# entry); otherwise it warns and the dialog path above still applies. The
-# summary's pre_trust says what ran: off, done, failed or skipped.
 # The default pointer carries the exact board command for the lane
 # (env HERDR_ORG_ROOT=<root> <abs>/board), so a worker's skyline-routed
 # shell, which has neither scripts/ on PATH nor HERDR_ORG_ROOT, can paste it.
@@ -210,8 +209,6 @@ BEAT_NOTE=""
 EXTRA_ARGS=""
 NO_GAUGE=0
 ACCEPT_TRUST=0
-PRE_TRUST=0
-PRE_TRUST_STATE="off"
 SETTLE_SECS="${DISPATCH_SETTLE_SECS:-10}"
 RECOVERED=""   # token: why a failed start was adopted as a started pane
 LIVE_STATUS=""
@@ -281,7 +278,6 @@ while [ "$#" -gt 0 ]; do
     --relay-to) RELAY_TO=$2; shift 2 ;;
     --no-gauge) NO_GAUGE=1; shift ;;
     --accept-trust) ACCEPT_TRUST=1; shift ;;
-    --pre-trust) PRE_TRUST=1; shift ;;
     --replacer) REPLACER=1; shift ;;
     --reviewer) REVIEWER=1; shift ;;
     --bounce) BOUNCE_N=$2; shift 2 ;;
@@ -582,25 +578,6 @@ if [ "$(launch_len "$PROMPT")" -gt "$LAUNCH_MAX" ]; then
   POINTER_FILED=1
 fi
 
-# --pre-trust (#21): trust the lane tree in ~/.claude.json before its pane
-# exists; scripts/trust-repos does the atomic rewrite. The tree must be a git
-# root itself: trust-repos would otherwise also trust every repo directly
-# inside it. Never fatal: the trust dialog path still covers a failure.
-if [ "$PRE_TRUST" -eq 1 ]; then
-  PT_DIR=${CWD:-${PWD:-}}
-  if [ -x "$HERE/trust-repos" ] && [ -n "$PT_DIR" ] && [ -e "$PT_DIR/.git" ]; then
-    if "$HERE/trust-repos" "$PT_DIR" >&2; then
-      PRE_TRUST_STATE="done"
-    else
-      PRE_TRUST_STATE="failed"
-      echo "dispatch-worker: --pre-trust: trust-repos failed for $PT_DIR; the folder-trust dialog may still appear (--accept-trust answers it)." >&2
-    fi
-  else
-    PRE_TRUST_STATE="skipped"
-    echo "dispatch-worker: --pre-trust skipped: '${PT_DIR}' is not a git root, or scripts/trust-repos is missing." >&2
-  fi
-fi
-
 # RELAUNCH: the old lane goes before the layout is read, so its pane is not
 # counted and its name is free for the new agent.
 WHY="${UPGRADE_REASON:-$KEEP_TIER}"
@@ -766,8 +743,17 @@ pane_agent() {
     end' 2>/dev/null) || pa_out=""
   echo "${pa_out:-unknown}"
 }
-# After a start timeout the agent may not be registered yet: poll for up to
+# After a start failure the agent may not be registered yet: poll for up to
 # $SETTLE_SECS before reading "none" as final.
+# A start failure that herdr's own words mark as a usage error is deterministic:
+# no agent can be on its way, so the pane is not polled for one. This is the set
+# the script and its tests can see (unsupported agent argument, invalid agent
+# name); every other failure, agent_name_not_found included, may still be an
+# agent that registers a beat later.
+start_usage_error() {
+  case "$1" in *"unsupported agent argument"*|*"invalid agent name"*) return 0 ;; esac
+  return 1
+}
 pane_agent_settled() {
   pas_i=0
   while :; do
@@ -851,7 +837,7 @@ while :; do
     why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen): $START_ERR"
   fi
   have=$(pane_agent "$dead")
-  if [ "$why" = timeout ] && [ "$have" = none ] && [ "$seen" != agent ]; then have=$(pane_agent_settled "$dead"); fi
+  if [ "$why" != not-ready ] && [ "$have" = none ] && [ "$seen" != agent ] && ! start_usage_error "$start_out"; then have=$(pane_agent_settled "$dead"); fi
   case "$have" in none|unknown) ;; *) LIVE_STATUS=${have%%|*}; LIVE_NAME=${have#*|} ;; esac
   if [ -n "$LIVE_STATUS" ] || [ "$why" = not-ready ] || [ "$seen" = agent ]; then
     # A worker is there, or the trust dialog is: keep the pane, disarm the trap,
@@ -1040,7 +1026,7 @@ state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status
 case "$TRUST" in
   prompt)
     state="trust-prompt"
-    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap that pane and re-dispatch with --accept-trust or --pre-trust, or trust the folder once by hand." >&2
+    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
     ;;
   unconfirmed)
     state="trust-prompt"
@@ -1065,10 +1051,10 @@ if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
   # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
   [ -n "$GAUGE" ] && { "$BOARD" comment "$TODO" "**[$GAUGE]** at dispatch of $NAME" >/dev/null || true; }
-  [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
+  [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
 fi
 
-printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s,"pre_trust":%s}\n' \
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s}\n' \
   "$(printf '%s' "$NAME" | jq -Rs .)" \
   "$(printf '%s' "$pane_id" | jq -Rs .)" \
   "$(printf '%s' "$KIND" | jq -Rs .)" \
@@ -1092,6 +1078,5 @@ printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effo
   "$([ "$POINTER_FILED" -eq 1 ] && echo true || echo false)" \
   "$(launch_len "$PROMPT")" \
   "$ATTEMPT" \
-  "$(printf '%s' "$RECOVERED" | jq -Rs .)" \
-  "$(printf '%s' "$PRE_TRUST_STATE" | jq -Rs .)"
+  "$(printf '%s' "$RECOVERED" | jq -Rs .)"
 [ "$EXIT_RC" -eq 0 ] || exit "$EXIT_RC"

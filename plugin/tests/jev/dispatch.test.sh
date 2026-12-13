@@ -63,10 +63,11 @@ case "$1 $2" in
       slow) sleep 2 ;;
       timeout) echo 'error: timed out waiting for agent startup' >&2; exit 1 ;;
       bad) echo 'error: unsupported agent argument' >&2; exit 1 ;;
+      namenf) echo '{"error":{"code":"agent_name_not_found","message":"named agent lane-a no longer owns the target terminal"}}' >&2; exit 1 ;;
       notready) echo '{"error":{"code":"agent_not_ready","message":"agent lane-a is blocked during startup and is not ready for prompts"}}' >&2; exit 1 ;;
     esac
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { echo 'idle prompt'; exit 0; }
@@ -401,9 +402,9 @@ TUI_FRAME="$(printf '╭───╮\n│ ✻ Welcome to Claude Code │\n> \n  
 nboard() { sh "$PLUGIN/scripts/board" get lane-a | grep -c "$1"; }
 cnt() { grep -c "$1" "$HERDR_STUB_LOG"; }
 # A2: a busy worker is success. herdr times out on its readiness check, but its own list shows the agent working.
-nf=$(nboard 'DISPATCH-FAILED'); nr=$(nboard 'DISPATCH-RETRY')
+nf=$(nboard 'DISPATCH-FAILED'); nr=$(nboard 'DISPATCH-RETRY'); nrc=$(nboard 'DISPATCH-RECOVERED')
 HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
-if [ $RC -eq 0 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.submit == "launch-arg" and .pane_id == "w1:p9" and .state == "working" and .start_note == "timeout:herdr-listed"' >/dev/null && [ "$(nboard 'DISPATCH-FAILED')" = "$nf" ] && [ "$(nboard 'DISPATCH-RETRY')" = "$nr" ] && sh "$PLUGIN/scripts/board" get lane-a | grep -qF '[DISPATCH-RECOVERED: w1:p9, timeout:herdr-listed]'; then ok "A2 start times out, herdr lists the agent working: started (submit=launch-arg), exit 0, no close, no retry, no [DISPATCH-FAILED]"; else bad "A2 busy worker" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+if [ $RC -eq 0 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.submit == "launch-arg" and .pane_id == "w1:p9" and .state == "working" and .start_note == "timeout:herdr-listed"' >/dev/null && [ "$(nboard 'DISPATCH-FAILED')" = "$nf" ] && [ "$(nboard 'DISPATCH-RETRY')" = "$nr" ] && [ "$(nboard 'DISPATCH-RECOVERED')" = "$nrc" ]; then ok "A2 start times out, herdr lists the agent working: started (submit=launch-arg), exit 0, no close, no retry, no [DISPATCH-FAILED], no [DISPATCH-RECOVERED] marker (F3)"; else bad "A2 busy worker" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
 # A3: herdr's list wins over a frame that shows nothing; the frame is saved.
 rm -f "$TMP/dispatch-worker-w1_p9.frame"
 HERDR_STUB_PANE_FRAME="$(printf 'Restored session: Fri Oct 31 09:12:44 CET 2026\nxve@mac mkt %% ')" HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
@@ -417,6 +418,14 @@ if [ $RC -eq 1 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" 
 # A3: a non-timeout start failure with an agent listed in the pane is not closed either.
 HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 0 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.start_note == "failed:herdr-listed"' >/dev/null; then ok "A3 start fails for another reason but herdr lists an agent in the pane: kept, not closed"; else bad "A3 failed but listed" "rc=$RC out=$OUT err=$ERR"; fi
+# F2 (bounce 1, R2): settle polling covers every start failure that is not a usage error. herdr's list says none twice, then working.
+nf=$(nboard 'DISPATCH-FAILED'); nr=$(nboard 'DISPATCH-RETRY'); nrc=$(nboard 'DISPATCH-RECOVERED')
+HERDR_STUB_AGENTS_AFTER=2 HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=namenf DISPATCH_SETTLE_SECS=3 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" = 1 ] && [ "$(cnt '^agent list')" = 3 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.start_note == "failed:herdr-listed" and .submit == "launch-arg" and .start_attempts == 1' >/dev/null && [ "$(nboard 'DISPATCH-FAILED')" = "$nf" ] && [ "$(nboard 'DISPATCH-RETRY')" = "$nr" ] && [ "$(nboard 'DISPATCH-RECOVERED')" = "$nrc" ]; then ok "F2a agent_name_not_found, agent listed on the 3rd read, SETTLE>0: pane kept, no close, no retry, exit 0"; else bad "F2a name not found" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_AGENTS_AFTER=2 HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=timeout DISPATCH_SETTLE_SECS=3 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" = 1 ] && [ "$(cnt '^agent list')" = 3 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.start_note == "timeout:herdr-listed" and .start_attempts == 1' >/dev/null && [ "$(nboard 'DISPATCH-FAILED')" = "$nf" ] && [ "$(nboard 'DISPATCH-RETRY')" = "$nr" ]; then ok "F2b start timeout, agent listed on the 3rd read, SETTLE>0: pane kept, no close, no retry, exit 0"; else bad "F2b timeout settle" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_START=bad DISPATCH_SETTLE_SECS=3 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(cnt '^agent list')" = 1 ] && [ "$(cnt '^pane close w1:p9')" = 1 ]; then ok "F2c usage error (unsupported agent argument): one list read, no settle wait, pane closed, exit 1"; else bad "F2c usage error" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
 # A1: agent_not_ready (trust dialog) never closes the pane.
 HERDR_STUB_START=notready HERDR_STUB_TRUST=1 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 3 ] && [ "$(cnt '^pane split')" = 1 ] && [ "$(cnt '^agent start')" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ! grep -q 'send-keys' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "prompt" and .start_note == "not-ready:unlisted"' >/dev/null && printf '%s' "$ERR" | grep -q -- '--accept-trust'; then ok "A1 agent_not_ready without --accept-trust: pane kept, state=trust-prompt, hint, no key sent, exit 3"; else bad "A1 not ready" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
@@ -433,27 +442,14 @@ HERDR_STUB_PANE_FRAME="$TUI_FRAME" HERDR_STUB_START=timeout dw --name lane-a --t
 if [ $RC -eq 0 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e '.submit == "launch-arg" and .start_note == "timeout:frame-only"' >/dev/null; then ok "A4 frame shows an agent herdr did not list yet, but herdr then reports it working: confirmed, exit 0, start_note kept"; else bad "A4 late confirm" "rc=$RC out=$OUT err=$ERR"; fi
 HERDR_STUB_AGENTS="$AG_IDLE_UNNAMED" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 0 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && grep -q '^agent rename w1:p9 lane-a$' "$HERDR_STUB_LOG"; then ok "A4 herdr lists the agent idle and unnamed: renamed, exit 0"; else bad "A4 rename" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+nrc=$(nboard 'DISPATCH-RECOVERED')
 HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_AGENTS="$AG_BLOCKED" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
-if [ $RC -eq 3 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ! grep -q '^agent rename' "$HERDR_STUB_LOG"; then ok "A4 herdr lists the agent blocked (named): kept, exit 3, no rename"; else bad "A4 blocked" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+if [ $RC -eq 3 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && [ "$(nboard 'DISPATCH-RECOVERED')" = "$((nrc + 1))" ]; then ok "A4 herdr lists the agent blocked (named): kept, exit 3, no rename, [DISPATCH-RECOVERED] filed (F3)"; else bad "A4 blocked" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
 # --timeout: short default, still overridable.
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
 dw --name lane-a --todo lane-a --no-gauge --timeout 5000 -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 5000' && ok "--timeout 5000 is passed through" || bad "explicit timeout" "$(cat "$HERDR_STUB_LOG")"
-# A6: --pre-trust writes projects[<lane tree>].hasTrustDialogAccepted through scripts/trust-repos.
-printf '{"projects":{"/elsewhere":{"hasTrustDialogAccepted":false}}}' >"$HOME/.claude.json"
-mkdir -p "$TMP/trustlane/.git" "$TMP/plainlane"
-TLREAL=$(cd "$TMP/trustlane" && pwd -P)
-dw --name lane-a --todo lane-a --no-gauge --cwd "$TMP/trustlane" -- --permission-mode bypassPermissions
-if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.pre_trust == "off"' >/dev/null && jq -e --arg p "$TLREAL" '.projects[$p] == null' "$HOME/.claude.json" >/dev/null; then ok "A6 without --pre-trust: pre_trust=off, ~/.claude.json untouched"; else bad "A6 off" "rc=$RC out=$OUT"; fi
-dw --name lane-a --todo lane-a --no-gauge --cwd "$TMP/trustlane" --pre-trust -- --permission-mode bypassPermissions
-if [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.pre_trust == "done"' >/dev/null && jq -e --arg p "$TLREAL" '.projects[$p].hasTrustDialogAccepted == true and .projects["/elsewhere"].hasTrustDialogAccepted == false' "$HOME/.claude.json" >/dev/null && [ -f "$HOME/.claude.json.bak" ]; then ok "A6 --pre-trust: lane tree trusted in ~/.claude.json (atomic rewrite, .bak kept, other projects untouched), stdout stays one JSON object"; else bad "A6 done" "rc=$RC out=$OUT err=$ERR cfg=$(cat "$HOME/.claude.json")"; fi
-sum1=$(cksum <"$HOME/.claude.json")
-dw --name lane-a --todo lane-a --no-gauge --cwd "$TMP/trustlane" --pre-trust -- --permission-mode bypassPermissions
-[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.pre_trust == "done"' >/dev/null && [ "$sum1" = "$(cksum <"$HOME/.claude.json")" ] && ok "A6 --pre-trust again: re-runnable, nothing rewritten" || bad "A6 rerun" "rc=$RC out=$OUT"
-sum2=$(cksum <"$HOME/.claude.json")
-dw --name lane-a --todo lane-a --no-gauge --cwd "$TMP/plainlane" --pre-trust -- --permission-mode bypassPermissions
-[ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.pre_trust == "skipped"' >/dev/null && printf '%s' "$ERR" | grep -q 'not a git root' && [ "$sum2" = "$(cksum <"$HOME/.claude.json")" ] && ok "A6 --pre-trust on a directory that is not a git root: skipped with a warning, nothing written, dispatch goes on" || bad "A6 skipped" "rc=$RC out=$OUT err=$ERR"
 
 echo "--- board root, no silent default (item 11) --------------------------"
 mkdir -p "$TMP/nowhere"
