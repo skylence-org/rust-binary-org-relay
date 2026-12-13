@@ -117,6 +117,10 @@
 # anything but agent_not_found (herdr cannot be asked), the claim is kept and
 # [CLAIM-KEPT: herdr unreadable at release, verify the lane by hand] is filed; a
 # stale claim shows on the board, a todo restored under a running worker does not.
+# The [CLAIM-KEPT] note is filed only while the board still shows this dispatch's
+# claim (in_progress, owner == name); when another lane holds the todo by then,
+# stderr says so and nothing is filed. The restore command in [CLAIM-ROLLBACK-FAILED]
+# is guarded: it gives the owner back only while the owner is still this name.
 # The 10 s waits for herdr to release the name (after the --relaunch reap and
 # before the retry) warn once and file [NAME-RELEASE-TIMEOUT] naming the pane herdr
 # still binds when they give up; the dispatch goes on as before.
@@ -823,11 +827,16 @@ claim_todo() {
     if "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1; then
       echo "dispatch-worker: WARNING: board set-status $TODO failed, so todo $TODO is NOT claimed (owner rolled back); the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
     else
-      cl_fix="$BOARD set-owner $TODO '$SNAP_OWNER'"
+      cl_fix="if [ \"\$($BOARD get $TODO --json | jq -r '.owner // empty')\" = '$NAME' ]; then $BOARD set-owner $TODO '$SNAP_OWNER'; fi"
       echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
-      "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. run: $cl_fix" >/dev/null 2>&1 || true
+      "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME (another lane's claim is left alone). run: $cl_fix" >/dev/null 2>&1 || true
     fi
   fi
+}
+# Does the board still show this dispatch's claim (in_progress, owner == name)?
+claim_is_ours() {
+  cl_cur=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 1
+  printf '%s' "$cl_cur" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1
 }
 release_claim() {
   { [ "$CLAIMED" -eq 1 ] && [ "$STARTED" -eq 0 ]; } || return 0
@@ -841,8 +850,12 @@ release_claim() {
     rc_pane=$(printf '%s' "$rc_agent" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || rc_pane=""
   elif ! { printf '%s\n' "$rc_agent"; cat "$rc_err" 2>/dev/null; } | grep -q '"agent_not_found"'; then
     [ "$rc_err" = /dev/null ] || rm -f "$rc_err"
-    echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed): todo $TODO keeps its claim, verify the lane by hand." >&2
-    "$BOARD" comment "$TODO" "**[CLAIM-KEPT: herdr unreadable at release, verify the lane by hand]** the dispatch of $NAME failed and herdr could not say whether a live agent holds the lane, so the claim (owner $NAME, in_progress) stays; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'" >/dev/null 2>&1 || true
+    if claim_is_ours; then
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed): todo $TODO keeps its claim, verify the lane by hand." >&2
+      "$BOARD" comment "$TODO" "**[CLAIM-KEPT: herdr unreadable at release, verify the lane by hand]** the dispatch of $NAME failed and herdr could not say whether a live agent holds the lane, so the claim (owner $NAME, in_progress) stays; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'" >/dev/null 2>&1 || true
+    else
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed), and the board no longer shows this dispatch's claim on $TODO: left as it is, nothing filed." >&2
+    fi
     return 0
   fi
   [ "$rc_err" = /dev/null ] || rm -f "$rc_err"
@@ -851,8 +864,7 @@ release_claim() {
     return 0
   fi
 
-  rc_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 0
-  printf '%s' "$rc_json" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1 || return 0
+  claim_is_ours || return 0
   "$BOARD" set-status "$TODO" "$SNAP_STATUS" >/dev/null 2>&1 || true
   "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
 }
