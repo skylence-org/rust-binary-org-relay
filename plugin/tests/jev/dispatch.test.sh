@@ -33,6 +33,8 @@
 # `agent list` fail (herdr cannot be asked).
 # HERDR_STUB_WAIT_FAIL=1 makes `agent wait` fail (the agent never reaches
 # working; with no HERDR_STUB_TRUST `agent read` then shows an idle prompt).
+# HERDR_STUB_AGENT_LIVE=1 keeps `agent get` answering the live agent even after a
+# `pane close` (a second dispatch of the same name still running, #29).
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -106,7 +108,7 @@ case "$1 $2" in
     if [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
   "agent get")
     # Gone between a `pane close` and the next `agent start` (the relaunch).
-    awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG" && exit 1
+    [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG" && exit 1
     printf '{"result":{"agent":{"agent_status":"working","pane_id":"w1:p5","cwd":"%s"}}}\n' "${HERDR_STUB_CWD:-/nonexistent}" ;;
   "pane rename") exit 0 ;;
   "pane read")   printf '%s' "${HERDR_STUB_PANE_FRAME:-}" ;;
@@ -114,6 +116,20 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$STUBBIN/herdr"
+# board wrapper (#29), put first on PATH per call: BOARD_STUB_FAIL=get makes every
+# `board get` fail, get-once only the first one (marker file), set-status every
+# `board set-status`. Everything else goes to the real board.
+WBIN="$TMP/wbin"; mkdir -p "$WBIN"
+cat >"$WBIN/board" <<EOF
+#!/bin/sh
+case "\${BOARD_STUB_FAIL:-}:\$1" in
+  get:get) echo 'board: forced get failure' >&2; exit 1 ;;
+  get-once:get) [ -e "\$HERDR_STUB_LOG.getfail" ] || { : >"\$HERDR_STUB_LOG.getfail"; echo 'board: forced get failure' >&2; exit 1; } ;;
+  set-status:set-status) echo 'board: forced set-status failure' >&2; exit 1 ;;
+esac
+exec sh "$PLUGIN/scripts/board" "\$@"
+EOF
+chmod +x "$WBIN/board"
 # A pane id no live pane carries: dispatch-worker resolves its session from the
 # pane map /tmp/claude-herdr-org-pane-<id>, and a real-shaped id could arm a
 # live session's stop gate.
@@ -538,6 +554,28 @@ if [ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.statu
 sh "$PLUGIN/scripts/board" set-status lane-a in_progress >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a lane-a >/dev/null 2>&1
 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 1 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "in_progress" and .owner == "lane-a"' >/dev/null; then ok "C6 a todo already owned by the lane and in_progress: no-op claim, a failed start leaves it as it was"; else bad "C6 no-op claim" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
+# CLAIM HARDENING (#29). H1: a failed `board get` never claims blind.
+bstate() { sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}'; }
+pre() { sh "$PLUGIN/scripts/board" set-status lane-a "$1" >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a "$2" >/dev/null 2>&1; }
+pre pending someone-else
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && printf '%s' "$ERR" | grep -q 'lane-a.*NOT claimed'; then ok "H1 board get fails twice on an existing todo: no blind claim, owner kept, one warning naming the todo"; else bad "H1 no blind claim" "rc=$RC board=$(bstate) err=$ERR"; fi
+pre pending someone-else; rm -f "$HERDR_STUB_LOG.getfail"
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get-once HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && ! printf '%s' "$ERR" | grep -q 'NOT claimed'; then ok "H1 one failed get is retried: the claim lands and a failed start restores it"; else bad "H1 get retried" "rc=$RC board=$(bstate) err=$ERR"; fi
+dw --name ghost-todo --todo ghost-todo --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && ! printf '%s' "$ERR" | grep -q 'NOT claimed'; then ok "H1 a todo that does not exist keeps today's behaviour: dispatch goes on, no claim warning"; else bad "H1 missing todo" "rc=$RC err=$ERR"; fi
+# H2: set-owner ok, set-status fails: the owner is rolled back at once.
+pre pending ""
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"pending","owner":""}' ]; then ok "H2 set-status fails, then the start fails: pending and no owner, as before the dispatch"; else bad "H2 rollback" "rc=$RC board=$(bstate) err=$ERR"; fi
+pre pending ""
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ "$(bstate)" = '{"status":"pending","owner":""}' ] && printf '%s' "$ERR" | grep -q 'NOT claimed'; then ok "H2 set-status fails, the start succeeds: owner rolled back, dispatch goes on unclaimed with a warning"; else bad "H2 unclaimed start" "rc=$RC board=$(bstate) err=$ERR"; fi
+# H3: a live agent of the same name in another pane keeps the claim.
+pre pending someone-else
+HERDR_STUB_AGENT_LIVE=1 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' ] && printf '%s' "$ERR" | grep -q 'live agent'; then ok "H3 a live same-name agent in another pane: the failed dispatch does not restore the board"; else bad "H3 live agent keeps claim" "rc=$RC board=$(bstate) err=$ERR"; fi
 # --timeout: short default, still overridable.
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
@@ -591,6 +629,10 @@ if [ $RC -ne 0 ] && printf '%s' "$trail" | grep -q 'RELAUNCH: w1:p5 reaped, spli
 HERDR_STUB_START=bad dw --relaunch lane-a --model opus --upgrade-reason "close ok probe" --no-gauge
 rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
 [ $RC -eq 1 ] && printf '%s' "$rf" | grep -q 'agent start failed on pane w1:p9; pane closed' && printf '%s' "$rf" | grep -q 're-dispatch: dispatch-worker --name lane-a' && ok "--relaunch + start failure: the split is closed before RELAUNCH-FAILED, which says so (review I2-r2)" || bad "relaunch bad closed" "rc=$RC err=$ERR rf=$rf"
+# H5 (#29): a relaunch of a live lane (owned by the lane, in_progress) is a no-op claim, so a failed relaunch never restores the board to something older.
+sh "$PLUGIN/scripts/board" set-status lane-a in_progress >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a lane-a >/dev/null 2>&1
+HERDR_STUB_START=bad dw --relaunch lane-a --model opus --upgrade-reason "claim probe" --no-gauge
+if [ $RC -eq 1 ] && [ "$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}')" = '{"status":"in_progress","owner":"lane-a"}' ]; then ok "H5 --relaunch of a live lane: no-op claim, a failed relaunch leaves in_progress and the owner as they were"; else bad "H5 relaunch claim" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
 HERDR_STUB_CLOSE_FAIL=w1:p9 HERDR_STUB_START=bad dw --relaunch lane-a --model opus --upgrade-reason "close fail probe" --no-gauge
 rf=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'RELAUNCH-FAILED' | tail -1)
 if [ $RC -eq 1 ] && [ "$(grep -c '^pane close w1:p5' "$HERDR_STUB_LOG")" = 1 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rf" | grep -q 'pane w1:p9 NOT closed' && printf '%s' "$rf" | grep -q 'close pane w1:p9 by hand' && printf '%s' "$ERR" | grep -q 'close pane w1:p9 by hand' && ! printf '%s' "$ERR" | grep -q 'no live agent'; then ok "--relaunch + start failure + failed close: RELAUNCH-FAILED names the stray pane, close it by hand, then re-dispatch (review I2-r2)"; else bad "relaunch bad close fail" "rc=$RC err=$ERR rf=$rf log=$(cat "$HERDR_STUB_LOG")"; fi
