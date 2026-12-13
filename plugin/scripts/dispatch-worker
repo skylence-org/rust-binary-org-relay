@@ -69,11 +69,47 @@
 # bytes (default 900) is filed on the todo as a **[POINTER]** comment and a
 # short one that points at it is launched; a custom --prompt over budget, or
 # one with no --todo, is refused (exit 2, review M3). That budget is the
-# fix. A start that still times out closes its pane, files [INCIDENT] on the
-# todo, and is retried ONCE in a fresh split (transient timeouts only); a
-# failed start closes the pane it split, and so, best-effort, does an
-# interrupt (the trap runs after the foreground start returns; never on
-# SIGKILL).
+# fix. A start that fails never closes a pane herdr says holds an agent
+# (herdr 0.9.5, #21): see START OUTCOMES below. The interrupt trap still
+# closes the pane it split, best-effort (it runs after the foreground start
+# returns; never on SIGKILL).
+#
+# START OUTCOMES (1.10.4, #21): `herdr agent start` waits for "ready for input",
+# but the pointer rides the launch arguments, so the worker is busy from its
+# first second and herdr may time out on a worker that runs fine, or answer
+# agent_not_ready while the folder-trust dialog is up. A failed start is
+# therefore judged by herdr's own agent list, never by the exit code alone:
+#   herdr lists an agent in the pane (working or idle): started. No retry, no
+#     close, exit 0 (submit=launch-arg once it is working).
+#   agent_not_ready (trust dialog): the pane stays open and the trust path
+#     below runs: --accept-trust answers the dialog and the start is
+#     re-checked; without it state=trust-prompt and the hint, exit 3.
+#   the visible frame shows a live agent herdr does not list, or herdr lists
+#     one in another state (blocked, ...): started, unconfirmed. Pane kept,
+#     exit 3.
+#   herdr confirms NO agent in the pane and the frame shows none: the old
+#     path. A timed-out first attempt closes the pane and retries ONCE in a
+#     fresh split ([DISPATCH-RETRY]); a second one files [DISPATCH-FAILED].
+#   herdr cannot be asked (agent list unreadable): the pane is left open and
+#     named, nothing is retried, exit 1. A retry could start a second worker
+#     on the same todo.
+# A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
+# (pane label, lane marker, waker, todo owner and in_progress, and `herdr agent
+# rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
+# on the todo: that marker means "look at this", so it is filed on exit 3 only.
+# An exit-0 recovery (herdr lists the agent working or idle) files no marker;
+# start_note in the JSON and a stderr line carry the detail. The visible frame of every start timeout is saved to
+# $DISPATCH_FRAME_DIR (default /tmp)/dispatch-worker-<pane>.frame (":" -> "_").
+# --timeout only bounds herdr's readiness check (default 20000, was 60000):
+# the verdict above does not depend on it, so a longer wait buys nothing.
+# After a failed start with no agent listed yet, herdr's list is polled for up to
+# $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed. Not
+# polled: agent_not_ready, and a usage error (unsupported agent argument,
+# invalid agent name), which no late agent can explain.
+#
+# EXIT CODES: 0 started (the JSON says submit=launch-arg or
+# launch-arg-unconfirmed), 1 failed (pane closed, or left open and named when
+# herdr could not be asked), 2 usage or refusal, 3 started but unconfirmed.
 #
 # TIER GAUGE (herdr-agent-org): with --todo, the brief is measured once by
 # scripts/tier-gauge (one Jev request: work tier, risk, brief-template lint)
@@ -132,6 +168,8 @@
 # settled Yes then can be the first key's repaint with the flipped key still
 # queued (review M1-r2). Reports trust=accepted once enter went to a selected
 # Yes, and trust=unconfirmed when it never did (enter not sent).
+# agent_not_ready (herdr 0.9.5): herdr refuses the start at once while the
+# dialog is up. The pane is kept and this same trust path runs on it.
 # The default pointer carries the exact board command for the lane
 # (env HERDR_ORG_ROOT=<root> <abs>/board), so a worker's skyline-routed
 # shell, which has neither scripts/ on PATH nor HERDR_ORG_ROOT, can paste it.
@@ -164,13 +202,20 @@ CWD=""
 DIR=""   # empty = auto layout (down below orchestrator, then right, rows of 2)
 TODO=""
 PROMPT=""
-TIMEOUT="60000"
+TIMEOUT="20000"
 UPGRADE_REASON=""
 WAKE_TARGET="${HERDR_ORG_WAKER_TARGET:-}"
 BEAT_NOTE=""
 EXTRA_ARGS=""
 NO_GAUGE=0
 ACCEPT_TRUST=0
+SETTLE_SECS="${DISPATCH_SETTLE_SECS:-10}"
+RECOVERED=""   # token: why a failed start was adopted as a started pane
+LIVE_STATUS=""
+LIVE_NAME=""
+LIVE_OK=0
+START_ERR=""
+why=""; why_txt=""; have=""; seen=""
 KEEP_TIER=""
 RELAUNCH=""
 REPLACER=0
@@ -540,9 +585,9 @@ WHY="${UPGRADE_REASON:-$KEEP_TIER}"
 # record: file it, and hand back the exact re-dispatch.
 # $2, when set, is a split pane whose close failed: it may still start claude
 # with the same pointer, so it is closed by hand BEFORE the re-dispatch
-# (review I2-r2). $3, when set, is a split pane where an agent is VISIBLE and
-# was deliberately left open: it is read, never closed on our say-so, and no
-# re-dispatch happens while it runs this lane (review F4, bounce 1).
+# $3, when set, is a split pane left open because herdr could not be asked
+# whether an agent runs there: it is read, never closed on our say-so, and no
+# re-dispatch happens while it may run this lane (review F4, bounce 1; #21).
 relaunch_failed() {
   repl=""
   if [ "$REPLACER" -eq 1 ]; then
@@ -551,7 +596,7 @@ relaunch_failed() {
   fi
   redo="dispatch-worker --name $NAME --todo $TODO --cwd $CWD${RELAY_TO:+ --relay-to $RELAY_TO}${UPGRADE_REASON:+ --upgrade-reason \"$UPGRADE_REASON\"}${KEEP_TIER:+ --keep-tier \"$KEEP_TIER\"}$repl -- $EXTRA_ARGS"
   if [ -n "${3:-}" ]; then
-    live="an agent is visible in pane $3 (NOT closed): read it (herdr pane read $3 --source visible) and decide by hand; do NOT re-dispatch while it runs this lane's pointer. Only if it does not"
+    live="a worker may be running in pane $3 (herdr could not be asked; NOT closed): read it (herdr pane read $3 --source visible) and decide by hand; do NOT re-dispatch while it runs this lane's pointer. Only if it does not"
   elif [ -n "${2:-}" ]; then
     live="pane $2 may still start claude with this lane's pointer: close pane $2 by hand (herdr pane close $2), THEN re-dispatch"
   else
@@ -559,7 +604,7 @@ relaunch_failed() {
   fi
   echo "dispatch-worker: --relaunch $NAME: $1 AFTER pane $OLD_PANE was reaped; $live: $redo" >&2
   if [ -n "${3:-}" ]; then
-    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** agent visible in pane $3, NOT closed: read it (herdr pane read $3 --source visible), do NOT re-dispatch while it runs this lane; only if it does not: $redo" >/dev/null 2>&1 || true; }
+    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** a worker may be running in pane $3 (herdr could not be asked), NOT closed: read it (herdr pane read $3 --source visible), do NOT re-dispatch while it runs this lane; only if it does not: $redo" >/dev/null 2>&1 || true; }
   else
     [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** ${2:+close pane $2 by hand, then }re-dispatch: $redo" >/dev/null 2>&1 || true; }
   fi
@@ -685,6 +730,41 @@ frame_seen() {
     }'
 }
 
+# herdr's own view of a pane (#21), from `herdr agent list`: prints
+# "<agent_status>|<name>" when an agent is listed there (name empty when herdr
+# left it unnamed), "none" when the list was read and holds no agent for the
+# pane, "unknown" when it could not be read. Only "none" lets a pane be closed.
+pane_agent() {
+  pa_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
+  pa_out=$(printf '%s' "$pa_json" | jq -r --arg p "$1" '
+    if (.result.agents | type) != "array" then "unknown"
+    else ([.result.agents[] | select(.pane_id == $p)] | .[0]
+          | if . == null then "none" else "\(.agent_status // "unknown")|\(.name // "")" end)
+    end' 2>/dev/null) || pa_out=""
+  echo "${pa_out:-unknown}"
+}
+# After a start failure the agent may not be registered yet: poll for up to
+# $SETTLE_SECS before reading "none" as final.
+# A start failure that herdr's own words mark as a usage error is deterministic:
+# no agent can be on its way, so the pane is not polled for one. This is the set
+# the script and its tests can see (unsupported agent argument, invalid agent
+# name); every other failure, agent_name_not_found included, may still be an
+# agent that registers a beat later.
+start_usage_error() {
+  case "$1" in *"unsupported agent argument"*|*"invalid agent name"*) return 0 ;; esac
+  return 1
+}
+pane_agent_settled() {
+  pas_i=0
+  while :; do
+    pas_r=$(pane_agent "$1")
+    [ "$pas_r" = none ] || { printf '%s\n' "$pas_r"; return 0; }
+    [ "$pas_i" -lt "$SETTLE_SECS" ] || break
+    sleep 1; pas_i=$((pas_i + 1))
+  done
+  echo none
+}
+
 ATTEMPT=1
 while :; do
   split_json=$($HERDR "$@") || split_json=""
@@ -724,81 +804,99 @@ while :; do
     sleep 1
   done
   [ "$start_rc" -eq 0 ] && break
-  # START TIMEOUT (marketplace#18): `timed out waiting for agent startup`, seen
-  # when the fresh pane's shell was still restoring its session (`Restored
-  # session: <date>` interleaved with the typed claude line). The pane it
-  # created is read ONCE (never typed into, L11):
-  #   a live agent shows (Claude TUI or its trust dialog): NOT retried and NOT
-  #     closed, since closing would kill the worker that did start;
-  #     [DISPATCH-FAILED: <pane>, ...], exit 1;
-  #   anything else (Restored session, a bare shell, an unreadable frame):
-  #     first attempt closes that pane and retries ONCE in a fresh split,
-  #     filing [DISPATCH-RETRY: <pane>, <why>]; a second timeout closes its
-  #     pane the same way (a failed close names the stray pane, 0.1.11 I2;
-  #     orchestrator ruling on relay 2245: no orphan split survives), files
-  #     [DISPATCH-FAILED: <pane>, ...], exit 1.
+  # A start that did not return success is not proof that no worker runs (#21,
+  # START OUTCOMES in the header): herdr is asked before any pane is closed, and
+  # a herdr-named agent wins over whatever the frame shows.
+  dead=$pane_id
+  START_ERR=$(printf '%s' "$start_out" | tr '\n' ' ' | cut -c1-200)
   case "$start_out" in
-    *"timed out"*)
-      dead=$pane_id
-      frame=$($HERDR pane read "$dead" --source visible --lines 40 --format text 2>/dev/null) || frame=""
-      # Review F1 (bounce 1) + marketplace#29: the visible frame also holds the
-      # shell's echo of the typed launch line, `claude ... '<pointer>'` (herdr
-      # quotes each ' as '\''), hard-cut at the pane width, sometimes with
-      # session-restore output interleaved or a row's trailing space trimmed.
-      # A pointer naming "? for shortcuts" or "esc to interrupt" must not make
-      # a bare shell read as an agent, so frame_seen counts only TUI ROW shapes
-      # and never a row that is part of that echo.
-      seen=$(frame_seen "$frame" "$PROMPT")
-      [ -n "$seen" ] || seen="bare shell, no agent"
-      case "$seen" in agent) ;; *) case "$frame" in
-        *"Restored session"*) seen="Restored session, no agent" ;;
-        "") seen="frame unreadable" ;;
-      esac ;; esac
-      why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen): $(printf '%s' "$start_out" | tr '\n' ' ' | cut -c1-200)"
-      if [ "$seen" = agent ]; then
-        # A live agent must not be killed: leave the pane, disarm the trap.
-        STARTED=1
-        left="an agent is visible in pane $dead, NOT retried and NOT closed"
-        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
-          "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
-        fi
-        echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left. Read it (herdr pane read $dead --source visible) and decide by hand before any re-dispatch." >&2
-        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; $left" "" "$dead"
-        exit 1
-      fi
-      if [ "$ATTEMPT" -eq 2 ]; then
-        close_split
-        if [ -n "$CLOSE_FAILED" ]; then left="second attempt; pane $dead NOT closed: herdr pane close failed, close it by hand"; else left="second attempt; pane $dead closed, no third try"; fi
-        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
-          "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
-        fi
-        echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left." >&2
-        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out twice; $left" "${CLOSE_FAILED:-}"
-        exit 1
-      fi
-      close_split
-      # The filing is written after the close and carries its real outcome.
-      if [ -n "$CLOSE_FAILED" ]; then
-        if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
-          "$BOARD" comment "$TODO" "**[INCIDENT]** dispatch-worker: $why_txt; pane $dead NOT closed (herdr pane close failed), no retry" >/dev/null 2>&1 || true
-        fi
-        echo "dispatch-worker: agent start timed out on pane $dead and herdr pane close $dead failed: NOT retrying, since a claude that starts late in that pane holds the same pointer (two workers on one todo). Close pane $dead by hand, then re-dispatch." >&2
-        # Review I2-r2: a relaunch already reaped its old pane; file it.
-        [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; pane $dead NOT closed: herdr pane close failed" "$dead"
-        exit 1
-      fi
-      echo "dispatch-worker: [DISPATCH-RETRY: $dead, $seen] agent start timed out; closed it, retrying ONCE in a fresh split: $start_out" >&2
-      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
-        "$BOARD" comment "$TODO" "**[DISPATCH-RETRY: $dead, $seen]** dispatch-worker: $why_txt; pane closed, retrying once in a fresh split" >/dev/null 2>&1 || true
-      fi
-      # The name is still bound to the dead pane for a beat (same wait as
-      # --relaunch): start the retry only once herdr has released it.
-      i=0
-      while [ "$i" -lt 10 ] && $HERDR agent get "$NAME" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
-      ATTEMPT=2
-      continue
-      ;;
+    *agent_not_ready*) why=not-ready ;;
+    *"timed out"*) why=timeout ;;
+    *) why=failed ;;
   esac
+  seen=""; why_txt=""
+  if [ "$why" = timeout ]; then
+    # marketplace#18: `timed out waiting for agent startup`, seen when the fresh
+    # pane's shell was still restoring its session. The pane is read ONCE (never
+    # typed into, L11), and the frame is saved so a misread can be diagnosed.
+    frame=$($HERDR pane read "$dead" --source visible --lines 40 --format text 2>/dev/null) || frame=""
+    printf '%s\n' "$frame" >"${DISPATCH_FRAME_DIR:-/tmp}/dispatch-worker-$(printf '%s' "$dead" | tr -c 'A-Za-z0-9_-' '_').frame" 2>/dev/null || true
+    # Review F1 (bounce 1) + marketplace#29: the visible frame also holds the
+    # shell's echo of the typed launch line, `claude ... '<pointer>'` (herdr
+    # quotes each ' as '\''), hard-cut at the pane width, sometimes with
+    # session-restore output interleaved or a row's trailing space trimmed.
+    # A pointer naming "? for shortcuts" or "esc to interrupt" must not make
+    # a bare shell read as an agent, so frame_seen counts only TUI ROW shapes
+    # and never a row that is part of that echo.
+    seen=$(frame_seen "$frame" "$PROMPT")
+    [ -n "$seen" ] || seen="bare shell, no agent"
+    case "$seen" in agent) ;; *) case "$frame" in
+      *"Restored session"*) seen="Restored session, no agent" ;;
+      "") seen="frame unreadable" ;;
+    esac ;; esac
+    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen): $START_ERR"
+  fi
+  have=$(pane_agent "$dead")
+  if [ "$why" != not-ready ] && [ "$have" = none ] && [ "$seen" != agent ] && ! start_usage_error "$start_out"; then have=$(pane_agent_settled "$dead"); fi
+  case "$have" in none|unknown) ;; *) LIVE_STATUS=${have%%|*}; LIVE_NAME=${have#*|} ;; esac
+  if [ -n "$LIVE_STATUS" ] || [ "$why" = not-ready ] || [ "$seen" = agent ]; then
+    # A worker is there, or the trust dialog is: keep the pane, disarm the trap,
+    # and let the post-start bookkeeping and the trust path below run on it.
+    STARTED=1
+    case "$LIVE_STATUS" in working|idle) LIVE_OK=1 ;; esac
+    if [ -n "$LIVE_STATUS" ]; then RECOVERED="$why:herdr-listed"
+    elif [ "$why" = not-ready ]; then RECOVERED="not-ready:unlisted"
+    else RECOVERED="timeout:frame-only"; fi
+    [ "$LIVE_NAME" = "$NAME" ] || $HERDR agent rename "$dead" "$NAME" >/dev/null 2>&1 || true
+    echo "dispatch-worker: [DISPATCH-RECOVERED: $dead, $RECOVERED] ${why_txt:-agent start $why on pane $dead: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed." >&2
+    break
+  fi
+  if [ "$have" = unknown ]; then
+    # herdr cannot be asked: closing could kill a worker, retrying could start a
+    # second one on this todo. Leave the pane, name it, stop.
+    STARTED=1
+    left="herdr agent list could not be read, so pane $dead is NOT closed and NOT retried (a worker may be running there)"
+    if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+      "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: ${why_txt:-agent start $why on pane $dead: $START_ERR}; $left" >/dev/null 2>&1 || true
+    fi
+    echo "dispatch-worker: [DISPATCH-FAILED: $dead] ${why_txt:-agent start $why on pane $dead: $START_ERR}; $left. Read it (herdr pane read $dead --source visible) and decide by hand before any re-dispatch." >&2
+    [ -n "$OLD_PANE" ] && relaunch_failed "agent start $why on pane $dead; $left" "" "$dead"
+    exit 1
+  fi
+  # herdr confirms no agent in the pane (and the frame shows none).
+  if [ "$why" = timeout ]; then
+    if [ "$ATTEMPT" -eq 2 ]; then
+      close_split
+      if [ -n "$CLOSE_FAILED" ]; then left="second attempt; pane $dead NOT closed: herdr pane close failed, close it by hand"; else left="second attempt; pane $dead closed, no third try"; fi
+      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+        "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
+      fi
+      echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left." >&2
+      [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out twice; $left" "${CLOSE_FAILED:-}"
+      exit 1
+    fi
+    close_split
+    # The filing is written after the close and carries its real outcome.
+    if [ -n "$CLOSE_FAILED" ]; then
+      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+        "$BOARD" comment "$TODO" "**[INCIDENT]** dispatch-worker: $why_txt; pane $dead NOT closed (herdr pane close failed), no retry" >/dev/null 2>&1 || true
+      fi
+      echo "dispatch-worker: agent start timed out on pane $dead and herdr pane close $dead failed: NOT retrying, since a claude that starts late in that pane holds the same pointer (two workers on one todo). Close pane $dead by hand, then re-dispatch." >&2
+      # Review I2-r2: a relaunch already reaped its old pane; file it.
+      [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; pane $dead NOT closed: herdr pane close failed" "$dead"
+      exit 1
+    fi
+    echo "dispatch-worker: [DISPATCH-RETRY: $dead, $seen] agent start timed out; closed it, retrying ONCE in a fresh split: $start_out" >&2
+    if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+      "$BOARD" comment "$TODO" "**[DISPATCH-RETRY: $dead, $seen]** dispatch-worker: $why_txt; pane closed, retrying once in a fresh split" >/dev/null 2>&1 || true
+    fi
+    # The name is still bound to the dead pane for a beat (same wait as
+    # --relaunch): start the retry only once herdr has released it.
+    i=0
+    while [ "$i" -lt 10 ] && $HERDR agent get "$NAME" >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+    ATTEMPT=2
+    continue
+  fi
   how="agent start failed on pane $pane_id"
   [ "$tries" -ge 10 ] && how="agent start failed after $tries tries on pane $pane_id"
   [ "$ATTEMPT" -eq 2 ] && how="$how (second attempt)"
@@ -928,7 +1026,7 @@ state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status
 case "$TRUST" in
   prompt)
     state="trust-prompt"
-    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
+    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
     ;;
   unconfirmed)
     state="trust-prompt"
@@ -940,6 +1038,11 @@ case "$TRUST" in
     ;;
 esac
 
+# EXIT CODE (header): a start herdr reported as failed is exit 0 only when herdr
+# lists the agent working or idle, or the launch pointer was confirmed working
+# after all (e.g. the trust dialog was answered); otherwise 3.
+EXIT_RC=0
+if [ -n "$RECOVERED" ] && [ "$LIVE_OK" -ne 1 ] && [ "$SUBMIT" != "launch-arg" ]; then EXIT_RC=3; fi
 if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   # Silenced: stdout is the JSON summary contract, board chatter must not join it.
   "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
@@ -948,9 +1051,10 @@ if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
   # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
   [ -n "$GAUGE" ] && { "$BOARD" comment "$TODO" "**[$GAUGE]** at dispatch of $NAME" >/dev/null || true; }
+  [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
 fi
 
-printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s}\n' \
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s}\n' \
   "$(printf '%s' "$NAME" | jq -Rs .)" \
   "$(printf '%s' "$pane_id" | jq -Rs .)" \
   "$(printf '%s' "$KIND" | jq -Rs .)" \
@@ -973,4 +1077,6 @@ printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effo
   "$([ "$NO_ADVISOR" -eq 1 ] && echo true || echo false)" \
   "$([ "$POINTER_FILED" -eq 1 ] && echo true || echo false)" \
   "$(launch_len "$PROMPT")" \
-  "$ATTEMPT"
+  "$ATTEMPT" \
+  "$(printf '%s' "$RECOVERED" | jq -Rs .)"
+[ "$EXIT_RC" -eq 0 ] || exit "$EXIT_RC"
