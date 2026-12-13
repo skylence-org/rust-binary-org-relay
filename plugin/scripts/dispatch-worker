@@ -101,10 +101,16 @@
 #     That holds for every start failure, not only a timeout: when herdr
 #     cannot vouch that a pane is empty, the pane stays open, whatever the
 #     start error said.
-# CLAIM TIMING (#27): the todo is claimed (owner, in_progress) before the start,
-# so every outcome below that ends started (exit 0 and exit 3 included) keeps the
-# claim; every other exit restores the todo's prior status and owner, unless the
-# board no longer shows this dispatch's claim.
+# CLAIM TIMING (#27, #29): the todo is claimed (owner, in_progress) before the
+# start, so every outcome below that ends started keeps the claim: exit 0, exit 3,
+# and exit 1 when herdr cannot be asked (STARTED=1: a worker may be running
+# there). Every other exit restores the todo's prior status and owner, unless the
+# board no longer shows this dispatch's claim or herdr lists a live agent of this
+# name in a pane other than this dispatch's split. Never a blind claim: a todo
+# whose `board get` fails twice (and whose file exists) is not claimed at all,
+# one warning names it, and the dispatch goes on unclaimed (claim it by hand). A
+# claim whose set-status fails gives the owner back at once and counts as
+# unclaimed.
 # A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
 # (pane label, lane marker, waker, and `herdr agent
 # rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
@@ -739,6 +745,7 @@ close_split() {
     # still start claude late with the same pointer.
     $HERDR pane close "$pane_id" >/dev/null 2>&1 || CLOSE_FAILED=$pane_id
   fi
+  SPLIT_PANE=${pane_id:-$SPLIT_PANE}
   pane_id=""
 }
 # CLAIM (#27): the todo is claimed BEFORE the first split and `agent start`,
@@ -746,28 +753,63 @@ close_split() {
 # the orchestrator did meanwhile (verified + owner cleared, then set back to
 # in_progress). The todo's status and owner are snapshotted first; a dispatch
 # that does not end STARTED=1 gives the snapshot back, but only while the board
-# still shows this dispatch's claim (owner == NAME, in_progress), so a value
-# someone else wrote since is never overwritten. A todo already owned by NAME
+# still shows this dispatch's claim (owner == NAME, in_progress) and herdr lists no
+# live agent of this name outside this dispatch's split (a second dispatch of the
+# same name that is running), so a value someone else wrote since is never
+# overwritten. CLAIMED is set only from writes that landed. A todo already owned by NAME
 # and in_progress (a relaunch or replacer of a live lane) is a no-op claim and
 # its restore is a no-op. Safe to re-run: CLAIMED is cleared on the first
 # restore, and every dispatch takes its own snapshot.
 CLAIMED=0
 SNAP_STATUS=""
 SNAP_OWNER=""
+SPLIT_PANE=""
 claim_todo() {
   [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
-  cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=""
+  cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=""
+  if [ -z "$cl_json" ]; then
+    # Two failed gets: a todo that exists is never claimed blind (its owner and
+    # status are unknown, and nothing could be restored). The file test is the
+    # board layout (<root>/todos/<slug>.md); no file is a todo not on the board.
+    cl_root=$("$BOARD" path 2>/dev/null) || cl_root=""
+    if [ -n "$cl_root" ] && [ -f "$cl_root/todos/$TODO.md" ]; then
+      echo "dispatch-worker: WARNING: board get $TODO failed twice, so todo $TODO is NOT claimed; the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+      return 0
+    fi
+  fi
   SNAP_STATUS=$(printf '%s' "$cl_json" | jq -r '.status // empty' 2>/dev/null) || SNAP_STATUS=""
   SNAP_OWNER=$(printf '%s' "$cl_json" | jq -r '.owner // empty' 2>/dev/null) || SNAP_OWNER=""
-  # No readable snapshot (todo not on the board): claim as before, restore nothing.
-  if [ -n "$SNAP_STATUS" ] && { [ "$SNAP_OWNER" != "$NAME" ] || [ "$SNAP_STATUS" != in_progress ]; }; then CLAIMED=1; fi
   # Silenced: stdout is the JSON summary contract, board chatter must not join it.
-  "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
-  "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+  if [ -z "$SNAP_STATUS" ]; then
+    # No readable snapshot (todo not on the board): claim as before, restore nothing.
+    "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
+    "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+    return 0
+  fi
+  if ! "$BOARD" set-owner "$TODO" "$NAME" >/dev/null; then
+    echo "dispatch-worker: WARNING: board set-owner $TODO failed, so todo $TODO is NOT claimed; the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+    return 0
+  fi
+  if "$BOARD" set-status "$TODO" in_progress >/dev/null; then
+    if [ "$SNAP_OWNER" != "$NAME" ] || [ "$SNAP_STATUS" != in_progress ]; then CLAIMED=1; fi
+  else
+    # Half a claim is worse than none: give the owner back now.
+    "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || echo "dispatch-worker: WARNING: could not give todo $TODO its owner back (board set-owner $TODO '$SNAP_OWNER')." >&2
+    echo "dispatch-worker: WARNING: board set-status $TODO failed, so todo $TODO is NOT claimed (owner rolled back); the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+  fi
 }
 release_claim() {
   { [ "$CLAIMED" -eq 1 ] && [ "$STARTED" -eq 0 ]; } || return 0
   CLAIMED=0
+  # A live agent of this name in another pane (a second dispatch of the same
+  # name that is running) owns the claim now.
+  rc_agent=$($HERDR agent get "$NAME" 2>/dev/null) || rc_agent=""
+  rc_pane=$(printf '%s' "$rc_agent" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || rc_pane=""
+  if [ -n "$rc_pane" ] && [ "$rc_pane" != "$SPLIT_PANE" ]; then
+    echo "dispatch-worker: live agent $NAME in pane $rc_pane (not this dispatch's split): todo $TODO keeps its claim, not restored." >&2
+    return 0
+  fi
+
   rc_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 0
   printf '%s' "$rc_json" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1 || return 0
   "$BOARD" set-status "$TODO" "$SNAP_STATUS" >/dev/null 2>&1 || true
