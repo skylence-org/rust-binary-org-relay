@@ -53,6 +53,11 @@
 # --wake-target is never a fallback (it is a herdr name too). Unresolved warns
 # on stderr and the pointer says "the orchestrator's relay name ... from the
 # brief" (relay 2079 went to a native session name and sat unread ~1h).
+# A relay name that resolves to nothing is REFUSED (exit 2, before any split)
+# when herdr lists a live agent named `orchestrator` in another workspace:
+# relay names are box-wide, so this worker's close-out would land in that
+# org's queue. The message names the workspace; the fix is --relay-to
+# orch-<org> (#23). With no such agent the warning above is all there is.
 #
 # LAUNCH BUDGET (0.1.11): herdr types `claude <args> '<pointer>'` into the pane
 # shell: bare `claude`, the plain args as given, the pointer single-quoted
@@ -93,23 +98,35 @@
 #   herdr cannot be asked (agent list unreadable): the pane is left open and
 #     named, nothing is retried, exit 1. A retry could start a second worker
 #     on the same todo.
+#     That holds for every start failure, not only a timeout: when herdr
+#     cannot vouch that a pane is empty, the pane stays open, whatever the
+#     start error said.
 # A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
 # (pane label, lane marker, waker, todo owner and in_progress, and `herdr agent
 # rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
 # on the todo: that marker means "look at this", so it is filed on exit 3 only.
 # An exit-0 recovery (herdr lists the agent working or idle) files no marker;
-# start_note in the JSON and a stderr line carry the detail. The visible frame of every start timeout is saved to
-# $DISPATCH_FRAME_DIR (default /tmp)/dispatch-worker-<pane>.frame (":" -> "_").
+# start_note in the JSON and a stderr line carry the detail. The visible frame
+# of every start timeout is saved to a fresh mktemp file, $DISPATCH_FRAME_DIR
+# (default /tmp)/dispatch-worker-<pane>.XXXXXX (":" -> "_"), never to a fixed
+# name a pre-placed symlink could redirect; the stderr line and the board
+# filing name the actual path.
 # --timeout only bounds herdr's readiness check (default 20000, was 60000):
 # the verdict above does not depend on it, so a longer wait buys nothing.
 # After a failed start with no agent listed yet, herdr's list is polled for up to
 # $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed. Not
-# polled: agent_not_ready, and a usage error (unsupported agent argument,
-# invalid agent name), which no late agent can explain.
+# polled: agent_not_ready, and a usage error, which no late agent can explain.
+# herdr 0.9.5's usage errors, matched as written: the codes invalid_agent_name
+# and agent_pane_not_found (stdout JSON, rc 1) and the plain text
+# "unsupported interactive agent kind" (rc 2). An unknown agent ARGUMENT is not
+# one: herdr passes it through to claude. Every other failure, agent_name_not_found
+# and timeout included, may still be an agent that registers a beat later.
 #
 # EXIT CODES: 0 started (the JSON says submit=launch-arg or
 # launch-arg-unconfirmed), 1 failed (pane closed, or left open and named when
-# herdr could not be asked), 2 usage or refusal, 3 started but unconfirmed.
+# herdr could not be asked), 2 usage or refusal, 3 started but unconfirmed,
+# and always 3 when state=trust-prompt, after a herdr-successful start and
+# after agent_not_ready alike: the pane needs operator action.
 #
 # TIER GAUGE (herdr-agent-org): with --todo, the brief is measured once by
 # scripts/tier-gauge (one Jev request: work tier, risk, brief-template lint)
@@ -124,6 +141,11 @@
 # verdict line is filed on the todo as
 # [TIER-GAUGE: ...]. Jev unavailable (no TYPESAFE_API_KEY) means ungauged and
 # the dispatch proceeds as before. --no-gauge skips it; file the L13 reason.
+# No key anywhere (env TYPESAFE_API_KEY, the key file, the macOS Keychain, the
+# places jev looks) on a gauged dispatch prints `dispatch-worker: WARNING:
+# TYPESAFE_API_KEY is not set ...` on stderr, and the [TIER-GAUGE: ...] filing
+# (and the JSON's gauge) end in reason=no-key, so an ungauged lane says why
+# (#23). JEV_DISABLE=1 and JEV_STUB_ANSWERS are deliberate, not missing keys.
 #
 # RELAUNCH (change a just-started worker's model without a composer /model):
 # --relaunch NAME reaps that lane's current pane and starts the same agent
@@ -291,7 +313,7 @@ done
 case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
 
 [ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
-# herdr rejects an invalid agent name immediately with a clear error; catching
+# herdr rejects a malformed agent name immediately with a clear error; catching
 # it before the pane split saves the 10-try retry loop that turned this
 # deterministic input error into a generic failure (marketplace#128).
 if [ "${#NAME}" -gt 32 ] || ! printf '%s' "$NAME" | LC_ALL=C grep -qE '^[a-z][a-z0-9_-]*$'; then
@@ -456,6 +478,22 @@ MARKERS=""
 # leaves the lane ungauged and the dispatch proceeds as it always did.
 GAUGE=""
 TG="$(dirname "$0")/tier-gauge"
+
+# Where jev looks for a key, in its order: env, key file, macOS Keychain.
+have_gauge_key() {
+  [ -z "${TYPESAFE_API_KEY:-}" ] || return 0
+  hk_f="${TYPESAFE_API_KEY_FILE:-${HOME:-}/.config/typesafe/api_key}"
+  if [ -f "$hk_f" ] && [ -n "$(head -n 1 "$hk_f" 2>/dev/null | tr -d '[:space:]')" ]; then return 0; fi
+  if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v security >/dev/null 2>&1; then
+    [ -z "$(security find-generic-password -s TYPESAFE_API_KEY -w 2>/dev/null | tr -d '[:space:]')" ] || return 0
+  fi
+  return 1
+}
+NO_KEY=0
+if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ] && [ "${JEV_DISABLE:-0}" != 1 ] && [ -z "${JEV_STUB_ANSWERS:-}" ] && ! have_gauge_key; then
+  NO_KEY=1
+  echo "dispatch-worker: WARNING: TYPESAFE_API_KEY is not set (no key file or Keychain item either): the tier gauge cannot run and $NAME dispatches ungauged, filed as reason=no-key. Provide the key, or pass --no-gauge with the L13 reason." >&2
+fi
 if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ]; then
   if GAUGE=$("$TG" --todo "$TODO" ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"}); then
     :
@@ -468,6 +506,10 @@ if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ]; then
     fi
     GAUGE=""
   fi
+fi
+# An ungauged lane says why (#23): the verdict line, plus the reason.
+if [ "$NO_KEY" -eq 1 ]; then
+  case "$GAUGE" in *"verdict=ungauged"*) GAUGE="$GAUGE reason=no-key" ;; esac
 fi
 # A HARD brief, or a bounce DIGEST on a high-risk surface (marketplace#15),
 # below the top tier is a choice the orchestrator makes before the pane
@@ -522,6 +564,16 @@ fi
 if [ -n "$RELAY_TO" ]; then
   RELAY_TXT="Close-out relay_send to=\"${RELAY_TO}\" (the orchestrator's relay name; never a native ping name)."
 else
+  # Relay names are box-wide (#23): with no target of our own, the close-out
+  # would go to whatever org's orchestrator holds the name `orchestrator`.
+  CLASH=$($HERDR agent list 2>/dev/null | jq -r --arg ws "$HERDR_WORKSPACE_ID" '
+    [.result.agents[]? | select(.name == "orchestrator")
+     | {w: (.workspace_id // (.pane_id | split(":")[0])), p: .pane_id}
+     | select(.w != $ws)] | .[0] | if . == null then empty else "\(.w) (pane \(.p))" end' 2>/dev/null | head -1) || CLASH=""
+  if [ -n "$CLASH" ]; then
+    echo "dispatch-worker: refused: no relay target is set and herdr lists a live agent named 'orchestrator' in workspace $CLASH, not this one ($HERDR_WORKSPACE_ID). Relay names are box-wide, so this worker's close-out would land in that org's queue. Pass --relay-to orch-<org> (or export HERDR_ORG_RELAY_TO); nothing was split or started." >&2
+    exit 2
+  fi
   echo "dispatch-worker: no relay target: pass --relay-to <name> or export HERDR_ORG_RELAY_TO=<name>, the agent= of the orchestrator's relay_await (W3); the pointer cannot name the close-out relay_send to=." >&2
   RELAY_TXT="Close-out relay_send to= the orchestrator's relay name (the agent= of its relay_await) from the brief, never a native ping name."
 fi
@@ -746,12 +798,13 @@ pane_agent() {
 # After a start failure the agent may not be registered yet: poll for up to
 # $SETTLE_SECS before reading "none" as final.
 # A start failure that herdr's own words mark as a usage error is deterministic:
-# no agent can be on its way, so the pane is not polled for one. This is the set
-# the script and its tests can see (unsupported agent argument, invalid agent
-# name); every other failure, agent_name_not_found included, may still be an
-# agent that registers a beat later.
+# no agent can be on its way, so the pane is not polled for one. These are
+# herdr 0.9.5's real errors (header, START OUTCOMES): the codes
+# invalid_agent_name and agent_pane_not_found, and the plain text
+# "unsupported interactive agent kind". Every other failure,
+# agent_name_not_found included, may still be an agent that registers a beat later.
 start_usage_error() {
-  case "$1" in *"unsupported agent argument"*|*"invalid agent name"*) return 0 ;; esac
+  case "$1" in *invalid_agent_name*|*agent_pane_not_found*|*"unsupported interactive agent kind"*) return 0 ;; esac
   return 1
 }
 pane_agent_settled() {
@@ -820,7 +873,17 @@ while :; do
     # pane's shell was still restoring its session. The pane is read ONCE (never
     # typed into, L11), and the frame is saved so a misread can be diagnosed.
     frame=$($HERDR pane read "$dead" --source visible --lines 40 --format text 2>/dev/null) || frame=""
-    printf '%s\n' "$frame" >"${DISPATCH_FRAME_DIR:-/tmp}/dispatch-worker-$(printf '%s' "$dead" | tr -c 'A-Za-z0-9_-' '_').frame" 2>/dev/null || true
+    # mktemp, never a fixed name: a symlink pre-placed at a predictable path
+    # would otherwise be written through (#23).
+    FRAME_FILE=$(mktemp "${DISPATCH_FRAME_DIR:-/tmp}/dispatch-worker-$(printf '%s' "$dead" | tr -c 'A-Za-z0-9_-' '_').XXXXXX" 2>/dev/null) || FRAME_FILE=""
+    if [ -n "$FRAME_FILE" ]; then
+      printf '%s\n' "$frame" >"$FRAME_FILE" 2>/dev/null || FRAME_FILE=""
+    fi
+    if [ -n "$FRAME_FILE" ]; then
+      echo "dispatch-worker: start timeout frame saved to $FRAME_FILE" >&2
+    else
+      echo "dispatch-worker: start timeout frame NOT saved (mktemp or write failed under ${DISPATCH_FRAME_DIR:-/tmp})" >&2
+    fi
     # Review F1 (bounce 1) + marketplace#29: the visible frame also holds the
     # shell's echo of the typed launch line, `claude ... '<pointer>'` (herdr
     # quotes each ' as '\''), hard-cut at the pane width, sometimes with
@@ -834,7 +897,7 @@ while :; do
       *"Restored session"*) seen="Restored session, no agent" ;;
       "") seen="frame unreadable" ;;
     esac ;; esac
-    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen): $START_ERR"
+    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen), frame ${FRAME_FILE:+saved to }${FRAME_FILE:-not saved}: $START_ERR"
   fi
   have=$(pane_agent "$dead")
   if [ "$why" != not-ready ] && [ "$have" = none ] && [ "$seen" != agent ] && ! start_usage_error "$start_out"; then have=$(pane_agent_settled "$dead"); fi
@@ -1040,9 +1103,11 @@ esac
 
 # EXIT CODE (header): a start herdr reported as failed is exit 0 only when herdr
 # lists the agent working or idle, or the launch pointer was confirmed working
-# after all (e.g. the trust dialog was answered); otherwise 3.
+# after all (e.g. the trust dialog was answered); otherwise 3. state=trust-prompt
+# is always 3, whichever way the start went: the pane needs operator action.
 EXIT_RC=0
 if [ -n "$RECOVERED" ] && [ "$LIVE_OK" -ne 1 ] && [ "$SUBMIT" != "launch-arg" ]; then EXIT_RC=3; fi
+if [ "$state" = "trust-prompt" ]; then EXIT_RC=3; fi
 if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   # Silenced: stdout is the JSON summary contract, board chatter must not join it.
   "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
