@@ -35,6 +35,8 @@
 # working; with no HERDR_STUB_TRUST `agent read` then shows an idle prompt).
 # HERDR_STUB_AGENT_LIVE=1 keeps `agent get` answering the live agent even after a
 # `pane close` (a second dispatch of the same name still running, #29).
+# HERDR_STUB_AGENT_PANE is the pane `agent get` reports (default w1:p5; w1:p9 is the
+# split the stub hands out, #29 I1).
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -109,7 +111,7 @@ case "$1 $2" in
   "agent get")
     # Gone between a `pane close` and the next `agent start` (the relaunch).
     [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG" && exit 1
-    printf '{"result":{"agent":{"agent_status":"working","pane_id":"w1:p5","cwd":"%s"}}}\n' "${HERDR_STUB_CWD:-/nonexistent}" ;;
+    printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s"}}}\n' "${HERDR_STUB_AGENT_PANE:-w1:p5}" "${HERDR_STUB_CWD:-/nonexistent}" ;;
   "pane rename") exit 0 ;;
   "pane read")   printf '%s' "${HERDR_STUB_PANE_FRAME:-}" ;;
   *)             exit 0 ;;
@@ -576,6 +578,11 @@ if [ $RC -eq 0 ] && [ "$(bstate)" = '{"status":"pending","owner":""}' ] && print
 pre pending someone-else
 HERDR_STUB_AGENT_LIVE=1 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' ] && printf '%s' "$ERR" | grep -q 'live agent'; then ok "H3 a live same-name agent in another pane: the failed dispatch does not restore the board"; else bad "H3 live agent keeps claim" "rc=$RC board=$(bstate) err=$ERR"; fi
+# H3 equality half (#29 I1): `agent get` names THIS dispatch's own split (herdr still
+# binds the name to the closed pane): the claim is this dispatch's own leak, restored.
+pre pending someone-else
+HERDR_STUB_AGENT_LIVE=1 HERDR_STUB_AGENT_PANE=w1:p9 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && ! printf '%s' "$ERR" | grep -q 'live agent'; then ok "H3 agent get names this dispatch's own split: not a live other agent, the failed dispatch restores the board"; else bad "H3 own split restores" "rc=$RC board=$(bstate) err=$ERR"; fi
 # --timeout: short default, still overridable.
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
