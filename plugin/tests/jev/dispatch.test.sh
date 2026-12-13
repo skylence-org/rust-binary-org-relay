@@ -80,6 +80,14 @@ case "$1 $2" in
       nopane) echo '{"error":{"code":"agent_pane_not_found","message":"agent target pane w6:p99 not found"},"id":"cli:agent:start"}'; exit 1 ;;
       namenf) echo '{"error":{"code":"agent_name_not_found","message":"named agent lane-a no longer owns the target terminal"}}' >&2; exit 1 ;;
       notready) echo '{"error":{"code":"agent_not_ready","message":"agent lane-a is blocked during startup and is not ready for prompts"}}' >&2; exit 1 ;;
+      # The orchestrator verifies a fast lane while the start still blocks.
+      orchacts) board set-status lane-a verified >/dev/null 2>&1; board set-owner lane-a "" >/dev/null 2>&1 ;;
+      # What the board says while the start runs.
+      claimcheck) board get lane-a --json | jq -r '"\(.status) \(.owner)"' >"$HERDR_STUB_LOG.claim" ;;
+      # Someone else takes the todo while the start blocks, then the start fails.
+      stolen) board set-owner lane-a thief >/dev/null 2>&1; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
+      # Same as orchacts, for the replacer lane.
+      orchactsr) board set-status lane-r verified >/dev/null 2>&1; board set-owner lane-r "" >/dev/null 2>&1 ;;
     esac
     echo '{"result":{"ok":true}}' ;;
   "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
@@ -509,6 +517,27 @@ if [ $RC -eq 0 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && grep -q '^agent
 nrc=$(nboard 'DISPATCH-RECOVERED')
 HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_AGENTS="$AG_BLOCKED" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 3 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && [ "$(nboard 'DISPATCH-RECOVERED')" = "$((nrc + 1))" ]; then ok "A4 herdr lists the agent blocked (named): kept, exit 3, no rename, [DISPATCH-RECOVERED] filed (F3)"; else bad "A4 blocked" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+# CLAIM TIMING: the todo is claimed before the start, and a late write never
+# undoes what the orchestrator did while the start blocked (rev-ci-warnings
+# 2026-12-13: [ORCH L9 ACCEPT] set verified, the returning start set it back).
+sh "$PLUGIN/scripts/board" set-status lane-a pending >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a "" >/dev/null 2>&1
+HERDR_STUB_START=claimcheck dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ "$(cat "$HERDR_STUB_LOG.claim" 2>/dev/null)" = "in_progress lane-a" ]; then ok "C1 the todo is owned and in_progress before agent start returns"; else bad "C1 early claim" "rc=$RC during-start=$(cat "$HERDR_STUB_LOG.claim" 2>&1) err=$ERR"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a pending >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a "" >/dev/null 2>&1
+HERDR_STUB_START=orchacts dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "verified" and .owner == ""' >/dev/null; then ok "C2 the orchestrator verified the lane during the start: dispatch-worker leaves verified and the cleared owner alone"; else bad "C2 no flip-back" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a pending >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a someone-else >/dev/null 2>&1
+HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "pending" and .owner == "someone-else"' >/dev/null; then ok "C3 a failed start gives the claim back: status and owner as before the dispatch"; else bad "C3 claim restored" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a pending >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a someone-else >/dev/null 2>&1
+HERDR_STUB_START=stolen dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "in_progress" and .owner == "thief"' >/dev/null; then ok "C4 a failed start never overwrites a claim someone else changed meanwhile"; else bad "C4 stolen claim kept" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a pending >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a someone-else >/dev/null 2>&1
+HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "in_progress" and .owner == "lane-a"' >/dev/null; then ok "C5 a recovered start (herdr lists the agent working) keeps the claim"; else bad "C5 recovered keeps claim" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
+sh "$PLUGIN/scripts/board" set-status lane-a in_progress >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner lane-a lane-a >/dev/null 2>&1
+HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && sh "$PLUGIN/scripts/board" get lane-a --json | jq -e '.status == "in_progress" and .owner == "lane-a"' >/dev/null; then ok "C6 a todo already owned by the lane and in_progress: no-op claim, a failed start leaves it as it was"; else bad "C6 no-op claim" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-a --json | jq -c '{status,owner}') err=$ERR"; fi
 # --timeout: short default, still overridable.
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
@@ -595,6 +624,10 @@ printf '**[BOUNCE 2/3]**\nDIGEST\n- tip: bbb2222\n\nRULING: fix F2 "as listed".\
 bd comment lane-r "**[BOUNCE 2/3 FIXES]** F2 fixed, 9 passed"
 bd create lane-q --title "lane q" --body-file "$TMP/brief.md"
 startline() { grep '^agent start' "$HERDR_STUB_LOG"; }
+# C7: the same flip-back guard on the --replacer path (i1304: "the closed replacer had re-set it").
+HERDR_STUB_START=orchactsr dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && sh "$PLUGIN/scripts/board" get lane-r --json | jq -e '.status == "verified" and .owner == ""' >/dev/null; then ok "C7 --replacer: the orchestrator verified the lane during the start: left verified, owner cleared"; else bad "C7 replacer no flip-back" "rc=$RC board=$(sh "$PLUGIN/scripts/board" get lane-r --json | jq -c '{status,owner}') err=$ERR"; fi
+bd set-status lane-r pending; bd set-owner lane-r ""
 dw --name lane-r --todo lane-r --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
 S=$(startline)
 if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q 'herdr-replacer' && printf '%s' "$S" | grep -qF "REPLACER for todo lane-r, bounce 2/3" && printf '%s' "$S" | grep -qF "$BCMD get lane-r" && printf '%s' "$S" | grep -qF "tip $RTIP" && printf '%s' "$S" | grep -q 'ONLY its FIXES' && ! printf '%s' "$S" | grep -q 'you own todo'; then ok "--replacer: pointer names herdr-replacer, the exact board command, the tip SHA and the round"; else bad "replacer pointer" "rc=$RC err=$ERR start=$S"; fi
