@@ -646,6 +646,23 @@ sh "$PLUGIN/scripts/board" set-owner lane-a lane-a >/dev/null 2>&1
 sh -c "$rbc" >/dev/null 2>&1; rc2=$?; s2=$(bstate)
 sh -c "$rbc" >/dev/null 2>&1; rc3=$?; s3=$(bstate)
 if [ "$rc1" -eq 0 ] && [ "$s1" = '{"status":"pending","owner":"other-lane"}' ] && [ "$rc2" -eq 0 ] && [ "$s2" = '{"status":"pending","owner":"someone-else"}' ] && [ "$rc3" -eq 0 ] && [ "$s3" = "$s2" ] && printf '%s' "$rbl" | grep -qF 'only while the owner is still lane-a'; then ok "K2 the recovery command is guarded: another lane's owner untouched (rc 0), restores while the owner is still the dispatch's, a re-run is a no-op, the comment says the guard"; else bad "K2 guarded recovery" "rc1=$rc1 s1=$s1 rc2=$rc2 s2=$s2 rc3=$rc3 s3=$s3 rbl=$rbl"; fi
+# K2 (review I1): the guard is owner AND status. After the failed rollback the todo is pending/lane-a;
+# a later re-dispatch of the same name makes it in_progress/lane-a, and the filed command must leave that
+# live lane alone and say so on one line.
+pre pending someone-else; rm -f "$HERDR_STUB_LOG.ssfail"
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1)
+rbc=$(printf '%s' "$rbl" | sed 's/.* run: //'); rm -f "$HERDR_STUB_LOG.ssfail"
+dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+s0=$(bstate); outk=$(sh -c "$rbc" 2>&1); rck=$?; s1=$(bstate)
+if [ "$s0" = '{"status":"in_progress","owner":"lane-a"}' ] && [ "$rck" -eq 0 ] && [ "$s1" = "$s0" ] && [ "$(printf '%s\n' "$outk" | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$outk" | grep -qF 'left alone: todo is no longer pending/lane-a' && printf '%s' "$rbl" | grep -qF 'status is still pending'; then ok "K2 re-dispatch of the name after the failure: the filed command leaves in_progress/lane-a alone, prints one 'left alone' line, the comment names the status guard"; else bad "K2 re-dispatch then recover" "s0=$s0 rck=$rck s1=$s1 out=$outk rbl=$rbl"; fi
+# K2 (review M1): an old owner with a quote in it must not break the pasted command.
+pre pending "o'brien"; rm -f "$HERDR_STUB_LOG.ssfail"
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1)
+rbc=$(printf '%s' "$rbl" | sed 's/.* run: //'); rm -f "$HERDR_STUB_LOG.ssfail"
+s0=$(bstate); outq=$(sh -c "$rbc" 2>&1); rcq=$?; s1=$(bstate)
+if [ "$s0" = '{"status":"pending","owner":"lane-a"}' ] && [ "$rcq" -eq 0 ] && [ "$s1" = '{"status":"pending","owner":"o'\''brien"}' ] && [ "$(printf '%s\n' "$outq" | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$outq" | grep -qF 'restored'; then ok "K2 old owner o'brien: the filed command runs, restores the owner, prints one 'restored' line"; else bad "K2 quoted owner" "s0=$s0 rcq=$rcq s1=$s1 out=$outq rbc=$rbc"; fi
 # K3 (#31 item 5, probe P5): two dispatch-worker processes of the same name run at once against one
 # stub log. A's start blocks (hold), B starts and stays live; when A then fails, the todo is NOT
 # restored: B's claim stands, and A names B's pane (pA, not A's own split p9).

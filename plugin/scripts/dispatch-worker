@@ -827,9 +827,13 @@ claim_todo() {
     if "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1; then
       echo "dispatch-worker: WARNING: board set-status $TODO failed, so todo $TODO is NOT claimed (owner rolled back); the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
     else
-      cl_fix="if [ \"\$($BOARD get $TODO --json | jq -r '.owner // empty')\" = '$NAME' ]; then $BOARD set-owner $TODO '$SNAP_OWNER'; fi"
+      # Guard: owner AND status must still be what the failed rollback left (NAME, SNAP_STATUS), so a
+      # later re-dispatch of NAME (in_progress/NAME) or another lane's claim is left alone. The values
+      # that come off the board are single-quote escaped, so an owner like o'brien pastes safely.
+      sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+      cl_fix="cl=\$($BOARD get $TODO --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $TODO $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); else echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); fi"
       echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
-      "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME (another lane's claim is left alone). run: $cl_fix" >/dev/null 2>&1 || true
+      "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME and the status is still $SNAP_STATUS (a re-dispatch of $NAME or another lane's claim is left alone, and it says so). run: $cl_fix" >/dev/null 2>&1 || true
     fi
   fi
 }
