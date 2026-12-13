@@ -120,7 +120,9 @@
 # The [CLAIM-KEPT] note is filed only while the board still shows this dispatch's
 # claim (in_progress, owner == name); when another lane holds the todo by then,
 # stderr says so and nothing is filed. The restore command in [CLAIM-ROLLBACK-FAILED]
-# is guarded: it gives the owner back only while the owner is still this name.
+# is guarded: it gives the owner back only while the owner is still this name and the status
+# is still the snapshot's. For an in_progress snapshot no command is filed (that state equals a
+# re-dispatch of the name): the comment gives manual steps instead.
 # The 10 s waits for herdr to release the name (after the --relaunch reap and
 # before the retry) warn once and file [NAME-RELEASE-TIMEOUT] naming the pane herdr
 # still binds when they give up; the dispatch goes on as before.
@@ -827,13 +829,22 @@ claim_todo() {
     if "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1; then
       echo "dispatch-worker: WARNING: board set-status $TODO failed, so todo $TODO is NOT claimed (owner rolled back); the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
     else
-      # Guard: owner AND status must still be what the failed rollback left (NAME, SNAP_STATUS), so a
-      # later re-dispatch of NAME (in_progress/NAME) or another lane's claim is left alone. The values
-      # that come off the board are single-quote escaped, so an owner like o'brien pastes safely.
+      # Values that come off the board are single-quote escaped, so an owner like o'brien pastes safely.
       sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
-      cl_fix="cl=\$($BOARD get $TODO --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $TODO $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); else echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); fi"
-      echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
-      "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME and the status is still $SNAP_STATUS (a re-dispatch of $NAME or another lane's claim is left alone, and it says so). run: $cl_fix" >/dev/null 2>&1 || true
+      if [ "$SNAP_STATUS" = in_progress ]; then
+        # An in_progress snapshot (replacer/reclaim of someone else's live todo): the failed-rollback state
+        # (in_progress/NAME) is the same state a re-dispatch of NAME leaves, so no board guard can tell them
+        # apart and no runnable restore is filed; the operator checks for a live worker first (#31 review I2).
+        cl_fix="check that no worker named $NAME is running (herdr agent get $NAME); only if none is, set the owner back by hand: $BOARD set-owner $TODO $(sq "$SNAP_OWNER")"
+        echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. No restore command is safe here (the todo was already in_progress); $cl_fix" >&2
+        "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The todo was already in_progress, so the board cannot tell this state from a live re-dispatch of $NAME and no restore command is filed. By hand: $cl_fix" >/dev/null 2>&1 || true
+      else
+        # Guard: owner AND status must still be what the failed rollback left (NAME, SNAP_STATUS), so a
+        # later re-dispatch of NAME (in_progress/NAME) or another lane's claim is left alone.
+        cl_fix="cl=\$($BOARD get $TODO --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $TODO $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); else echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); fi"
+        echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
+        "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME and the status is still $SNAP_STATUS (a re-dispatch of $NAME or another lane's claim is left alone, and it says so). run: $cl_fix" >/dev/null 2>&1 || true
+      fi
     fi
   fi
 }

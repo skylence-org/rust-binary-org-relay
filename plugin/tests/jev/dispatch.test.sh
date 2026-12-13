@@ -663,6 +663,15 @@ rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tai
 rbc=$(printf '%s' "$rbl" | sed 's/.* run: //'); rm -f "$HERDR_STUB_LOG.ssfail"
 s0=$(bstate); outq=$(sh -c "$rbc" 2>&1); rcq=$?; s1=$(bstate)
 if [ "$s0" = '{"status":"pending","owner":"lane-a"}' ] && [ "$rcq" -eq 0 ] && [ "$s1" = '{"status":"pending","owner":"o'\''brien"}' ] && [ "$(printf '%s\n' "$outq" | wc -l | tr -d ' ')" = 1 ] && printf '%s' "$outq" | grep -qF 'restored'; then ok "K2 old owner o'brien: the filed command runs, restores the owner, prints one 'restored' line"; else bad "K2 quoted owner" "s0=$s0 rcq=$rcq s1=$s1 out=$outq rbc=$rbc"; fi
+# K2 (review I2, ruling R2): when the snapshot status is in_progress, the failed-rollback state
+# (in_progress/name) is the same as a re-dispatch of the name, so no runnable command is filed: the
+# comment gives manual instructions naming the name and the escaped old owner.
+pre in_progress "o'brien"; rm -f "$HERDR_STUB_LOG.ssfail"
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1); rm -f "$HERDR_STUB_LOG.ssfail"
+dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+s0=$(bstate); rbc=$(printf '%s' "$rbl" | sed -n 's/.* run: //p'); outi=""; [ -z "$rbc" ] || outi=$(sh -c "$rbc" 2>&1); s1=$(bstate)
+if [ -n "$rbl" ] && [ -z "$rbc" ] && [ "$s0" = '{"status":"in_progress","owner":"lane-a"}' ] && [ "$s1" = "$s0" ] && ! printf '%s' "$rbl" | grep -q 'board set-owner lane-a .*;' && printf '%s' "$rbl" | grep -qF 'herdr agent get lane-a' && printf '%s' "$rbl" | grep -qF "board set-owner lane-a 'o'\\''brien'"; then ok "K2 snapshot in_progress: no runnable command filed, the comment gives manual steps naming lane-a and the escaped old owner, a re-dispatched lane keeps its owner"; else bad "K2 in_progress snapshot" "rbl=$rbl s0=$s0 s1=$s1 out=$outi"; fi
 # K3 (#31 item 5, probe P5): two dispatch-worker processes of the same name run at once against one
 # stub log. A's start blocks (hold), B starts and stays live; when A then fails, the todo is NOT
 # restored: B's claim stands, and A names B's pane (pA, not A's own split p9).
