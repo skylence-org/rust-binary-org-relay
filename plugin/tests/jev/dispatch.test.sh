@@ -18,7 +18,8 @@
 # HERDR_STUB_LOG: the file every herdr call is appended to. HERDR_STUB_PANES
 # is the `pane list` JSON; HERDR_STUB_SPLIT_FAIL=1 makes `pane split` fail.
 # HERDR_STUB_START makes `agent start` fail: timeout-once (first call only) |
-# timeout | slow (sleeps 2 s, then succeeds) | bad (herdr 0.9.5's plain
+# timeout | slow (sleeps 2 s, then succeeds) | hang (never answers; its pid is
+# in HERDR_STUB_LOG.startpid, #36) | bad (herdr 0.9.5's plain
 # "unsupported interactive agent kind", rc 2) | badname (invalid_agent_name
 # JSON) | nopane (agent_pane_not_found JSON) | namenf (agent_name_not_found:
 # the agent came up, so NOT a usage error) | notready (agent_not_ready, the
@@ -45,7 +46,8 @@
 # registry (HERDR_STUB_LOG.agents) that a successful `agent start` fills and a
 # `pane close` of that pane empties; `dw` clears it. HERDR_STUB_START=hold blocks
 # `agent start` until HERDR_STUB_LOG.release exists, then fails like `bad`, so a test
-# can run a second dispatch while the first one waits.
+# can run a second dispatch while the first one waits. The split counter and the
+# registry are under one lock, so simultaneous calls keep both right (#35).
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -63,7 +65,7 @@ command -v jq >/dev/null 2>&1 || { echo "SKIP: jq not installed"; exit 0; }
 TMP=$(mktemp -d)
 export HOME="$TMP/home"; mkdir -p "$HOME/.claude"
 export TMPDIR="$TMP"
-unset TYPESAFE_API_KEY JEV_DISABLE CLAUDE_CODE_SESSION_ID HERDR_ORG_WAKER_TARGET HERDR_ORG_RELAY_TO CLAUDE_CONFIG_DIR 2>/dev/null || true
+unset TYPESAFE_API_KEY JEV_DISABLE CLAUDE_CODE_SESSION_ID HERDR_WORKSPACE_ID HERDR_ORG_WAKER_TARGET HERDR_ORG_RELAY_TO CLAUDE_CONFIG_DIR 2>/dev/null || true
 export JEV_AUDIT_FILE="$TMP/audit.jsonl"
 # No settle polling and frame files inside the temp dir (#21).
 export DISPATCH_SETTLE_SECS=0 DISPATCH_FRAME_DIR="$TMP"
@@ -77,16 +79,21 @@ stub() { printf '%s' "$1" >"$TMP/stub.json"; printf '%s' "$TMP/stub.json"; }
 STUBBIN="$TMP/bin"; mkdir -p "$STUBBIN"
 cat >"$STUBBIN/herdr" <<'EOF'
 #!/bin/sh
-echo "$*" >>"$HERDR_STUB_LOG"
+# One lock for the split counter and the registry rewrite. O_EXCL, not mkdir: see build-slot.
+lock() { until ( set -C; : >"$HERDR_STUB_LOG.lock" ) 2>/dev/null; do sleep 0.02; done; }
+unlock() { rm -f "$HERDR_STUB_LOG.lock"; }
+if [ "$1 $2" = "pane split" ]; then lock; echo "$*" >>"$HERDR_STUB_LOG"; splits=$(grep -c '^pane split' "$HERDR_STUB_LOG"); unlock
+else echo "$*" >>"$HERDR_STUB_LOG"; fi
 case "$1 $2" in
   "pane list")   if [ -n "${HERDR_STUB_PANES:-}" ]; then echo "$HERDR_STUB_PANES"; else echo '{"result":{"panes":[]}}'; fi ;;
-  "pane split")  [ -n "${HERDR_STUB_SPLIT_FAIL:-}" ] && { echo 'split refused' >&2; exit 1; }; printf '{"result":{"pane":{"pane_id":"w1:p%X"}}}\n' $((8 + $(grep -c '^pane split' "$HERDR_STUB_LOG"))) ;;
-  "pane close")  [ -n "${HERDR_STUB_CLOSE_FAIL:-}" ] && { [ "$HERDR_STUB_CLOSE_FAIL" = 1 ] || [ "$3" = "$HERDR_STUB_CLOSE_FAIL" ]; } && { echo 'close refused' >&2; exit 1; }; [ -f "$HERDR_STUB_LOG.agents" ] && { grep -v " $3\$" "$HERDR_STUB_LOG.agents" >"$HERDR_STUB_LOG.agents.t"; mv "$HERDR_STUB_LOG.agents.t" "$HERDR_STUB_LOG.agents"; }; exit 0 ;;
+  "pane split")  [ -n "${HERDR_STUB_SPLIT_FAIL:-}" ] && { echo 'split refused' >&2; exit 1; }; printf '{"result":{"pane":{"pane_id":"w1:p%X"}}}\n' $((8 + splits)) ;;
+  "pane close")  [ -n "${HERDR_STUB_CLOSE_FAIL:-}" ] && { [ "$HERDR_STUB_CLOSE_FAIL" = 1 ] || [ "$3" = "$HERDR_STUB_CLOSE_FAIL" ]; } && { echo 'close refused' >&2; exit 1; }; lock; [ -f "$HERDR_STUB_LOG.agents" ] && { grep -v " $3\$" "$HERDR_STUB_LOG.agents" >"$HERDR_STUB_LOG.agents.t"; mv "$HERDR_STUB_LOG.agents.t" "$HERDR_STUB_LOG.agents"; }; unlock; exit 0 ;;
   "agent start")
     n=$(grep -c '^agent start' "$HERDR_STUB_LOG")
     case "${HERDR_STUB_START:-}" in
       timeout-once) [ "$n" -le 1 ] && { echo 'error: timed out waiting for agent startup' >&2; exit 1; } ;;
       slow) sleep 2 ;;
+      hang) echo $$ >"$HERDR_STUB_LOG.startpid"; exec sleep 60 ;;
       timeout) echo 'error: timed out waiting for agent startup' >&2; exit 1 ;;
       bad) echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
       badname) echo '{"error":{"code":"invalid_agent_name","message":"agent name must start with a lowercase letter and contain only lowercase letters, digits, - or _ (1-32 characters)"},"id":"cli:agent:start"}'; exit 1 ;;
@@ -104,7 +111,7 @@ case "$1 $2" in
       # Same as orchacts, for the replacer lane.
       orchactsr) board set-status lane-r verified >/dev/null 2>&1; board set-owner lane-r "" >/dev/null 2>&1 ;;
     esac
-    pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"
+    pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
   "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
@@ -139,6 +146,7 @@ EOF
 chmod +x "$STUBBIN/herdr"
 # board wrapper (#29, #31), put first on PATH per call. BOARD_STUB_FAIL is a comma list:
 # get makes every `board get` fail, get-once only the first one (marker file),
+# get-late every one after an `agent start`,
 # path every `board path`, set-status every `board set-status`, rollback every
 # `board set-owner` after a set-status failed. Everything else goes to the real board.
 WBIN="$TMP/wbin"; mkdir -p "$WBIN"
@@ -147,7 +155,8 @@ cat >"$WBIN/board" <<EOF
 has() { case ",\${BOARD_STUB_FAIL:-}," in *",\$1,"*) return 0 ;; esac; return 1; }
 case "\$1" in
   get) has get && { echo 'board: forced get failure' >&2; exit 1; }
-       has get-once && { [ -e "\$HERDR_STUB_LOG.getfail" ] || { : >"\$HERDR_STUB_LOG.getfail"; echo 'board: forced get failure' >&2; exit 1; }; } ;;
+       has get-once && { [ -e "\$HERDR_STUB_LOG.getfail" ] || { : >"\$HERDR_STUB_LOG.getfail"; echo 'board: forced get failure' >&2; exit 1; }; }
+       has get-late && grep -q '^agent start' "\$HERDR_STUB_LOG" && { echo 'board: forced get failure' >&2; exit 1; } ;;
   path) has path && { echo 'board: forced path failure' >&2; exit 1; } ;;
   set-status) has set-status && { : >"\$HERDR_STUB_LOG.ssfail"; echo 'board: forced set-status failure' >&2; exit 1; } ;;
   set-owner) has rollback && [ -e "\$HERDR_STUB_LOG.ssfail" ] && { echo 'board: forced set-owner failure' >&2; exit 1; } ;;
@@ -170,7 +179,7 @@ ANS_ORD='{"tier-gauge":{"tier":{"choice":"ordinary","confidence":0.81},"risky":{
 ANS_MECH='{"tier-gauge":{"tier":{"choice":"mechanical","confidence":0.95},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}'
 ANS_HARD='{"tier-gauge":{"tier":{"choice":"hard","confidence":0.8},"risky":{"noul":0.05},"names_lane_tree":{"noul":0.9},"orders_milestones":{"noul":0.9},"inlines_board_snippets":{"noul":0.9}}}'
 
-dw() { : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents" "$HERDR_STUB_LOG.release"; OUT=$(sh "$DW" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
+dw() { : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents" "$HERDR_STUB_LOG.release" "$HERDR_STUB_LOG.startpid"; OUT=$(sh "$DW" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
 
 echo "--- dispatch-worker (stubbed herdr) ---------------------------------"
 
@@ -612,7 +621,7 @@ pre pending someone-else; rm -f "$HERDR_STUB_LOG.ssfail"
 PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 rbc=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1 | sed 's/.* run: //')
 left=$(bstate); rm -f "$HERDR_STUB_LOG.ssfail"
-if [ $RC -eq 0 ] && [ "$left" = '{"status":"pending","owner":"lane-a"}' ] && ! printf '%s' "$ERR" | grep -q 'rolled back' && printf '%s' "$rbc" | grep -q 'set-owner lane-a' && sh -c "$rbc" >/dev/null 2>&1 && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ]; then ok "J1 the owner rollback fails: no 'rolled back' on stderr, [CLAIM-ROLLBACK-FAILED] carries a command that restores the owner"; else bad "J1 rollback failed" "rc=$RC left=$left now=$(bstate) rbc=$rbc err=$ERR"; fi
+if [ $RC -eq 0 ] && [ "$left" = '{"status":"pending","owner":"lane-a"}' ] && ! printf '%s' "$ERR" | grep -q 'rolled back' && printf '%s' "$rbc" | grep -q "set-owner 'lane-a'" && sh -c "$rbc" >/dev/null 2>&1 && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ]; then ok "J1 the owner rollback fails: no 'rolled back' on stderr, [CLAIM-ROLLBACK-FAILED] carries a command that restores the owner"; else bad "J1 rollback failed" "rc=$RC left=$left now=$(bstate) rbc=$rbc err=$ERR"; fi
 pre pending someone-else; rn=$(nboard 'CLAIM-ROLLBACK-FAILED')
 PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 0 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && printf '%s' "$ERR" | grep -q 'owner rolled back' && [ "$(nboard 'CLAIM-ROLLBACK-FAILED')" = "$rn" ]; then ok "J1 the rollback lands: 'owner rolled back' on stderr, nothing more to recover"; else bad "J1 rollback landed" "rc=$RC board=$(bstate) err=$ERR"; fi
@@ -671,7 +680,7 @@ PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo l
 rbl=$(sh "$PLUGIN/scripts/board" get lane-a | grep 'CLAIM-ROLLBACK-FAILED' | tail -1); rm -f "$HERDR_STUB_LOG.ssfail"
 dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 s0=$(bstate); rbc=$(printf '%s' "$rbl" | sed -n 's/.* run: //p'); outi=""; [ -z "$rbc" ] || outi=$(sh -c "$rbc" 2>&1); s1=$(bstate)
-if [ -n "$rbl" ] && [ -z "$rbc" ] && [ "$s0" = '{"status":"in_progress","owner":"lane-a"}' ] && [ "$s1" = "$s0" ] && ! printf '%s' "$rbl" | grep -q 'board set-owner lane-a .*;' && printf '%s' "$rbl" | grep -qF 'herdr agent get lane-a' && printf '%s' "$rbl" | grep -qF "board set-owner lane-a 'o'\\''brien'"; then ok "K2 snapshot in_progress: no runnable command filed, the comment gives manual steps naming lane-a and the escaped old owner, a re-dispatched lane keeps its owner"; else bad "K2 in_progress snapshot" "rbl=$rbl s0=$s0 s1=$s1 out=$outi"; fi
+if [ -n "$rbl" ] && [ -z "$rbc" ] && [ "$s0" = '{"status":"in_progress","owner":"lane-a"}' ] && [ "$s1" = "$s0" ] && ! printf '%s' "$rbl" | grep -q "board set-owner 'lane-a' .*;" && printf '%s' "$rbl" | grep -qF 'herdr agent get lane-a' && printf '%s' "$rbl" | grep -qF "board set-owner 'lane-a' 'o'\\''brien'"; then ok "K2 snapshot in_progress: no runnable command filed, the comment gives manual steps naming lane-a and the escaped old owner, a re-dispatched lane keeps its owner"; else bad "K2 in_progress snapshot" "rbl=$rbl s0=$s0 s1=$s1 out=$outi"; fi
 # K3 (#31 item 5, probe P5): two dispatch-worker processes of the same name run at once against one
 # stub log. A's start blocks (hold), B starts and stays live; when A then fails, the todo is NOT
 # restored: B's claim stands, and A names B's pane (pA, not A's own split p9).
@@ -687,6 +696,73 @@ dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 20000' && ok "default agent start --timeout is 20000" || bad "default timeout" "$(cat "$HERDR_STUB_LOG")"
 dw --name lane-a --todo lane-a --no-gauge --timeout 5000 -- --permission-mode bypassPermissions
 grep '^agent start' "$HERDR_STUB_LOG" | grep -q -- '--timeout 5000' && ok "--timeout 5000 is passed through" || bad "explicit timeout" "$(cat "$HERDR_STUB_LOG")"
+
+echo "--- leaving the start once the worker runs (#36) -----------------------"
+AG_WORK_UNNAMED='{"result":{"agents":[{"agent":"claude","pane_id":"w1:p9","agent_status":"working"}]}}'
+AG_WORK_ELSEWHERE='{"result":{"agents":[{"agent":"claude","name":"lane-a","pane_id":"w1:p7","agent_status":"working"}]}}'
+AG_IDLE='{"result":{"agents":[{"agent":"claude","name":"lane-a","pane_id":"w1:p9","agent_status":"idle"}]}}'
+client_gone() { [ -s "$HERDR_STUB_LOG.startpid" ] && ! kill -0 "$(cat "$HERDR_STUB_LOG.startpid")" 2>/dev/null; }
+# E1: the start never reports ready, herdr lists the pane's agent working: the normal case, not a recovery.
+nrc=$(nboard 'DISPATCH-RECOVERED'); rm -f "$TMP"/dispatch-worker-w1_p9.*; t0=$SECONDS
+HERDR_STUB_AGENTS="$AG_WORK" HERDR_STUB_START=hang dw --name lane-a --todo lane-a --no-gauge --timeout 60000 -- --permission-mode bypassPermissions
+el=$((SECONDS - t0))
+if [ $RC -eq 0 ] && [ "$el" -lt 15 ] && printf '%s' "$OUT" | jq -e '.submit == "launch-arg" and .state == "working" and .start_note == "" and .start_attempts == 1' >/dev/null && [ "$(cnt '^agent start')" = 1 ] && ! grep -qE '^(pane close|agent rename)' "$HERDR_STUB_LOG"; then ok "E1 start never ready, herdr lists the pane's agent working: exit 0, submit=launch-arg, well under --timeout 60000"; else bad "E1 early leave" "rc=$RC elapsed=$el out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+if [ "$(nboard 'DISPATCH-RECOVERED')" = "$nrc" ] && ! printf '%s' "$ERR" | grep -qE 'DISPATCH-RECOVERED|timeout frame|Terminated' && ! ls "$TMP"/dispatch-worker-w1_p9.* >/dev/null 2>&1 && ! grep -q '^pane read' "$HERDR_STUB_LOG"; then ok "E1 no recovery filing, no timeout frame, nothing about the ended client on stderr"; else bad "E1 quiet" "err=$ERR"; fi
+client_gone && ok "E1 the start client is ended: no process left behind" || bad "E1 client left" "pid=$(cat "$HERDR_STUB_LOG.startpid" 2>&1)"
+# E2: herdr left the agent unnamed: it is renamed before anything looks it up by name.
+HERDR_STUB_AGENTS="$AG_WORK_UNNAMED" HERDR_STUB_START=hang dw --name lane-a --todo lane-a --no-gauge --timeout 60000 -- --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && awk '/^agent rename w1:p9 lane-a$/ { r = 1 } s && /^agent (wait|get|read) lane-a/ { exit } /^agent start/ { s = 1 } END { exit !r }' "$HERDR_STUB_LOG"; then ok "E2 agent listed working but unnamed: renamed before the first lookup by name"; else bad "E2 rename" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+# E3: only working, and only in this pane, ends the wait. The slow start (2 s) registers its agent when it runs to the end.
+for ag in "$AG_IDLE" "$AG_WORK_ELSEWHERE"; do
+  HERDR_STUB_AGENTS="$ag" HERDR_STUB_START=slow dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+  if [ $RC -eq 0 ] && [ "$(cnt_sl)" -ge 1 ] && grep -q '^lane-a w1:p9$' "$HERDR_STUB_LOG.agents"; then ok "E3 the start is waited out: $(printf '%s' "$ag" | jq -r '.result.agents[0] | "\(.name) \(.agent_status) in \(.pane_id)"')"; else bad "E3 left early" "rc=$RC ag=$ag err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+done
+# E4: an interrupt while the start blocks: client ended, split closed, claim given back.
+pre pending someone-else; : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents" "$HERDR_STUB_LOG.startpid"
+HERDR_STUB_START=hang sh "$DW" --name lane-a --todo lane-a --no-gauge --timeout 60000 -- --permission-mode bypassPermissions >/dev/null 2>"$TMP/int.err" &
+dwpid=$!
+for _ in $(seq 100); do [ -s "$HERDR_STUB_LOG.startpid" ] && break; sleep 0.1; done
+t0=$SECONDS; kill -TERM "$dwpid" 2>/dev/null; wait "$dwpid"; RC=$?; el=$((SECONDS - t0))
+if [ "$RC" -eq 130 ] && [ "$el" -lt 15 ] && [ "$(cnt '^pane close w1:p9')" = 1 ] && [ "$(bstate)" = '{"status":"pending","owner":"someone-else"}' ] && client_gone; then ok "E4 TERM while the start blocks: exit 130 at once, pane closed, claim restored, start client ended"; else bad "E4 interrupt" "rc=$RC elapsed=$el board=$(bstate) err=$(cat "$TMP/int.err") log=$(cat "$HERDR_STUB_LOG")"; fi
+
+echo "--- claim/restore follow-ups (#35) -------------------------------------"
+# rollback_failed STATUS OWNER [TODO]: a dispatch whose set-status and owner rollback both fail; RBC = the filed command.
+rollback_failed() {
+  t=${3:-lane-a}; rm -f "$HERDR_STUB_LOG.ssfail"
+  sh "$PLUGIN/scripts/board" set-status "$t" "$1" >/dev/null 2>&1; sh "$PLUGIN/scripts/board" set-owner "$t" "$2" >/dev/null 2>&1
+  PATH="$WBIN:$PATH" BOARD_STUB_FAIL=set-status,rollback dw --name lane-a --todo "$t" --no-gauge -- --permission-mode bypassPermissions
+  RBC=$(sh "$PLUGIN/scripts/board" get "$t" | grep 'CLAIM-ROLLBACK-FAILED' | tail -1 | sed 's/.* run: //'); rm -f "$HERDR_STUB_LOG.ssfail"
+}
+# L1: the board cannot be read at release: the message says so and does not blame another lane.
+pre pending someone-else; kn=$(nboard 'CLAIM-KEPT')
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get-late HERDR_STUB_AGENT_FAIL=1 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'herdr unreadable at release.*board get lane-a failed too' && ! printf '%s' "$ERR" | grep -q 'no longer shows' && [ "$(nboard 'CLAIM-KEPT')" = "$kn" ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' ]; then ok "L1 board get fails at release: stderr names the failed read, nothing filed or written"; else bad "L1 failed read" "rc=$RC board=$(bstate) err=$ERR"; fi
+# L2: the guarded command tells an unreadable todo from a changed one.
+rollback_failed pending someone-else
+outu=$(PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get sh -c "$RBC" 2>/dev/null); rcu=$?
+if [ "$rcu" -eq 0 ] && printf '%s' "$outu" | grep -q '^left alone: todo lane-a could not be read' && [ "$(bstate)" = '{"status":"pending","owner":"lane-a"}' ]; then ok "L2 restore command, todo unreadable: says it could not be read, writes nothing"; else bad "L2 unreadable" "rc=$rcu out=$outu board=$(bstate) rbc=$RBC"; fi
+# L3: the restore command from every snapshot status that gets one.
+for st in blocked verified complete; do
+  rollback_failed "$st" someone-else
+  s0=$(bstate); outs=$(sh -c "$RBC" 2>&1); rcs=$?; s1=$(bstate)
+  if [ "$s0" = "{\"status\":\"$st\",\"owner\":\"lane-a\"}" ] && [ "$rcs" -eq 0 ] && [ "$s1" = "{\"status\":\"$st\",\"owner\":\"someone-else\"}" ] && printf '%s' "$outs" | grep -q '^restored: '; then ok "L3 restore command from a $st snapshot: owner back, status kept"; else bad "L3 $st" "s0=$s0 rc=$rcs s1=$s1 out=$outs rbc=$RBC"; fi
+done
+# L4: an in_progress snapshot gets a WARNING with manual steps on stderr, and no command.
+rollback_failed in_progress someone-else
+if printf '%s' "$ERR" | grep -q "^dispatch-worker: WARNING: board set-status lane-a failed and so did the owner rollback: .*(was 'someone-else').*No restore command is safe here.*herdr agent get lane-a"; then ok "L4 in_progress snapshot: the stderr WARNING says why no command is safe and gives the manual steps"; else bad "L4 warning" "err=$ERR"; fi
+# L5: a todo file made by hand can have any name; the filed command must quote it.
+odd="lane q'x"; cp "$HERDR_ORG_ROOT/todos/lane-a.md" "$HERDR_ORG_ROOT/todos/$odd.md"
+rollback_failed pending someone-else "$odd"
+outo=$(sh -c "$RBC" 2>&1); own=$(sh "$PLUGIN/scripts/board" get "$odd" --json | jq -r .owner)
+if [ "$own" = someone-else ] && printf '%s' "$outo" | grep -q '^restored: '; then ok "L5 a todo name with a space and a quote: the filed command still restores the owner"; else bad "L5 todo quoting" "owner=$own out=$outo rbc=$RBC"; fi
+rm -f "$HERDR_ORG_ROOT/todos/$odd.md"
+# L6: the stub itself under simultaneous calls: every split gets its own id, no registry line is lost.
+: >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents"
+pids=""; for _ in $(seq 20); do "$STUBBIN/herdr" pane split >>"$TMP/ids" & pids="$pids $!"; done; wait $pids
+for i in $(seq 10); do "$STUBBIN/herdr" agent start "old$i" --pane "o:p$i" >/dev/null; done
+pids=""; for i in $(seq 10); do "$STUBBIN/herdr" agent start "new$i" --pane "n:p$i" >/dev/null & pids="$pids $!"; "$STUBBIN/herdr" pane close "o:p$i" & pids="$pids $!"; done; wait $pids
+nid=$(jq -r .result.pane.pane_id "$TMP/ids" | sort -u | wc -l | tr -d ' '); nnew=$(grep -c '^new' "$HERDR_STUB_LOG.agents"); nold=$(grep -c '^old' "$HERDR_STUB_LOG.agents")
+if [ "$nid" = 20 ] && [ "$nnew" = 10 ] && [ "$nold" = 0 ]; then ok "L6 stub under simultaneous calls: 20 splits, 20 ids; 10 starts and 10 closes, registry exact"; else bad "L6 stub races" "ids=$nid new=$nnew old=$nold"; fi
 
 echo "--- board root, no silent default (item 11) --------------------------"
 mkdir -p "$TMP/nowhere"

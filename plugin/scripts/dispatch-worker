@@ -76,14 +76,21 @@
 # one with no --todo, is refused (exit 2, review M3). That budget is the
 # fix. A start that fails never closes a pane herdr says holds an agent
 # (herdr 0.9.5, #21): see START OUTCOMES below. The interrupt trap still
-# closes the pane it split, best-effort (it runs after the foreground start
-# returns; never on SIGKILL).
+# ends the start client and closes the pane it split, best-effort (never on
+# SIGKILL).
 #
-# START OUTCOMES (1.10.4, #21): `herdr agent start` waits for "ready for input",
-# but the pointer rides the launch arguments, so the worker is busy from its
-# first second and herdr may time out on a worker that runs fine, or answer
-# agent_not_ready while the folder-trust dialog is up. A failed start is
-# therefore judged by herdr's own agent list, never by the exit code alone:
+# START OUTCOMES (1.10.4, #21; 1.10.13, #36): `herdr agent start` waits for
+# "ready for input", but the pointer rides the launch arguments, so the worker is
+# busy from its first second and herdr would hold the call until --timeout. The
+# start therefore runs in the background while `herdr agent list` is read about
+# once a second:
+#   herdr lists the agent in this pane (by pane_id) as working: started. The start
+#     client is ended, the agent is renamed when herdr left it unnamed, exit 0.
+#     This is the normal case: no marker, no saved frame, start_note empty. idle
+#     alone does not end the wait.
+# When the start call ends by itself first, success is success, and a failure
+# (a timeout, or agent_not_ready while the folder-trust dialog is up) is judged
+# by herdr's own agent list, never by the exit code alone:
 #   herdr lists an agent in the pane (working or idle): started. No retry, no
 #     close, exit 0 (submit=launch-arg once it is working).
 #   agent_not_ready (trust dialog): the pane stays open and the trust path
@@ -112,14 +119,16 @@
 # goes on unclaimed (claim it by hand). A claim whose set-status fails gives the
 # owner back at once and counts as unclaimed; "owner rolled back" is printed only
 # when that write landed, and when it fails the warning and a
-# [CLAIM-ROLLBACK-FAILED] comment on the todo carry the exact command that
-# restores the owner. The restore fails CLOSED: when `herdr agent get` fails with
-# anything but agent_not_found (herdr cannot be asked), the claim is kept and
+# [CLAIM-ROLLBACK-FAILED] comment on the todo say how to restore the owner (a
+# guarded command, or manual steps; see below). The restore fails CLOSED: when
+# `herdr agent get` fails with anything but agent_not_found (herdr cannot be
+# asked), the claim is kept and
 # [CLAIM-KEPT: herdr unreadable at release, verify the lane by hand] is filed; a
 # stale claim shows on the board, a todo restored under a running worker does not.
 # The [CLAIM-KEPT] note is filed only while the board still shows this dispatch's
-# claim (in_progress, owner == name); when another lane holds the todo by then,
-# stderr says so and nothing is filed. The restore command in [CLAIM-ROLLBACK-FAILED]
+# claim (in_progress, owner == name); when another lane holds the todo by then, or
+# the board cannot be read, stderr says which and nothing is filed. The restore
+# command in [CLAIM-ROLLBACK-FAILED]
 # is guarded: it gives the owner back only while the owner is still this name and the status
 # is still the snapshot's. For an in_progress snapshot no command is filed (that state equals a
 # re-dispatch of the name): the comment gives manual steps instead.
@@ -137,7 +146,8 @@
 # name a pre-placed symlink could redirect; the stderr line and the board
 # filing name the actual path.
 # --timeout only bounds herdr's readiness check (default 20000, was 60000):
-# the verdict above does not depend on it, so a longer wait buys nothing.
+# a worker that is listed working ends the wait before it, and the verdict above
+# does not depend on it, so a longer wait buys nothing.
 # After a failed start with no agent listed yet, herdr's list is polled for up to
 # $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed. Not
 # polled: agent_not_ready, and a usage error, which no late agent can explain.
@@ -760,13 +770,21 @@ set -- "$@" --env "HERDR_ORG_ROOT=$HERDR_ORG_ROOT"
 set -- "$@" --env "PATH=$PATH"
 [ "$NO_ADVISOR" -eq 1 ] && set -- "$@" --env "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1"
 
-# A failed start closes the pane it split, and so (best-effort: the trap runs
-# after the foreground start returns, never on SIGKILL) does an interrupt: a
+# A failed start closes the pane it split, and so (best-effort, never on
+# SIGKILL) does an interrupt, after it ended the start client: a
 # bare shell holding a typed pointer is a stray nobody owns (peer
 # orch-bench-m3 inbox 2026-11-30, lesson 4). Disarmed once the agent started.
 pane_id=""
 STARTED=0
 CLOSE_FAILED=""
+START_PID=""   # the running `herdr agent start`, empty when there is none
+START_LOG=""   # its output
+stop_start() {
+  [ -n "$START_PID" ] || return 0
+  # wait reaps it; the redirect also takes the shell's own "Terminated" line.
+  { kill "$START_PID"; wait "$START_PID"; } 2>/dev/null || true
+  START_PID=""
+}
 close_split() {
   if [ "$STARTED" -eq 0 ] && [ -n "$pane_id" ]; then
     # Review I2: a failed close is recorded, never swallowed: the pane may
@@ -831,17 +849,18 @@ claim_todo() {
     else
       # Values that come off the board are single-quote escaped, so an owner like o'brien pastes safely.
       sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+      cl_todo=$(sq "$TODO")
       if [ "$SNAP_STATUS" = in_progress ]; then
         # An in_progress snapshot (replacer/reclaim of someone else's live todo): the failed-rollback state
         # (in_progress/NAME) is the same state a re-dispatch of NAME leaves, so no board guard can tell them
         # apart and no runnable restore is filed; the operator checks for a live worker first (#31 review I2).
-        cl_fix="check that no worker named $NAME is running (herdr agent get $NAME); only if none is, set the owner back by hand: $BOARD set-owner $TODO $(sq "$SNAP_OWNER")"
+        cl_fix="check that no worker named $NAME is running (herdr agent get $NAME); only if none is, set the owner back by hand: $BOARD set-owner $cl_todo $(sq "$SNAP_OWNER")"
         echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. No restore command is safe here (the todo was already in_progress); $cl_fix" >&2
         "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The todo was already in_progress, so the board cannot tell this state from a live re-dispatch of $NAME and no restore command is filed. By hand: $cl_fix" >/dev/null 2>&1 || true
       else
         # Guard: owner AND status must still be what the failed rollback left (NAME, SNAP_STATUS), so a
         # later re-dispatch of NAME (in_progress/NAME) or another lane's claim is left alone.
-        cl_fix="cl=\$($BOARD get $TODO --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $TODO $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); else echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); fi"
+        cl_fix="cl=\$($BOARD get $cl_todo --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $cl_todo $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); elif printf %s \"\$cl\" | jq -e .status >/dev/null 2>&1; then echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); else echo $(sq "left alone: todo $TODO could not be read (gone, or board or jq failed)"); fi"
         echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
         "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME and the status is still $SNAP_STATUS (a re-dispatch of $NAME or another lane's claim is left alone, and it says so). run: $cl_fix" >/dev/null 2>&1 || true
       fi
@@ -849,8 +868,9 @@ claim_todo() {
   fi
 }
 # Does the board still show this dispatch's claim (in_progress, owner == name)?
+# 0 yes, 1 no, 2 the board could not be read.
 claim_is_ours() {
-  cl_cur=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 1
+  cl_cur=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 2
   printf '%s' "$cl_cur" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1
 }
 release_claim() {
@@ -865,9 +885,12 @@ release_claim() {
     rc_pane=$(printf '%s' "$rc_agent" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || rc_pane=""
   elif ! { printf '%s\n' "$rc_agent"; cat "$rc_err" 2>/dev/null; } | grep -q '"agent_not_found"'; then
     [ "$rc_err" = /dev/null ] || rm -f "$rc_err"
-    if claim_is_ours; then
+    rc_ours=0; claim_is_ours || rc_ours=$?
+    if [ "$rc_ours" -eq 0 ]; then
       echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed): todo $TODO keeps its claim, verify the lane by hand." >&2
       "$BOARD" comment "$TODO" "**[CLAIM-KEPT: herdr unreadable at release, verify the lane by hand]** the dispatch of $NAME failed and herdr could not say whether a live agent holds the lane, so the claim (owner $NAME, in_progress) stays; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'" >/dev/null 2>&1 || true
+    elif [ "$rc_ours" -eq 2 ]; then
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed), and board get $TODO failed too: the claim on $TODO is left as it is, nothing filed; verify the lane by hand." >&2
     else
       echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed), and the board no longer shows this dispatch's claim on $TODO: left as it is, nothing filed." >&2
     fi
@@ -884,6 +907,8 @@ release_claim() {
   "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
 }
 on_exit() {
+  stop_start
+  [ -z "$START_LOG" ] || rm -f "$START_LOG"
   close_split
   release_claim
 }
@@ -975,6 +1000,35 @@ pane_agent_settled() {
   echo none
 }
 
+# Run `herdr agent start` (the arguments) in the background and return its exit
+# code, its output in $START_LOG; or return 0 as soon as herdr lists the agent of
+# this pane as working (#36, START OUTCOMES). herdr can leave the agent unnamed when
+# its client is cut off, and everything after the start asks for it by name.
+start_agent() {
+  "$@" >"$START_LOG" 2>&1 &
+  START_PID=$!
+  sa_i=0
+  while kill -0 "$START_PID" 2>/dev/null; do
+    sleep 0.2; sa_i=$((sa_i + 1))
+    [ $((sa_i % 5)) -eq 0 ] || continue
+    sa_have=$(pane_agent "$pane_id")
+    case "$sa_have" in
+      "working|"*)
+        stop_start
+        [ "${sa_have#*|}" = "$NAME" ] || $HERDR agent rename "$pane_id" "$NAME" >/dev/null 2>&1 || true
+        return 0 ;;
+    esac
+  done
+  sa_rc=0; wait "$START_PID" || sa_rc=$?
+  START_PID=""
+  return "$sa_rc"
+}
+
+START_LOG=$(mktemp) || {
+  [ -n "$OLD_PANE" ] && relaunch_failed "mktemp failed"
+  echo "dispatch-worker: mktemp failed; nothing was claimed, split or started." >&2
+  exit 1
+}
 claim_todo
 ATTEMPT=1
 while :; do
@@ -998,10 +1052,11 @@ while :; do
     start_rc=0
     if [ -n "$EXTRA_ARGS" ]; then
       # shellcheck disable=SC2086
-      start_out=$($HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $EXTRA_ARGS "$PROMPT" 2>&1) || start_rc=$?
+      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $EXTRA_ARGS "$PROMPT" || start_rc=$?
     else
-      start_out=$($HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- "$PROMPT" 2>&1) || start_rc=$?
+      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- "$PROMPT" || start_rc=$?
     fi
+    start_out=$(cat "$START_LOG")
     [ "$start_rc" -eq 0 ] && break
     # Only the fresh-pane readiness race is retried here; every other failure
     # is deterministic, and retrying it 10x buries the real error herdr already
