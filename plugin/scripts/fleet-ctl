@@ -14,15 +14,12 @@
 # reported instead (F1 — one orchestrator per repo, never a duplicate).
 #
 # spawn runs the full bootstrap sequence measured live 2026-08-01 across three
-# batches of 8 fresh orchestrators: workspace create, conduct launch, the
+# batches of 8 fresh orchestrators: workspace create, conduct launch (with
+# --orient, which hands claude the orchestrator pointer as its first prompt), the
 # folder-trust dialog (confirmed automatically when Claude Code has not seen
-# this folder before), agent rename to orch-<org>, the orchestrator skill
-# invocation, and the slash-command-palette-parking recovery it needs (a send
-# starting with a slash command sits in the composer as typed text until a
-# second empty submit actually invokes it — this is NOT the L11 unsubmitted-
-# text hazard, it is Claude Code's own palette confirming the match). spawn
-# stops once the orchestrator reaches a settled state (idle/blocked/done) —
-# ORIENT complete, self-identified, standing by. It does NOT send a task: the
+# this folder before), agent rename to orch-<org>. spawn stops once the
+# orchestrator reaches a settled state (idle, blocked or done): ORIENT complete,
+# self-identified, standing by. It does NOT send a task: the
 # plan-slice message is content the fleet-orchestrator skill composes itself,
 # handed off as a separate `herdr agent prompt` call after spawn returns.
 #
@@ -128,14 +125,11 @@ case "$CMD" in
     PANE=$(printf '%s' "$ws_json" | jq -r '.result.root_pane.pane_id')
     WORKSPACE=$(printf '%s' "$ws_json" | jq -r '.result.workspace.workspace_id')
 
-    # LAUNCH-ARG BOOT (2026-08-05): conduct execs `claude "$@"`, and a
-    # positional `claude "prompt"` auto-submits as the first message
-    # (documented CLI behavior) — so the role pointer rides the launch and
-    # never touches the composer. The old path typed a slash command into
-    # the palette and empty-submitted it; it parked live twice on 2026-08-05.
-    # SessionStart's ORG CONDUCT PRIME reinforces the skill-first order.
-    POINTER="You are this org's conductor. Invoke the herdr-agent-org:herdr-orchestrator skill FIRST, before any org action - it is your role contract - then run ORIENT."
-    $HERDR pane run "$PANE" "conduct $ORG \"$POINTER\"" >/dev/null 2>&1
+    # LAUNCH-ARG BOOT (2026-08-05): the role pointer is claude's positional
+    # first prompt, so it never touches the composer. conduct owns the text and
+    # adds it for --orient: `pane run` drops quotes, so a quoted prompt typed
+    # here arrived as the single word "You" (#34). Keep this line quote-free.
+    $HERDR pane run "$PANE" "conduct $ORG --orient" >/dev/null 2>&1
     sleep 2
 
     # Folder-trust dialog: only shown the first time Claude Code sees this
@@ -150,8 +144,8 @@ case "$CMD" in
 
     # Wait for ORIENT to settle. Target the name, fall back to the pane id
     # when the earlier rename lost the race with agent detection.
-    $HERDR agent wait "$NAME" --until idle,blocked,done --timeout 600000 >/dev/null 2>&1 \
-      || $HERDR agent wait "$PANE" --until idle,blocked,done --timeout 600000 >/dev/null 2>&1 \
+    $HERDR agent wait "$NAME" --until idle --until blocked --until done --timeout 600000 >/dev/null 2>&1 \
+      || $HERDR agent wait "$PANE" --until idle --until blocked --until done --timeout 600000 >/dev/null 2>&1 \
       || true
 
     jq -cn --arg org "$ORG" --arg name "$NAME" --arg pane "$PANE" --arg wid "$WORKSPACE" \

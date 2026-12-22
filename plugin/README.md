@@ -111,6 +111,7 @@ conduct my-feature                 # creates the board if missing; injects the d
 conduct my-feature --model fable   # an explicit --model/--effort/--autocompact/--advisor wins over the injected default
 CONDUCT_EFFORT= conduct my-feature    # an empty CONDUCT_MODEL / CONDUCT_EFFORT / CONDUCT_AUTOCOMPACT suppresses that injection; CONDUCT_ADVISOR=<m> turns an advisor on
 conduct my-feature --resume        # resume the last session instead of a new one
+conduct my-feature --orient        # new session whose first prompt is the orchestrator pointer (what fleet-ctl spawn types)
 ```
 
 ### conduct reference (formerly `orgclaude`; a deprecated shim with the old name forwards until the next minor)
