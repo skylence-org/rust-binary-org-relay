@@ -17,7 +17,8 @@
 # batches of 8 fresh orchestrators: workspace create, conduct launch (with
 # --orient, which hands claude the orchestrator pointer as its first prompt), the
 # folder-trust dialog (confirmed automatically when Claude Code has not seen
-# this folder before), agent rename to orch-<org>. spawn stops once the
+# this folder before), a wait of up to 60 s for herdr to list the agent, agent
+# rename to orch-<org>. spawn stops once the
 # orchestrator reaches a settled state (idle, blocked or done): ORIENT complete,
 # self-identified, standing by. It does NOT send a task: the
 # plan-slice message is content the fleet-orchestrator skill composes itself,
@@ -140,6 +141,18 @@ case "$CMD" in
       sleep 1
     fi
 
+    # Until herdr has detected the agent, rename and wait both answer
+    # agent_not_found at once and spawn would return early. Bounded, so a claude
+    # that never starts cannot hang it.
+    tries=0
+    until $HERDR agent list 2>/dev/null | jq -e --arg p "$PANE" 'any(.result.agents[]?; .pane_id == $p)' >/dev/null 2>&1; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 60 ] || {
+        echo "fleet-ctl: herdr lists no agent in pane $PANE after 60 s, so spawn could not wait for $NAME to settle; read the pane" >&2
+        break
+      }
+      sleep 1
+    done
     $HERDR agent rename "$PANE" "$NAME" >/dev/null 2>&1 || true
 
     # Wait for ORIENT to settle. Target the name, fall back to the pane id

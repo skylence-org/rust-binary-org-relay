@@ -13,14 +13,23 @@ mkdir -p "$TMP/bin" "$TMP/home" "$TMP/repo"
 LOG="$TMP/log"
 
 # One log line per call, each argument in brackets. `agent wait` refuses a
-# comma-joined --until the way herdr 0.9.5 does.
+# comma-joined --until the way herdr 0.9.5 does. After `pane run`, `agent list`
+# holds the new agent from read STUB_LISTED_AT on (default 1); until then rename
+# and wait answer agent_not_found at once.
 cat >"$TMP/bin/herdr" <<'EOF'
 #!/bin/sh
 { for a in "$@"; do printf '[%s]' "$a"; done; echo; } >>"$STUB_LOG"
+listed() {
+  [ "$(awk '/^\[pane\]\[run\]/ { r = 1 } r && /^\[agent\]\[list\]/ { n++ } END { print n + 0 }' "$STUB_LOG")" -ge "${STUB_LISTED_AT:-1}" ]
+}
+not_found() { echo '{"error":{"code":"agent_not_found","message":"agent target not found"}}'; exit 1; }
 case "$1 $2" in
-  "agent list") cat "$STUB_AGENTS" ;;
+  "agent list")
+    if listed; then echo '{"result":{"agents":[{"name":null,"pane_id":"w9:p1","agent_status":"working"}]}}'; else cat "$STUB_AGENTS"; fi ;;
+  "agent rename") listed || not_found; echo "renamed $3 $4" >>"$STUB_LOG" ;;
   "workspace create") echo '{"result":{"root_pane":{"pane_id":"w9:p1"},"workspace":{"workspace_id":"w9"}}}' ;;
   "agent wait")
+    listed || not_found
     target=$3
     shift 3
     while [ "$#" -gt 0 ]; do
@@ -70,6 +79,14 @@ grep -qxF '[agent][wait][orch-demo][--until][idle][--until][blocked][--until][do
 spawn STUB_MISSING_AGENT=orch-demo
 grep -qxF 'settled w9:p1' "$LOG" \
   && ok "no agent under the name: the wait falls back to the pane id" || bad "wait fallback" "$(cat "$LOG")"
+
+spawn STUB_LISTED_AT=4
+[ "$RC" -eq 0 ] && grep -qxF 'renamed w9:p1 orch-demo' "$LOG" && grep -qxF 'settled orch-demo' "$LOG" \
+  && ok "herdr detects the agent late: spawn waits for it to be listed, then renames and waits" || bad "late detection" "$(cat "$LOG")"
+
+spawn STUB_LISTED_AT=9999
+[ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'lists no agent in pane w9:p1' && [ "$(grep -cF '[agent][list]' "$LOG")" -le 100 ] \
+  && ok "an agent that never shows up: the wait is bounded and stderr says so" || bad "never listed" "rc=$RC out=$OUT"
 
 printf '{"result":{"agents":[{"cwd":"%s","name":"orch-old","pane_id":"w1:p1","workspace_id":"w1"}]}}\n' "$TMP/repo" >"$TMP/agents"
 spawn
