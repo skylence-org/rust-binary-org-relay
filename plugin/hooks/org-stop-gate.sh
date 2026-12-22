@@ -40,8 +40,9 @@
 #     trusted for either rule; a partial one (herdr rehydrating) is unknown.
 #     Fail-open: an unreachable daemon never blocks a stop; an unreadable
 #     relay DB counts every dispatch as in flight.
-#   QUIET (0.1.10): the block reason opens with an output contract (one status
-#     line in chat, never the checklist). DRAINED = nothing in flight and a
+#   QUIET (0.1.10): the block reason opens with an output contract (an empty
+#   sweep's whole reply is `Sweep clean.`, anything else one `Sweep:` line;
+#   never the checklist). DRAINED = nothing in flight and a
 #     KNOWN backlog (this pane's agent named, relay DB read): at backlog 0 the
 #     fingerprint is the dispatch lines only, so a stop that only follows new
 #     lifecycle `wait` lines settles; at backlog > 0 it is the whole marker,
@@ -191,7 +192,7 @@ if [ "$covered" = "0" ] && [ "$in_flight" = "1" ]; then
   relay_line="${relay_line}NO AWAIT COVERAGE: a dispatched lane has sent no [DONE] doorbell yet and '$me' holds no live relay_await — arm ONE long relay_await(agent: $me, timeout_s: 1800) as the LAST call before idling (L6); with every lane done this line does not appear and an idle session arms nothing. "
 fi
 
-contract="OUTPUT CONTRACT: do this sweep with tool calls, then reply in chat with one status line (\`Sweep clean.\` or \`Sweep: <fixes, ;-joined>\`), plus the **Questions** block or the question tool when check (4) applies, plus any incident line the skill requires; never print the checklist or its answers. "
+contract="OUTPUT CONTRACT: do this sweep with tool calls, then reply in chat. Nothing found: the whole reply is exactly \`Sweep clean.\` and nothing else (no recap, table, link or second sentence). Something fixed, or a question or incident to raise: one line \`Sweep: <fixes, ;-joined>\`, plus the **Questions** block or the question tool when check (4) applies, plus any incident line the skill requires. Never print the checklist or its answers. "
 reason="ANTI-IDLE FINGERPRINT SWEEP ($premise; post-compaction: re-invoke your role skill FIRST), against live reads (board list + herdr agent list), not memory: (1) idle/done/blocked worker with no verdict? read it, post the verdict on its lane todo; (2) live agent whose lane todo is verified or complete? unregister and reap it (L6, L4), settle lane tree + branch per merge state (L5); (3) working agent with no waker registration, armed wait, or written re-check plan? register, arm, or write it (L6); (4) blocking operator question unposted? inbox pad plus one line under Questions; (5) anything you are about to assert that a board/agent read would contradict? correct it (L15). Detail: the orchestrator skill's WAKE, ACCEPT SEQUENCE and L4-L6."
 # jq builds the payload so the reason is JSON-escaped rather than hand-quoted.
 jq -n --arg r "${contract}${relay_line}${reason}" '{decision:"block", reason:$r}'

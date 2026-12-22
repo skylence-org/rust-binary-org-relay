@@ -280,7 +280,9 @@ consume_all() { sqlite3 "$db" "UPDATE messages SET consumed_at='2026-10-26T23:00
 reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; out=$(run_gate)
 expect_out 1 "in flight: still blocks" "$out"
 [ "$(printf '%s' "$out" | jq -r '.reason' | grep -o 'OUTPUT CONTRACT' | head -1)" = "OUTPUT CONTRACT" ] && [ "$(printf '%s' "$out" | jq -r '.reason' | cut -c1-16)" = "OUTPUT CONTRACT:" ] && { pass=$((pass + 1)); echo "ok   reason starts with the one-line output contract"; } || { fail=$((fail + 1)); echo "FAIL reason does not start with the output contract"; }
-expect_has "reply in chat with one status line" "contract asks for one status line" "$out"
+exact_rule='Nothing found: the whole reply is exactly `Sweep clean.` and nothing else (no recap, table, link or second sentence).'
+expect_has "$exact_rule" "in flight: an empty sweep's whole reply is Sweep clean." "$out"
+expect_has "one line \`Sweep: <fixes, ;-joined>\`" "contract keeps one Sweep: line for fixes" "$out"
 expect_has "<fixes, ;-joined>" "contract lets the status line carry every fix" "$out"
 expect_has "plus the **Questions** block or the question tool when check (4) applies" "contract keeps the Questions block for check (4)" "$out"
 expect_has "plus any incident line the skill requires" "contract keeps required incident lines" "$out"
@@ -306,6 +308,7 @@ reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; cover '"orch
 cover ""; msgc 2026-10-26T10:05:00Z lane-a doorbell; out=$(run_gate)
 expect_out 1 "(a) last lane DONE and consumed, agent alive: the drain stop blocks once" "$out"
 expect_has "(2) live agent whose lane todo is verified or complete?" "(a) the drain sweep carries the reap check" "$out"
+expect_has "$exact_rule" "(a) drained: an empty sweep's whole reply is Sweep clean." "$out"
 expect_out 0 "(a) repeat drained stop, nothing new: quiet" "$(run_gate)"
 # (b) every lane done and reaped; lane tree/branch still open (L5)
 reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; cover '"orch-test"'; run_gate >/dev/null
