@@ -51,6 +51,9 @@ run demo --model "two words"; rc=$?
 [ "$(got)" = "version=1.10.0|arg=demo|arg=--model|arg=two words|" ] && [ "$rc" -eq 0 ] \
   && ok "sh: newest scripts dir runs, args arrive unchanged" || bad "sh newest" "rc=$rc out=$(got)"
 
+run demo --orient
+[ "$(got)" = "version=1.10.0|arg=demo|arg=--orient|" ] && ok "sh: --orient passes through to conduct" || bad "sh orient" "out=$(got)"
+
 # mtime decides, as in the zsh block of herdr-setup S3: a sort by name would
 # rank 1.9.3 above 1.10.0, and a reinstalled older version has to win.
 touch -t 202603010000 "$CFG/plugins/cache/some-marketplace/herdr-agent-org/1.9.3/scripts"
@@ -85,6 +88,9 @@ case "$(uname -s)" in
     runcmd demo --model "two words"; rc=$?
     [ "$(got)" = "version=1.9.3|arg=demo|arg=--model|arg=two words|" ] && [ "$rc" -eq 0 ] \
       && ok "cmd: conduct.cmd reaches conduct through the named bash.exe, args unchanged" || bad "cmd args" "rc=$rc out=$(got) bash=$BASHW"
+
+    runcmd demo --orient
+    [ "$(got)" = "version=1.9.3|arg=demo|arg=--orient|" ] && ok "cmd: --orient passes through to conduct" || bad "cmd orient" "out=$(got)"
 
     EXIT=7; runcmd demo; rc=$?; EXIT=0
     [ "$rc" -eq 7 ] && ok "cmd: conduct's exit code comes back" || bad "cmd exit code" "rc=$rc"
