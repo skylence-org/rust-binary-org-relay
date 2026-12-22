@@ -1051,10 +1051,16 @@ mod tests {
     // (snapshot_lock is defined at module scope above so nudge.rs tests,
     // which also read the live-agent snapshot, can share the same lock.)
 
+    fn publish_names(names: &[&str]) {
+        set_live_agents(Some(names.iter().map(|n| n.to_string()).collect()));
+    }
+
     #[test]
     fn ghost_filter_drops_dead_names_and_never_filters_without_evidence() {
         let _serial = snapshot_lock().lock().unwrap();
         let _g = AwaitGuard::new("ghost-filter-probe");
+        // Listed once, so a later snapshot without it means dead.
+        publish_names(&["ghost-filter-probe"]);
         // No snapshot: no evidence, coverage stands.
         set_live_agents(None);
         assert!(
@@ -1083,6 +1089,36 @@ mod tests {
         set_live_agents(Some(s));
         assert!(awaiter_active("ghost-filter-probe"));
         // Clear so parallel tests never see a filtering snapshot.
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn never_listed_name_is_unknown_not_dead() {
+        let _serial = snapshot_lock().lock().unwrap();
+        let _g = AwaitGuard::new("never-listed-probe");
+        publish_names(&["someone-else"]);
+        let live = awaiter_active("never-listed-probe");
+        assert!(live, "a name herdr never listed is not proven dead");
+        assert!(awaiting_names().contains(&"never-listed-probe".to_string()));
+        let sent = send_result(11, "never-listed-probe", live);
+        assert_eq!(sent["live_await"], true);
+        let detail = awaiting_detail();
+        let row = detail
+            .iter()
+            .find(|r| r["agent"] == "never-listed-probe")
+            .expect("detail lists the hold");
+        assert!(row["agent_live"].is_null(), "unknown reads as null");
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn listed_name_is_still_known_after_a_snapshot_gap() {
+        let _serial = snapshot_lock().lock().unwrap();
+        publish_names(&["gap-probe"]);
+        set_live_agents(None);
+        assert_eq!(agent_is_live("gap-probe"), None, "no snapshot, no verdict");
+        publish_names(&["someone-else"]);
+        assert_eq!(agent_is_live("gap-probe"), Some(false));
         set_live_agents(None);
     }
 
@@ -1227,6 +1263,8 @@ mod tests {
     #[test]
     fn send_result_reports_live_coverage() {
         let _serial = snapshot_lock().lock().unwrap();
+        // Listed once, so a later snapshot without it means dead.
+        publish_names(&["send-probe"]);
         set_live_agents(None);
         let cold = send_result(7, "send-probe", awaiter_active("send-probe"));
         assert_eq!(cold["id"], 7);
