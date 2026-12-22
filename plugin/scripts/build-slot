@@ -1,7 +1,7 @@
 #!/bin/sh
 # build-slot: machine-wide compile serializer (one build at a time).
 # Usage: build-slot cargo clippy --all-targets -- -D warnings
-#        build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ...
+#        build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ...
 # mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
 #
 # --worker-check (L7 amendment PROPOSAL, 0.1.11; dropped by reverting its
@@ -10,30 +10,39 @@
 # anything that runs tests (`test`, `nextest`, `--tests` with `test`), builds
 # artifacts (`build`, `run`, `bench`) or is not cargo is refused (exit 2). It
 # queues on the same lock as every gate build, so one compile still runs at a
-# time machine-wide, and it runs ONCE per lane and round: a second call for
-# the same --lane and --round is refused (exit 3; marker in
+# time machine-wide, and it runs ONCE per lane and round. No flag is round 1,
+# the original pass. --bounce N (1-4, the N of [BOUNCE N/3] and of
+# dispatch-worker --bounce N; 4 = the escalation) is round N+1, so the number
+# in a bounce is the number to pass (#37). --round N names the round itself;
+# both together are refused (exit 2). A second call for the same --lane and
+# round is refused (exit 3; marker in
 # ${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-<lane>-r<round>), also
 # when two calls queued on the slot together (the marker is re-tested once
 # the lock is held, review M4). Tests stay orchestrator-only.
 set -u
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
-WORKER=0; LANE=""; ROUND=1
+WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --worker-check) WORKER=1; shift ;;
     --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
-    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; shift 2 ;;
+    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
+    --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     *) break ;;
   esac
 done
-[ "$#" -ge 1 ] || { echo "usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..." >&2; exit 2; }
+[ "$#" -ge 1 ] || { echo "usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ..." >&2; exit 2; }
 case " $* " in
   *nextest*) echo "build-slot: cargo-nextest is OPERATOR-ONLY (banned 2026-06-06, froze the machine); not running it" >&2; exit 2 ;;
 esac
 MARKER=""
 if [ "$WORKER" -eq 1 ]; then
   printf '%s' "$LANE" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "build-slot: --worker-check needs --lane <slug> (the lane todo slug)" >&2; exit 2; }
+  if [ "$HAS_BOUNCE" -eq 1 ]; then
+    [ "$HAS_ROUND" -eq 0 ] || { echo "build-slot: --bounce N already means round N+1; pass --bounce or --round, not both" >&2; exit 2; }
+    case "$BOUNCE" in [1-4]) ROUND=$((BOUNCE + 1)) ;; *) echo "build-slot: --bounce takes the bounce number, 1 to 4, got '$BOUNCE'" >&2; exit 2 ;; esac
+  fi
   case "$ROUND" in [1-9]|[1-9][0-9]) ;; *) echo "build-slot: --round takes a round number, got '$ROUND'" >&2; exit 2 ;; esac
   [ "$1" = cargo ] || { echo "build-slot: --worker-check runs cargo check or cargo clippy only, not '$1' (L7)" >&2; exit 2; }
   case "${2:-}" in

@@ -45,6 +45,28 @@ bs --worker-check --lane i55-x cargo clippy --all-targets -- -D warnings
 [ $RC -eq 3 ] && [ ! -s "$CARGO_LOG" ] && printf '%s' "$ERR" | grep -q 'already ran its one' && ok "second check, same lane and round: refused (exit 3), nothing ran" || bad "once" "rc=$RC err=$ERR"
 bs --worker-check --lane i55-x --round 2 cargo clippy --all-targets -- -D warnings
 [ $RC -eq 0 ] && grep -q '^cargo clippy' "$CARGO_LOG" && ok "a bounce round (--round 2) gets its own one check" || bad "round 2" "rc=$RC err=$ERR"
+# #37: --bounce N is dispatch-worker's N, so a first bounce is accepted after the original pass.
+bs --worker-check --lane i59-b cargo check --all-targets; r0=$RC
+bs --worker-check --lane i59-b --bounce 1 cargo check --all-targets
+[ $r0 -eq 0 ] && [ $RC -eq 0 ] && grep -q '^cargo check' "$CARGO_LOG" && [ -s "$BUILD_SLOT_MARKERS/skylence-build-worker-i59-b-r2" ] && ok "--bounce 1 after the original check: accepted, spends the round-2 marker" || bad "bounce 1" "r0=$r0 rc=$RC err=$ERR"
+bs --worker-check --lane i59-b --bounce 1 cargo check --all-targets
+[ $RC -eq 3 ] && [ ! -s "$CARGO_LOG" ] && ok "--bounce 1 a second time: refused (exit 3), nothing ran" || bad "bounce twice" "rc=$RC err=$ERR"
+bs --worker-check --lane i60-b --round 2 cargo check; r0=$RC
+bs --worker-check --lane i60-b --bounce 1 cargo check
+[ $r0 -eq 0 ] && [ $RC -eq 3 ] && [ ! -s "$CARGO_LOG" ] && ok "--bounce 1 after --round 2: the same marker, refused (exit 3)" || bad "bounce is round+1" "r0=$r0 rc=$RC err=$ERR"
+bs --worker-check --lane i61-b --bounce 4 cargo check
+[ $RC -eq 0 ] && [ -s "$BUILD_SLOT_MARKERS/skylence-build-worker-i61-b-r5" ] && ok "--bounce 4 (the escalation): accepted" || bad "bounce 4" "rc=$RC err=$ERR"
+for order in "--bounce 1 --round 2" "--round 2 --bounce 1"; do
+  # shellcheck disable=SC2086
+  bs --worker-check --lane i62-b $order cargo check
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && printf '%s' "$ERR" | grep -q -- '--bounce.*--round' && ok "$order: refused (exit 2)" || bad "$order" "rc=$RC err=$ERR"
+done
+for n in 0 5 x ""; do
+  bs --worker-check --lane i62-b --bounce "$n" cargo check
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && printf '%s' "$ERR" | grep -q -- '--bounce takes' && ok "--bounce '$n': refused (exit 2)" || bad "bounce '$n'" "rc=$RC err=$ERR"
+done
+bs --worker-check --lane i62-b --round "" cargo check
+[ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && ok "an empty --round is still refused, not read as round 1" || bad "empty round" "rc=$RC err=$ERR"
 for cmd in "cargo test" "cargo build" "cargo run" "cargo check --all-targets test" "make check"; do
   # shellcheck disable=SC2086
   bs --worker-check --lane i56-y $cmd
