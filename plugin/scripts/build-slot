@@ -57,7 +57,7 @@ announced=0
 # was chance: a CI job waited 35 min while callers that arrived 26 min after
 # it ran (measured 2026-12-23). Each caller drops a ticket named
 # <arrival epoch>.<pid> in $QUEUE and touches it on every poll; only the
-# caller whose ticket sorts first among the fresh ones tries the lock. A
+# caller whose ticket sorts first among the fresh ones takes the lock. A
 # ticket not touched for TICKET_TTL seconds belongs to a caller that is gone
 # and is skipped. The queue only orders callers: mutual exclusion is still the
 # mkdir lock and the O_EXCL pid file below, so a copy of this script without
@@ -67,11 +67,14 @@ QUEUE="${BUILD_SLOT_QUEUE:-$LOCK.queue}"
 TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
 TICKET=""
 mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
+CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
+# The claim (see claim) names its owner. Only the owner removes it or relies on
+# it: another caller may have judged it aged and removed it meanwhile.
+mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
+unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
+trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 t="$QUEUE/$(date +%s).$$"
-if ( set -C; : > "$t" ) 2>/dev/null; then
-  TICKET=$t
-  trap 'rm -f "$TICKET"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-fi
+( set -C; : > "$t" ) 2>/dev/null && TICKET=$t
 # 0 when no fresh ticket sorts before ours, or there is no queue.
 my_turn() {
   [ -n "$TICKET" ] || return 0
@@ -85,6 +88,51 @@ my_turn() {
   done
   return 0
 }
+# A caller reads, judges and moves the lock only while it owns the claim of its
+# user (#48): callers that are not first may reclaim too (see overdue), and two
+# of them must not act on the same dead pid (#23). The claim is an O_EXCL file
+# next to the lock. Its name holds the uid, so a claim left by a killed caller
+# can always be removed by the callers it stops; that happens after TICKET_TTL
+# seconds. This removal is not atomic with the age check and can hit a fresh
+# claim, or that of a suspended caller, so reclaim checks the owner once more.
+claim() {
+  # Parent dir not writable: no claim can be made, and no lock can be moved.
+  [ -w "$(dirname "$LOCK")" ] || return 0
+  ( set -C; echo $$ > "$CLAIM" ) 2>/dev/null && { CLAIMED=1; return 0; }
+  cmt=$(stat -c %Y "$CLAIM" 2>/dev/null || stat -f %m "$CLAIM" 2>/dev/null) || return 1
+  [ $(($(date +%s) - cmt)) -le "$TICKET_TTL" ] || rm -f "$CLAIM"
+  return 1
+}
+# Sets VERDICT for the current lock, whose pid file read $1: dead, stale or live.
+judge() {
+  VERDICT=live
+  # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
+  # live holder of another user (the CI runner) read as dead. A ps that does
+  # not see this shell either is broken and says nothing about the holder.
+  if [ -n "$1" ] && ! ps -p "$1" >/dev/null 2>&1 && ps -p $$ >/dev/null 2>&1; then VERDICT=dead; return 0; fi
+  # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
+  # filesystem report, so a BSD-first chain never fell back on Linux and the
+  # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
+  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || echo "$now")
+  # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
+  # between mkdir and the pid write, or a reclaimer moved the dir back empty.
+  # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
+  if [ -z "$1" ] && [ $((now - mt)) -gt "${BUILD_SLOT_PIDLESS_GRACE:-30}" ]; then VERDICT=dead; return 0; fi
+  [ $((now - mt)) -le "$STALE" ] || VERDICT=stale
+}
+# 0 when a queued caller sees the same dead or stale lock as on its previous
+# pass. The callers ahead had a full poll to clear it and did not, so they
+# cannot: it is the lock dir of another user in sticky /tmp (#48). This caller
+# may be the one that can. It reclaims out of turn, then waits its turn.
+SUSPECT=""
+overdue() {
+  opid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  was=$SUSPECT; SUSPECT=""
+  judge "$opid"
+  [ "$VERDICT" != live ] || return 1
+  SUSPECT="$VERDICT $opid"
+  [ "$SUSPECT" = "$was" ]
+}
 # Reclaim ONLY the lock instance that was judged dead or stale (#23). Between
 # reading a holder's pid and acting on it, that holder can release normally
 # and another waiter can take the slot with a fresh lock; a bare rm -rf then
@@ -96,14 +144,17 @@ my_turn() {
 # and pid file as before, so skyline_run's lock_path still interoperates.
 reclaim() {
   aside="$LOCK.reclaim.$$"
+  # Claim lost while this caller was slow: what it read may be outdated.
+  if [ -n "$CLAIMED" ] && ! mine; then sleep 1; return 0; fi
   if ! mv "$LOCK" "$aside" 2>/dev/null; then
     # Already gone: retry mkdir at once. Still there: it is not ours to move
     # (sticky /tmp, lock dir of another user), so wait like any other caller.
     # Without the sleep this loop spun: 10 waiters at ~14% CPU each, load 30,
     # while a build of another user held the slot (measured 2026-12-23).
     if [ -e "$LOCK" ]; then
-      [ "$announced" -eq 2 ] || echo "build-slot: cannot reclaim $LOCK (judged $1, pid ${2:-none}): it belongs to another user. It clears when a build-slot call of that user reclaims it, or by hand (sudo rm -rf $LOCK)." >&2
+      [ "$announced" -eq 2 ] || echo "build-slot: cannot reclaim $LOCK (judged $1, pid ${2:-none}): it belongs to another user. The next build-slot call of that user (1.10.16 or later) clears it within about 10 s, also while it is queued; or clear it by hand (sudo rm -rf $LOCK)." >&2
       announced=2
+      unclaim
       sleep 5
     fi
     return 0
@@ -133,39 +184,26 @@ while :; do
   if my_turn; then
     mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null && break
   else
-    # Not first: leave the lock alone. Only the first caller polls and reclaims,
-    # so queued callers never race each other over a dead lock (#23; the race
-    # ended two waiting builds with exit 4 on 2026-12-22 and 2026-12-23).
+    # Not first: leave the lock alone, unless it is dead and the callers ahead
+    # did not clear it. Queued callers used to race each other over a dead lock
+    # (#23; two waiting builds ended with exit 4 on 2026-12-22 and 2026-12-23);
+    # overdue and the claim keep them apart.
     [ "$queued" -eq 1 ] || echo "build-slot: queued behind earlier callers in $QUEUE" >&2
     queued=1
-    sleep 5
-    continue
+    overdue || { sleep 5; continue; }
   fi
+  claim || { sleep 1; continue; }   # another caller of this user is looking right now
   pid=$(cat "$LOCK/pid" 2>/dev/null || true)
   # Test hook (#23): widen the read->reclaim window so a suite can pin the
   # interleaving (tests/gate/build-slot-lock.test.sh). Unset: no pause.
   [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_READ:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_READ"
-  # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
-  # live holder of another user (the CI runner) read as dead.
-  if [ -n "${pid:-}" ] && ! ps -p "$pid" >/dev/null 2>&1; then
-    reclaim dead "$pid"   # owner died
+  judge "$pid"
+  if [ "$VERDICT" != live ]; then
+    reclaim "$VERDICT" "$pid"
+    unclaim
     continue
   fi
-  # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
-  # filesystem report, so a BSD-first chain never fell back on Linux and the
-  # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
-  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || echo "$now")
-  # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
-  # between mkdir and the pid write, or a reclaimer moved the dir back empty.
-  # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
-  if [ -z "${pid:-}" ] && [ $((now - mt)) -gt "${BUILD_SLOT_PIDLESS_GRACE:-30}" ]; then
-    reclaim dead ""
-    continue
-  fi
-  if [ $((now - mt)) -gt "$STALE" ]; then
-    reclaim stale "${pid:-}"   # stale beyond TTL
-    continue
-  fi
+  unclaim
   if [ "$announced" -eq 0 ]; then
     echo "build-slot: waiting for $LOCK (held by pid ${pid:-unknown})" >&2
     announced=1
