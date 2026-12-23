@@ -128,7 +128,19 @@ reclaim() {
 # from `mkdir` on the same path and both ran (measured 2026-11-30, 3 of 3
 # replays); the O_EXCL open is the kernel's
 # and lets exactly one through. A waiter that loses it waits like any other.
-while ! { my_turn && mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null; }; do
+queued=0
+while :; do
+  if my_turn; then
+    mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null && break
+  else
+    # Not first: leave the lock alone. Only the first caller polls and reclaims,
+    # so queued callers never race each other over a dead lock (#23; the race
+    # ended two waiting builds with exit 4 on 2026-12-22 and 2026-12-23).
+    [ "$queued" -eq 1 ] || echo "build-slot: queued behind earlier callers in $QUEUE" >&2
+    queued=1
+    sleep 5
+    continue
+  fi
   pid=$(cat "$LOCK/pid" 2>/dev/null || true)
   # Test hook (#23): widen the read->reclaim window so a suite can pin the
   # interleaving (tests/gate/build-slot-lock.test.sh). Unset: no pause.

@@ -336,6 +336,20 @@ if [ "$moves" -le 2 ] && [ $RC -eq 0 ] && [ "$(runs)" = 1 ] && { [ "$(id -u)" = 
 else
   bad "no spin" "moves=$moves rc=$RC runs=$(runs) err=$(cat "$TMP/b18.err")"
 fi
+# 19. Three callers arrive together at a lock whose holder died. Only the first
+#     in the queue reclaims it; all three run, one at a time, none exits 4.
+Q="$TMP/dead"; mkdir -p "$Q/lock"; : >"$Q/over.log"; : >"$Q/ran.log"
+sleep 0 & DP=$!; wait "$DP"; echo "$DP" >"$Q/lock/pid"
+JOB='mkdir "$Q/busy" 2>/dev/null || echo overlap >>"$Q/over.log"; echo ran >>"$Q/ran.log"; sleep 1; rmdir "$Q/busy"'
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19a.err" & D1=$!
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19b.err" & D2=$!
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19c.err" & D3=$!
+wait "$D1"; r1=$?; wait "$D2"; r2=$?; wait "$D3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(grep -c ran "$Q/ran.log")" = 3 ] && [ ! -s "$Q/over.log" ] && [ ! -e "$Q/lock" ] && ! ls -d "$Q/lock".reclaim.* >/dev/null 2>&1; then
+  ok "three callers at a dead lock: one reclaims, all run one at a time"
+else
+  bad "dead lock, three callers" "rc=$r1$r2$r3 ran=$(grep -c ran "$Q/ran.log") overlap=$(grep -c overlap "$Q/over.log") err=$(cat "$TMP/b19a.err" "$TMP/b19b.err" "$TMP/b19c.err")"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
