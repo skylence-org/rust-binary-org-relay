@@ -71,7 +71,7 @@ Nobody downstream patches a plan inline: not the orchestrator (its brief embeds 
 
 ## Issue format
 
-One issue per lane-sized task; an epic issue parents them when the feature spans lanes; darkfactory labels and Project fields apply (darkfactory-onboarding is the convention); lane names downstream derive as `i<issue-nr>-<slug>`.
+One issue per lane-sized task; a task too small for a lane of its own is still its own issue, and the orchestrator bundles it (BULK LANES); an epic issue parents them when the feature spans lanes; darkfactory labels and Project fields apply (darkfactory-onboarding is the convention); lane names downstream derive as `i<issue-nr>-<slug>`.
 
 ```markdown
 # <imperative title>
