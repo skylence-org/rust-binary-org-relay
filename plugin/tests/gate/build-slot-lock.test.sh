@@ -254,6 +254,102 @@ if [ "$back" = "$LIVE" ] && [ "$early" = 0 ] && [ $RC -eq 0 ] && [ "$(runs)" = 1
 else
   bad "put back" "back=$back live=$LIVE early=$early rc=$RC runs=$(runs) err=$(cat "$TMP/b12.err")"
 fi
+echo "--- build-slot arrival order, holders of another user -------------------"
+# 13. Three callers queue behind a holder two seconds apart. The holder
+#     releases between the second caller's poll and the third's, so without a
+#     queue the third (last to arrive, first to poll) runs first.
+Q="$TMP/fifo"; mkdir "$Q"; : >"$CARGO_LOG"
+mkdir "$Q/lock"; sleep 300 >/dev/null 2>&1 & FH=$!; PIDS="$PIDS $FH"; echo "$FH" >"$Q/lock/pid"
+BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check --w1 >/dev/null 2>&1 & W1=$!
+sleep 2
+BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check --w2 >/dev/null 2>&1 & W2=$!
+sleep 2
+BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check --w3 >/dev/null 2>&1 & W3=$!
+sleep 4
+rm -rf "$Q/lock"; kill "$FH" 2>/dev/null; wait "$FH" 2>/dev/null
+wait "$W1" "$W2" "$W3"
+order=$(sed -n 's/^cargo check --//p' "$CARGO_LOG" | tr '\n' ' ')
+if [ "$order" = "w1 w2 w3 " ] && [ -z "$(ls "$Q/lock.queue" 2>/dev/null)" ]; then
+  ok "three callers behind a holder run in arrival order and leave no ticket"
+else
+  bad "arrival order" "order=$order queue=$(ls "$Q/lock.queue" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# 14. A ticket nobody touches (its caller was killed) does not hold the queue.
+Q="$TMP/stale"; mkdir -p "$Q/lock.queue"; : >"$CARGO_LOG"
+: >"$Q/lock.queue/1000000000.1"; touch -t 200001010000 "$Q/lock.queue/1000000000.1"
+s=$SECONDS
+BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check >/dev/null 2>"$TMP/b14.err"; RC=$?
+if [ $RC -eq 0 ] && [ "$(runs)" = 1 ] && [ $((SECONDS - s)) -lt 4 ] && [ ! -e "$Q/lock.queue/1000000000.1" ]; then
+  ok "a stale ticket is skipped and removed, the caller runs at once"
+else
+  bad "stale ticket" "rc=$RC runs=$(runs) secs=$((SECONDS - s)) err=$(cat "$TMP/b14.err")"
+fi
+
+# 15. A fresh earlier ticket is waited for, until it goes stale.
+Q="$TMP/fresh"; mkdir -p "$Q/lock.queue"; : >"$CARGO_LOG"; : >"$Q/lock.queue/1000000000.1"
+BUILD_SLOT_TICKET_TTL=3 BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check >/dev/null 2>"$TMP/b15.err" & W=$!
+sleep 2; early=$(runs)
+wait "$W"; RC=$?
+if [ "$early" = 0 ] && [ $RC -eq 0 ] && [ "$(runs)" = 1 ]; then
+  ok "a caller waits behind a fresh earlier ticket and runs once that ticket is stale"
+else
+  bad "fresh ticket" "early=$early rc=$RC runs=$(runs) err=$(cat "$TMP/b15.err")"
+fi
+
+# 16. No writable queue dir: no ordering, the lock works as before.
+: >"$CARGO_LOG"
+BUILD_SLOT_QUEUE=/dev/null/queue BUILD_SLOT_LOCK="$TMP/noq" $BS_SH "$BS" cargo check >/dev/null 2>"$TMP/b16.err"; RC=$?
+if [ $RC -eq 0 ] && [ "$(runs)" = 1 ] && [ ! -e "$TMP/noq" ]; then
+  ok "without a queue dir the caller still takes and releases the slot"
+else
+  bad "no queue" "rc=$RC runs=$(runs) err=$(cat "$TMP/b16.err")"
+fi
+
+# 17. A holder this user may not signal is alive, not dead: pid 1 stands in for
+#     a build of another user (kill -0 on it fails with EPERM unless root).
+Q="$TMP/foreign"; mkdir -p "$Q/lock"; echo 1 >"$Q/lock/pid"; : >"$CARGO_LOG"
+BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" cargo check >/dev/null 2>"$TMP/b17.err" & W=$!
+sleep 2
+held=$(cat "$Q/lock/pid" 2>/dev/null); early=$(runs)
+rm -rf "$Q/lock"; wait "$W"; RC=$?
+if [ "$held" = 1 ] && [ "$early" = 0 ] && [ $RC -eq 0 ] && [ "$(runs)" = 1 ]; then
+  ok "a live holder of another user keeps the slot until it releases"
+else
+  bad "foreign holder" "held=$held early=$early rc=$RC runs=$(runs) err=$(cat "$TMP/b17.err")"
+fi
+
+# 18. A dead lock this user cannot move (sticky /tmp, lock dir of another user;
+#     a read-only parent dir stands in) is waited on, not spun on: mv is tried
+#     once per poll. As root the parent dir does not bind and the reclaim works.
+Q="$TMP/ro"; mkdir -p "$Q/d/lock"; : >"$CARGO_LOG"; : >"$Q/mv.log"
+sleep 0 & DP=$!; wait "$DP"; echo "$DP" >"$Q/d/lock/pid"
+printf '#!/bin/sh\necho mv >>"$MV_LOG"\nexec /bin/mv "$@"\n' >"$TMP/bin/mv"; chmod +x "$TMP/bin/mv"
+chmod 555 "$Q/d"
+MV_LOG="$Q/mv.log" BUILD_SLOT_QUEUE="$Q/queue" BUILD_SLOT_LOCK="$Q/d/lock" $BS_SH "$BS" cargo check >/dev/null 2>"$TMP/b18.err" & W=$!
+sleep 3
+moves=$(grep -c mv "$Q/mv.log")
+chmod 755 "$Q/d"; rm -rf "$Q/d/lock"; wait "$W"; RC=$?
+rm -f "$TMP/bin/mv"
+if [ "$moves" -le 2 ] && [ $RC -eq 0 ] && [ "$(runs)" = 1 ] && { [ "$(id -u)" = 0 ] || grep -q 'cannot reclaim' "$TMP/b18.err"; }; then
+  ok "a dead lock that cannot be moved is polled, not spun on, and says who can clear it"
+else
+  bad "no spin" "moves=$moves rc=$RC runs=$(runs) err=$(cat "$TMP/b18.err")"
+fi
+# 19. Three callers arrive together at a lock whose holder died. Only the first
+#     in the queue reclaims it; all three run, one at a time, none exits 4.
+Q="$TMP/dead"; mkdir -p "$Q/lock"; : >"$Q/over.log"; : >"$Q/ran.log"
+sleep 0 & DP=$!; wait "$DP"; echo "$DP" >"$Q/lock/pid"
+JOB='mkdir "$Q/busy" 2>/dev/null || echo overlap >>"$Q/over.log"; echo ran >>"$Q/ran.log"; sleep 1; rmdir "$Q/busy"'
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19a.err" & D1=$!
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19b.err" & D2=$!
+Q="$Q" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$JOB" >/dev/null 2>"$TMP/b19c.err" & D3=$!
+wait "$D1"; r1=$?; wait "$D2"; r2=$?; wait "$D3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(grep -c ran "$Q/ran.log")" = 3 ] && [ ! -s "$Q/over.log" ] && [ ! -e "$Q/lock" ] && ! ls -d "$Q/lock".reclaim.* >/dev/null 2>&1; then
+  ok "three callers at a dead lock: one reclaims, all run one at a time"
+else
+  bad "dead lock, three callers" "rc=$r1$r2$r3 ran=$(grep -c ran "$Q/ran.log") overlap=$(grep -c overlap "$Q/over.log") err=$(cat "$TMP/b19a.err" "$TMP/b19b.err" "$TMP/b19c.err")"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
