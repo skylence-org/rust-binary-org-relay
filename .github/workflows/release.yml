@@ -29,12 +29,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: org-relay-linux-x64, musl: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: org-relay-linux-arm64, musl: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: org-relay-windows-x64.exe, exe: .exe }
-    # Temporary (2026-12-22): GitHub had no macOS runner free and cancelled the
-    # macOS builds of v1.10.12, so a tag builds them on our MacBook. Bring an
-    # ephemeral runner with the org-relay-release label online for the release
-    # only: this repo is public, and an idle self-hosted runner could run code
-    # from a fork's PR. PR builds stay on GitHub's runners.
-    runs-on: ${{ github.event_name == 'push' && startsWith(matrix.os, 'macos') && fromJSON('["self-hosted", "macOS", "ARM64", "org-relay-release"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
