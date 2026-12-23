@@ -68,7 +68,11 @@ TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
 TICKET=""
 mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
 CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
-trap '[ -z "$TICKET" ] || rm -f "$TICKET"; [ -z "$CLAIMED" ] || rm -f "$CLAIM"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+# The claim (see claim) names its owner. Only the owner removes it or relies on
+# it: another caller may have judged it aged and removed it meanwhile.
+mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
+unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
+trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 t="$QUEUE/$(date +%s).$$"
 ( set -C; : > "$t" ) 2>/dev/null && TICKET=$t
 # 0 when no fresh ticket sorts before ours, or there is no queue.
@@ -84,26 +88,28 @@ my_turn() {
   done
   return 0
 }
-# One caller per user at a time reads, judges and moves the lock (#48): callers
-# that are not first may reclaim too (see overdue), and two of them must not
-# act on the same dead pid (#23). The claim is an O_EXCL file next to the lock.
-# Its name holds the uid, so a claim left by a killed caller can always be
-# removed by the callers it stops; that happens after TICKET_TTL seconds.
+# A caller reads, judges and moves the lock only while it owns the claim of its
+# user (#48): callers that are not first may reclaim too (see overdue), and two
+# of them must not act on the same dead pid (#23). The claim is an O_EXCL file
+# next to the lock. Its name holds the uid, so a claim left by a killed caller
+# can always be removed by the callers it stops; that happens after TICKET_TTL
+# seconds. This removal is not atomic with the age check and can hit a fresh
+# claim, or that of a suspended caller, so reclaim checks the owner once more.
 claim() {
   # Parent dir not writable: no claim can be made, and no lock can be moved.
   [ -w "$(dirname "$LOCK")" ] || return 0
-  ( set -C; : > "$CLAIM" ) 2>/dev/null && { CLAIMED=1; return 0; }
+  ( set -C; echo $$ > "$CLAIM" ) 2>/dev/null && { CLAIMED=1; return 0; }
   cmt=$(stat -c %Y "$CLAIM" 2>/dev/null || stat -f %m "$CLAIM" 2>/dev/null) || return 1
   [ $(($(date +%s) - cmt)) -le "$TICKET_TTL" ] || rm -f "$CLAIM"
   return 1
 }
-unclaim() { [ -z "$CLAIMED" ] || rm -f "$CLAIM"; CLAIMED=""; }
 # Sets VERDICT for the current lock, whose pid file read $1: dead, stale or live.
 judge() {
   VERDICT=live
   # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
-  # live holder of another user (the CI runner) read as dead.
-  if [ -n "$1" ] && ! ps -p "$1" >/dev/null 2>&1; then VERDICT=dead; return 0; fi
+  # live holder of another user (the CI runner) read as dead. A ps that does
+  # not see this shell either is broken and says nothing about the holder.
+  if [ -n "$1" ] && ! ps -p "$1" >/dev/null 2>&1 && ps -p $$ >/dev/null 2>&1; then VERDICT=dead; return 0; fi
   # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
   # filesystem report, so a BSD-first chain never fell back on Linux and the
   # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
@@ -138,6 +144,8 @@ overdue() {
 # and pid file as before, so skyline_run's lock_path still interoperates.
 reclaim() {
   aside="$LOCK.reclaim.$$"
+  # Claim lost while this caller was slow: what it read may be outdated.
+  if [ -n "$CLAIMED" ] && ! mine; then sleep 1; return 0; fi
   if ! mv "$LOCK" "$aside" 2>/dev/null; then
     # Already gone: retry mkdir at once. Still there: it is not ours to move
     # (sticky /tmp, lock dir of another user), so wait like any other caller.

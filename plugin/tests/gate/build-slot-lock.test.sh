@@ -359,7 +359,7 @@ printf '#!/bin/sh\necho "$PPID" >>"$Q/okmv.log"\nexec /bin/mv "$@"\n' >"$TMP/okm
 printf '#!/bin/sh\necho "$PPID" >>"$Q/pass.log"\nexec %s "$@"\n' "$(command -v touch)" >"$TMP/count/touch"
 chmod +x "$TMP/nomv/mv" "$TMP/okmv/mv" "$TMP/count/touch"
 BLOCKED="$TMP/nomv:$TMP/count:$PATH"; ABLE="$TMP/okmv:$TMP/count:$PATH"
-NOTE='mkdir "$Q/busy" 2>/dev/null || echo overlap >>"$Q/over.log"; echo "$ME" >>"$Q/ran.log"; sleep 1; rmdir "$Q/busy"'
+NOTE='mkdir "$Q/busy" 2>/dev/null || echo overlap >>"$Q/over.log"; echo "$ME" >>"$Q/ran.log"; sleep "${HOLD:-1}"; rmdir "$Q/busy"'
 # A lock whose holder is dead (or $2), in its own dir $Q.
 scene() {
   Q="$TMP/$1"; mkdir -p "$Q/lock"
@@ -467,6 +467,73 @@ if [ "$(cat "$Q/okmv.log")" = "$P1" ] && [ "$r1$r2" = 00 ] && [ "$(ran)" = "slow
   ok "two callers that can clear a dead lock never both move it (#23, #48)"
 else
   bad "slow reclaimer" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 rc=$r1$r2 ran=$(ran) left=$(left)"
+fi
+
+# 26. A caller was killed holding the claim. "late" judges that claim aged, but
+#     its rm lands only after "held" removed the claim, took a fresh one and
+#     read the dead pid. "late" then clears the lock and builds. "held" lost
+#     its claim, so it must not move the live lock of "late" aside: "third"
+#     would take the slot and two builds would run.
+scene ageout
+mkdir -p "$TMP/slowrm"
+printf '#!/bin/sh\ncase "$*" in *.claim.*) mkdir "$Q/rmonce" 2>/dev/null && sleep 8 ;; esac\nexec /bin/rm "$@"\n' >"$TMP/slowrm/rm"
+chmod +x "$TMP/slowrm/rm"
+# "held" stops for 6 s, once, after it took the fresh claim and read the pid.
+mkdir -p "$TMP/slowps"
+printf '#!/bin/sh\n[ -n "$(find "$Q"/lock.claim.* -mtime -1 2>/dev/null)" ] && mkdir "$Q/psonce" 2>/dev/null && sleep 6\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/slowps/ps"
+chmod +x "$TMP/slowps/ps"
+: >"$Q/lock.claim.$(id -u)"; touch -t 200001010000 "$Q/lock.claim.$(id -u)"
+export HOLD=14
+call late "$TMP/slowrm:$ABLE"; P1=$CPID
+unset HOLD
+export BUILD_SLOT_TEST_PAUSE_AFTER_MOVE=7
+call held "$TMP/slowps:$ABLE"; P2=$CPID
+unset BUILD_SLOT_TEST_PAUSE_AFTER_MOVE
+sleep 2
+call third "$ABLE"; P3=$CPID
+cleared 25; c=$?
+[ $c -eq 0 ] || rm -rf "$Q/lock"
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$(cat "$Q/okmv.log")" = "$P1" ] && [ "$c$r1$r2$r3" = 0000 ] && [ -d "$Q/psonce" ] && [ "$(sort "$Q/ran.log" | tr '\n' ' ')" = "held late third " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "a caller whose claim was removed does not move the lock: no two builds at once (#48)"
+else
+  bad "claim removed under its holder" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
+fi
+
+# 27. A ps that fails to run says nothing about the holder: callers keep off a
+#     live lock. Once that holder is dead, a caller with a working ps clears it.
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene nops "$LIVE"
+mkdir -p "$TMP/nops"; printf '#!/bin/sh\nexit 1\n' >"$TMP/nops/ps"; chmod +x "$TMP/nops/ps"
+call x1 "$TMP/nops:$ABLE"; P1=$CPID; call x2 "$TMP/nops:$ABLE"; P2=$CPID
+sleep 6
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+call y "$ABLE"; P3=$CPID
+cleared 18; c=$?
+[ $c -eq 0 ] || rm -rf "$Q/lock"
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$c$r1$r2$r3" = 0000 ] && [ "$(cat "$Q/okmv.log")" = "$P3" ] && [ "$(ran)" = "x1 x2 y " ] && [ ! -s "$Q/over.log" ]; then
+  ok "a ps that fails does not make a live holder dead; a working ps still clears a dead lock (#48)"
+else
+  bad "failing ps" "held=$held want=$LIVE moves=$moves early=$early cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log")"
+fi
+
+# 28. A caller that lost its claim to another one neither moves the lock nor
+#     removes the claim that is there now. Once that claim is gone it goes on.
+scene lost
+export BUILD_SLOT_TEST_PAUSE_AFTER_READ=2
+call slow "$ABLE"; P1=$CPID
+unset BUILD_SLOT_TEST_PAUSE_AFTER_READ
+rm -f "$Q/lock.claim.$(id -u)"; echo 1 >"$Q/lock.claim.$(id -u)"
+sleep 2.5
+kept=$(cat "$Q/lock.claim.$(id -u)" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+rm -f "$Q/lock.claim.$(id -u)"
+wait "$P1"; r1=$?
+if [ "$kept" = 1 ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$r1" = 0 ] && [ "$(ran)" = "slow " ] && [ -z "$(left)" ]; then
+  ok "a caller that lost its claim leaves the lock and the new claim alone, then goes on (#48)"
+else
+  bad "lost claim" "kept=$kept moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left)"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
