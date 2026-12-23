@@ -3,6 +3,7 @@
 # Usage: build-slot cargo clippy --all-targets -- -D warnings
 #        build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ...
 # mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
+# Callers get the slot in arrival order (the ticket queue below).
 #
 # --worker-check (L7 amendment PROPOSAL, 0.1.11; dropped by reverting its
 # commits, command in the README): the ONE compile-only check a lane worker may run on its own crate
@@ -19,15 +20,17 @@ set -u
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
 WORKER=0; LANE=""; ROUND=1
+USAGE="usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --worker-check) WORKER=1; shift ;;
     --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; shift 2 ;;
+    -h|--help) echo "$USAGE"; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
 done
-[ "$#" -ge 1 ] || { echo "usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..." >&2; exit 2; }
+[ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
 case " $* " in
   *nextest*) echo "build-slot: cargo-nextest is OPERATOR-ONLY (banned 2026-06-06, froze the machine); not running it" >&2; exit 2 ;;
 esac
@@ -50,6 +53,38 @@ if [ "$WORKER" -eq 1 ]; then
   fi
 fi
 announced=0
+# Arrival order. Waiters used to race for the slot every 5 s, so who ran next
+# was chance: a CI job waited 35 min while callers that arrived 26 min after
+# it ran (measured 2026-12-23). Each caller drops a ticket named
+# <arrival epoch>.<pid> in $QUEUE and touches it on every poll; only the
+# caller whose ticket sorts first among the fresh ones tries the lock. A
+# ticket not touched for TICKET_TTL seconds belongs to a caller that is gone
+# and is skipped. The queue only orders callers: mutual exclusion is still the
+# mkdir lock and the O_EXCL pid file below, so a copy of this script without
+# the queue, or skyline_run's lock_path, still interoperates and just does not
+# wait its turn. No writable queue dir: no ordering, as before.
+QUEUE="${BUILD_SLOT_QUEUE:-$LOCK.queue}"
+TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
+TICKET=""
+mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
+t="$QUEUE/$(date +%s).$$"
+if ( set -C; : > "$t" ) 2>/dev/null; then
+  TICKET=$t
+  trap 'rm -f "$TICKET"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+fi
+# 0 when no fresh ticket sorts before ours, or there is no queue.
+my_turn() {
+  [ -n "$TICKET" ] || return 0
+  touch "$TICKET" 2>/dev/null || return 0   # queue dir gone: no ordering
+  qnow=$(date +%s)
+  for q in $(LC_ALL=C ls "$QUEUE" 2>/dev/null); do
+    [ "$QUEUE/$q" = "$TICKET" ] && return 0
+    qmt=$(stat -c %Y "$QUEUE/$q" 2>/dev/null || stat -f %m "$QUEUE/$q" 2>/dev/null) || continue
+    [ $((qnow - qmt)) -le "$TICKET_TTL" ] && return 1
+    rm -f "$QUEUE/$q" 2>/dev/null   # stale; a ticket of another user stays (sticky dir) and is skipped
+  done
+  return 0
+}
 # Reclaim ONLY the lock instance that was judged dead or stale (#23). Between
 # reading a holder's pid and acting on it, that holder can release normally
 # and another waiter can take the slot with a fresh lock; a bare rm -rf then
@@ -61,7 +96,18 @@ announced=0
 # and pid file as before, so skyline_run's lock_path still interoperates.
 reclaim() {
   aside="$LOCK.reclaim.$$"
-  mv "$LOCK" "$aside" 2>/dev/null || return 0   # already gone: retry mkdir
+  if ! mv "$LOCK" "$aside" 2>/dev/null; then
+    # Already gone: retry mkdir at once. Still there: it is not ours to move
+    # (sticky /tmp, lock dir of another user), so wait like any other caller.
+    # Without the sleep this loop spun: 10 waiters at ~14% CPU each, load 30,
+    # while a build of another user held the slot (measured 2026-12-23).
+    if [ -e "$LOCK" ]; then
+      [ "$announced" -eq 2 ] || echo "build-slot: cannot reclaim $LOCK (judged $1, pid ${2:-none}): it belongs to another user. It clears when a build-slot call of that user reclaims it, or by hand (sudo rm -rf $LOCK)." >&2
+      announced=2
+      sleep 5
+    fi
+    return 0
+  fi
   [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_MOVE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_MOVE"
   apid=$(cat "$aside/pid" 2>/dev/null || true)
   if [ "$apid" = "$2" ]; then
@@ -82,12 +128,14 @@ reclaim() {
 # from `mkdir` on the same path and both ran (measured 2026-11-30, 3 of 3
 # replays); the O_EXCL open is the kernel's
 # and lets exactly one through. A waiter that loses it waits like any other.
-while ! { mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null; }; do
+while ! { my_turn && mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null; }; do
   pid=$(cat "$LOCK/pid" 2>/dev/null || true)
   # Test hook (#23): widen the read->reclaim window so a suite can pin the
   # interleaving (tests/gate/build-slot-lock.test.sh). Unset: no pause.
   [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_READ:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_READ"
-  if [ -n "${pid:-}" ] && ! kill -0 "$pid" 2>/dev/null; then
+  # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
+  # live holder of another user (the CI runner) read as dead.
+  if [ -n "${pid:-}" ] && ! ps -p "$pid" >/dev/null 2>&1; then
     reclaim dead "$pid"   # owner died
     continue
   fi
@@ -112,6 +160,7 @@ while ! { mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/
   fi
   sleep 5
 done
+[ -z "$TICKET" ] || rm -f "$TICKET"   # holding the slot: the next ticket is first now
 echo $$ > "$LOCK/pid" 2>/dev/null
 # Test hook (#26): widen the window between the pid write and the guard below.
 [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE"
