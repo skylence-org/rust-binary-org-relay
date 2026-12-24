@@ -10,7 +10,7 @@
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
 #   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
-#   dispatch-worker --resume SLUG [--name NAME] [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
+#   dispatch-worker --resume SLUG [--name NAME] [--session UUID] [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
 #   --relaunch carries only what is passed again: the old lane's other agent
 #   args (--effort, --advisor, ...) and its waker registration are dropped
 #   unless repeated on the relaunch.
@@ -234,7 +234,12 @@
 # It comes back only when the todo leaves one candidate: with sessions of more than
 # one agent on it (a worker and its reviewer) --name NAME has to say which one. The
 # owner of the todo stays who it is; only a todo without an owner gets the agent
-# that comes back, and never a reviewer.
+# that comes back, and never a reviewer. A comment line after that session that
+# starts with `session:` or holds PARKED-SESSION and cannot be read (no id, no
+# name=, in the middle of a line) may name a newer one: refused, the line quoted.
+# --session UUID says which session it is, with --name when no line has a name for
+# it; that id has to be in the comments or its transcript has to start with this
+# todo's pointer.
 # It files [RESUMED: <pane>] and sets state live. Default prompt: read the
 # comments since you were parked, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
@@ -415,8 +420,10 @@ sess_set() {
   fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
   rm -f "$SESS.lock"
 }
-# The sessions a todo names in its comments, in order, one per line: kind
-# (session or parked), uuid, name, cwd. An id whose start failed is left out.
+# The sessions a todo names in its comments, in order, one per line: kind, uuid,
+# name, cwd, the line itself. Kind is session or parked, or bad for a line that
+# starts with `session:` or holds PARKED-SESSION and is neither: its id, name and
+# cwd are what can be found in it. An id whose start failed is left out.
 todo_sessions() {
   ts_failed=""
   [ ! -f "$SESS" ] || ts_failed=$(awk -F'\t' '$7 == "failed" { printf " %s ", $3 }' "$SESS")
@@ -424,15 +431,18 @@ todo_sessions() {
     { line[NR] = $0; if ($0 == "## Comments") start = NR }
     END {
       for (i = start + 1; start && i <= NR; i++) {
-        l = line[i]
-        if (l ~ /^session: [0-9a-fA-F-]+( |$)/) { kind = "session"; sub(/^session: /, "", l) }
-        else if (l ~ /^\[PARKED-SESSION: uuid=[0-9a-fA-F-]+ .*\]/) { kind = "parked"; sub(/^\[PARKED-SESSION: uuid=/, "", l); sub(/\].*/, "", l) }
-        else continue
-        id = l; sub(/ .*/, "", id)
-        if (index(failed, " " id " ")) continue
-        name = ""; if (match(l, / name=[^ ]+/)) name = substr(l, RSTART + 6, RLENGTH - 6)
+        l = line[i]; gsub(/\t/, " ", l); all = l; kind = "bad"
+        if (l !~ /^session:/ && l !~ /PARKED-SESSION/) continue
+        id = ""; if (match(l, /[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+/) && RLENGTH == 36) id = substr(l, RSTART, RLENGTH)
+        name = ""; if (match(l, / name=[^] ]+/)) name = substr(l, RSTART + 6, RLENGTH - 6)
+        if (id != "" && name != "") {
+          if (index(l, "session: " id " ") == 1) kind = "session"
+          else if (index(l, "[PARKED-SESSION: uuid=" id " ") == 1 && l ~ /\]/) { kind = "parked"; sub(/\].*/, "", l) }
+        }
+        if (kind == "bad") { sub(/^.*PARKED-SESSION/, "", l); sub(/\].*/, "", l) }
+        else if (index(failed, " " id " ")) continue
         cwd = ""; if (match(l, / cwd=/)) cwd = substr(l, RSTART + 5)
-        printf "%s\t%s\t%s\t%s\n", kind, id, name, cwd
+        printf "%s\t%s\t%s\t%s\t%s\n", kind, id, name, cwd, all
       }
     }'
 }
@@ -521,7 +531,7 @@ refuse_resume() {
   exit 2
 }
 if [ -n "$RESUME" ]; then
-  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$SESSION_ARG" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model, effort and session are the lane's own; drop those flags"
+  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model and effort are the lane's own; drop those flags"
   { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
   TODO=$RESUME
   st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
@@ -531,16 +541,32 @@ if [ -n "$RESUME" ]; then
   esac
   rows=$(todo_sessions)
   # The agents these sessions are of, each with its last one: "NAME (id, state), ...".
-  agents=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" { if (!($3 in id)) order[++n] = $3; id[$3] = $2 } END { for (i = 1; i <= n; i++) print order[i], id[order[i]] }' \
+  agents=$(printf '%s\n' "$rows" | awk -F'\t' '$1 != "bad" && $3 != "" { if (!($3 in id)) order[++n] = $3; id[$3] = $2 } END { for (i = 1; i <= n; i++) print order[i], id[order[i]] }' \
     | { sep=""; while read -r who id; do state=$(sess_get "$id" 7); printf '%s%s (%s, %s)' "$sep" "$who" "$id" "${state:-state not known}"; sep=", "; done; })
-  if [ -z "$NAME" ]; then
-    case "$agents" in *"), "*) refuse_resume "its comments name sessions of more than one agent: $agents. Say which one comes back with --name NAME" ;; esac
+  if [ -n "$SESSION_ARG" ]; then
+    # The operator says which session. Whose it is: the line with its id, else
+    # sessions.tsv, else --name, else the one name the todo has.
+    is_uuid "$SESSION_ARG" || refuse_resume "--session $SESSION_ARG is no uuid"
+    SESSION=$SESSION_ARG
+    last=$(printf '%s\n' "$rows" | awk -F'\t' -v u="$SESSION" '$2 == u && ($3 != "" || l == "") { l = $0 } END { print l }')
+    was=$(printf '%s\n' "$last" | cut -f3); [ -n "$was" ] || was=$(sess_get "$SESSION" 2)
+    { [ -z "$NAME" ] || [ -z "$was" ] || [ "$NAME" = "$was" ]; } || refuse_resume "session $SESSION is of $was, not of $NAME"
+    NAME=${NAME:-$was}
+    [ -n "$NAME" ] || NAME=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" && $3 != n { n = $3; c++ } END { if (c == 1) print n }')
+    [ -n "$NAME" ] || refuse_resume "nothing on the todo says whose session $SESSION is; add --name NAME"
+    CWD=$(printf '%s\n' "$last" | cut -f4)
+  else
+    if [ -z "$NAME" ]; then
+      case "$agents" in *"), "*) refuse_resume "its comments name sessions of more than one agent: $agents. Say which one comes back with --name NAME" ;; esac
+    fi
+    # A line that cannot be read, after the last session of this agent.
+    bad=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$1 == "bad" { b = $5; next } n == "" || $3 == n { b = "" } END { print b }')
+    [ -z "$bad" ] || refuse_resume "its comments have a later session note that cannot be read: '$bad'. If you know the session, name it with --session UUID (and --name NAME when the todo does not say whose it is)"
+    last=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" 'n == "" || $3 == n { l = $0 } END { print l }')
+    [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents"
+    SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
+    { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
   fi
-  last=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" 'n == "" || $3 == n { l = $0 } END { print l }')
-  [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents"
-  SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
-  { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
-  [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
   transcript=""
   for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$SESSION".jsonl; do [ ! -f "$f" ] || transcript=$f; done
   [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
@@ -548,6 +574,11 @@ if [ -n "$RESUME" ]; then
   # missing there (a custom --prompt) is no proof against it.
   whose=$(grep -m1 -oE '(you own|REPLACER for) todo [A-Za-z0-9._-]*' "$transcript" | head -1 | sed 's/.* todo //; s/[.]*$//') || whose=""
   { [ -z "$whose" ] || [ "$whose" = "$TODO" ]; } || refuse_resume "session $SESSION belongs to todo $whose (first pointer in its transcript)"
+  { [ -n "$whose" ] || "$BOARD" get "$TODO" 2>/dev/null | sed '1,/^## Comments$/d' | grep -qF "$SESSION"; } || refuse_resume "nothing ties session $SESSION to this todo: its transcript has no pointer, and no comment names it"
+  # A note without a cwd: the transcript has the one the session was started in.
+  [ -n "$CWD" ] || CWD=$(grep -m1 -oE '"cwd":"[^"]*"' "$transcript" | head -1 | sed 's/^"cwd":"//; s/"$//') || CWD=""
+  [ -n "$CWD" ] || CWD=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$3 == n && $4 != "" { c = $4 } END { print c }')
+  [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
   EXTRA_ARGS=$(sess_get "$SESSION" 8)
   if [ -z "$EXTRA_ARGS" ]; then
     # Started before sessions.tsv: the transcript has the last model and effort.

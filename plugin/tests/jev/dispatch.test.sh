@@ -1256,6 +1256,29 @@ HERDR_STUB_AGENTS=$(lst agents "$(ag null w1:p5 working "")") dw --resume lane-t
 HERDR_STUB_PANES='not json' dw --resume lane-t; not_back "Q2 pane list is no JSON: refused" "pane list could not be read"
 HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t: lane-t")" "$(pn w1:p6 "zz: my-lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p6 working "$UX")") dw --resume lane-t
 [ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q2 an empty pane of the lane and an agent on another todo: resumed" || bad "Q2 control" "rc=$RC err=$ERR"
+# Q3: a later note that cannot be read. IB is the session it is about.
+for how in empty middle; do
+  if [ $how = empty ]; then IB=dddddddd-4444-4444-8444-444444444444; else IB=eeeeeeee-5555-4555-8555-555555555555; fi
+  lane "note-$how"; HERDR_STUB_AGENTS=$AL dw --park "$T"
+  if [ $how = empty ]; then note="session:  name=$T (replacer, bounce 1)"; else note="[ORCH] received. [PARKED-SESSION: uuid=$IB cwd=$RLANE] pane closed"; fi
+  bd comment "$T" "$note"; BEFORE=$(now_is)
+  dw --resume "$T"; not_back "Q3 $how: refused, the line quoted" "cannot be read: '$note'"
+  transcript $IB lane-x; dw --resume "$T" --session $IB; not_back "Q3 $how: --session of another todo: refused" "belongs to todo lane-x"
+  transcript $IB "$T"; dw --resume "$T" --session $IB
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start $T .* --resume $IB " && ok "Q3 $how: --session $IB brings that one back" || bad "Q3 $how --session" "rc=$RC err=$ERR start=$(start1)"
+  bd comment "$T" "session: $I name=$T cwd=$RLANE"; dw --resume "$T"
+  [ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q3 $how: a readable line after it counts again" || bad "Q3 $how later" "rc=$RC err=$ERR"
+done
+IB=ffffffff-6666-4666-8666-666666666666; UZ=99999999-7777-4777-8777-777777777777
+T=note-only; bd create $T --title t --body-file "$TMP/brief.md"; bd set-status $T in_progress; transcript $IB $T
+bd comment $T "[PARKED-SESSION: uuid=$IB cwd=$RLANE] by hand"; BEFORE=$(now_is)
+dw --resume $T; not_back "Q3 only a note without a name: refused as unreadable" "cannot be read"
+printf '%s' "$ERR" | grep -q 'name no session' && bad "Q3 only: wording" "err=$ERR" || ok "Q3 only a note without a name: not called a todo without a session"
+dw --resume $T --session nonsense; not_back "Q3 --session that is no uuid: refused" "is no uuid"
+dw --resume $T --session $IB; not_back "Q3 --session, and nothing gives the name: refused" "add --name"
+printf '{"text":"hello"}\n' >"$TR/$UZ.jsonl"; dw --resume $T --session $UZ --name lane-u; not_back "Q3 --session that neither the todo nor a pointer ties to it: refused" "nothing ties session $UZ"
+dw --resume $T --session $IB --name lane-u
+[ $RC -eq 0 ] && start1 | grep -q "^agent start lane-u .* --resume $IB " && ok "Q3 --session with --name: back" || bad "Q3 --session --name" "rc=$RC err=$ERR start=$(start1)"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
