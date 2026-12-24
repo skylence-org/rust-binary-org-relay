@@ -78,7 +78,7 @@ while [ "$#" -gt 0 ]; do
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
     --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
-    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched."; exit 0 ;;   # it used to queue for the slot as a command
+    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched; a ps without -o never gives a verdict."; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
 done
