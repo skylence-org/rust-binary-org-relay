@@ -8,6 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,6 +21,13 @@ const GOOD: &str = r#"{"port":$PORT,"host":"relay.example.test","devices":{
     "phone":"phone-0123456789abcdef0123456789abcdef"}}"#;
 const ONLY_PHONE: &str = r#"{"port":$PORT,"host":"relay.example.test","devices":{
     "phone":"phone-0123456789abcdef0123456789abcdef"}}"#;
+const NEW_LAPTOP: &str = "newer-0123456789abcdef0123456789abcdef";
+const NEW_TOKEN: &str = r#"{"port":$PORT,"host":"relay.example.test","devices":{
+    "laptop":"newer-0123456789abcdef0123456789abcdef",
+    "phone":"phone-0123456789abcdef0123456789abcdef"}}"#;
+/// For the tests that hold many sockets: one at a time, because a shell on
+/// macOS gives this process 256 files too.
+static MANY_SOCKETS: Mutex<()> = Mutex::new(());
 const ROUTES: &[(&str, &str)] = &[
     ("POST", "/mcp"),
     ("GET", "/mcp"),
@@ -37,6 +45,8 @@ const DEVICE_TOOLS: &[&str] = &[
     "relay_send",
     "relay_status",
 ];
+
+const BIN: &str = env!("CARGO_BIN_EXE_org-relay");
 
 struct Relay {
     child: Option<Child>,
@@ -70,6 +80,10 @@ impl Relay {
     }
 
     fn start_with(config: Option<&str>, before: impl FnOnce(&Relay)) -> Relay {
+        Relay::launch(config, before, Command::new(BIN))
+    }
+
+    fn launch(config: Option<&str>, before: impl FnOnce(&Relay), mut daemon: Command) -> Relay {
         let (local, remote) = (free_port(), free_port());
         let dir =
             std::env::temp_dir().join(format!("org-relay-i52-{}-{local}", std::process::id()));
@@ -84,7 +98,7 @@ impl Relay {
             relay.configure(text);
         }
         before(&relay);
-        let child = Command::new(env!("CARGO_BIN_EXE_org-relay"))
+        let child = daemon
             .env("ORG_RELAY_PORT", local.to_string())
             .env("ORG_RELAY_DB", relay.dir.join("relay.db"))
             .env("ORG_RELAY_NUDGE", "0")
@@ -175,6 +189,51 @@ fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &st
             .unwrap_or(0),
         head: head.to_ascii_lowercase(),
         body: body.to_string(),
+    }
+}
+
+/// Send a request and read the head of the answer only; the rest stays open.
+fn begin(port: u16, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, TcpStream) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut request = format!("{method} {path} HTTP/1.0\r\n");
+    for (name, value) in headers {
+        request += &format!("{name}: {value}\r\n");
+    }
+    stream
+        .write_all(format!("{request}\r\n").as_bytes())
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
+    (status.unwrap_or(0), stream)
+}
+
+/// Whether the other side ends this stream within the time.
+fn ends(stream: &mut TcpStream, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    let mut some = [0; 1024];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let left = left.max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(left)).unwrap();
+        if matches!(stream.read(&mut some), Ok(0)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -307,6 +366,28 @@ impl<'a> Client<'a> {
             true => result.clone(),
             false => result["structuredContent"].clone(),
         })
+    }
+
+    /// The standing stream of the session.
+    fn stream(&self) -> (u16, TcpStream) {
+        let bearer = format!("Bearer {}", self.token.unwrap());
+        let headers = [
+            ("Host", HOST),
+            ("Accept", "text/event-stream"),
+            ("Authorization", &bearer),
+            ("Mcp-Session-Id", self.session.as_deref().unwrap()),
+        ];
+        begin(self.port(), "GET", "/mcp", &headers)
+    }
+
+    /// POST /send, as a script does it.
+    fn post_send(&self, message: Value) -> (u16, String) {
+        let answer = self.http("POST", "/send", &[], &message.to_string());
+        (answer.status, answer.body)
+    }
+
+    fn health(&self) -> u16 {
+        self.http("GET", "/health", &[], "").status
     }
 
     fn send(&self, sender: &str, to: &str, body: &str) -> Result<Value, String> {
@@ -796,4 +877,286 @@ fn a_task_of_another_device_does_not_exist() {
         let consumed = laptop.call("relay_consume", json!({"agent": "orch-foo", "ids": ids}));
         assert_eq!(consumed.unwrap()["consumed"], 1);
     }
+}
+
+#[test]
+fn one_device_has_48_responses_open_and_the_others_do_not_notice() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let streams: Vec<(u16, TcpStream)> = (0..60).map(|_| laptop.stream()).collect();
+    let count = |status| streams.iter().filter(|(s, _)| *s == status).count();
+    assert_eq!((count(200), count(503)), (48, 12));
+    assert_eq!(laptop.health(), 503);
+    assert_eq!(relay.device(PHONE).health(), 200);
+    relay.on_mac().send("orch-mac", "orch-foo", "one").unwrap();
+    // A place comes back when its response ends.
+    drop(streams);
+    until("the laptop is let in again", || laptop.health() == 200);
+}
+
+/// The daemon gets so few files that 120 connections would use them up.
+#[test]
+#[cfg(unix)]
+fn connections_without_a_token_leave_the_local_port_working() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut daemon = Command::new("sh");
+    daemon.args(["-c", "ulimit -n 128; exec \"$0\"", BIN]);
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    let strangers: Vec<TcpStream> = (0..120)
+        .map(|_| {
+            let mut stream = TcpStream::connect(("127.0.0.1", relay.remote)).unwrap();
+            stream.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..5 {
+        relay.on_mac().send("orch-mac", "orch-foo", "one").unwrap();
+    }
+    drop(strangers);
+    until("the remote port answers again", || {
+        relay.device(LAPTOP).health() == 200
+    });
+}
+
+#[test]
+fn a_device_that_lost_its_token_loses_what_it_has_open() {
+    for config in [ONLY_PHONE, NEW_TOKEN] {
+        let mut daemon = Command::new(BIN);
+        daemon.env("ORG_RELAY_TEST_CHECK_S", "1");
+        let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+        let (laptop, phone) = (relay.device(LAPTOP).open(), relay.device(PHONE).open());
+        let (mut gone, mut kept) = (laptop.stream(), phone.stream());
+        assert_eq!((gone.0, kept.0), (200, 200));
+        let args = |agent: &str| json!({"agent": agent, "timeout_s": 45});
+        let task = relay.device(LAPTOP).with_tasks();
+        let task = task.call("relay_await", args("orch-task")).unwrap();
+        std::thread::scope(|scope| {
+            let waits = [relay.device(LAPTOP).open(), relay.device(LAPTOP)].map(|client| {
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let answer = client.call("relay_await", args("orch-wait"));
+                    (answer, started.elapsed())
+                })
+            });
+            wait_for(&relay, "orch-wait@laptop");
+            std::thread::sleep(Duration::from_millis(500));
+            relay.configure(config);
+            assert!(ends(&mut gone.1, Duration::from_secs(20)), "stream");
+            for wait in waits {
+                let (answer, took) = wait.join().unwrap();
+                let refusal = answer.unwrap_err();
+                assert!(refusal.contains("no longer has access"), "{refusal}");
+                assert!(took < Duration::from_secs(30), "{took:?}");
+            }
+        });
+        if config == NEW_TOKEN {
+            let laptop = relay.device(NEW_LAPTOP).with_tasks();
+            let ask = json!({"taskId": task["taskId"]});
+            until("the task ends", || {
+                let state = laptop.rpc("tasks/get", ask.clone()).to_string();
+                state.contains("no longer has access")
+            });
+        }
+        assert!(!ends(&mut kept.1, Duration::from_secs(4)), "the phone's");
+    }
+}
+
+#[test]
+fn a_device_sends_short_names_only() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let message = |key: &str, value: &str| {
+        let mut message = json!({"sender": "orch-foo", "to": "orch-mac", "lane": "a-lane",
+            "kind": "peer", "body": "x"});
+        message[key] = json!(value);
+        message
+    };
+    let (fits, long) = ("a".repeat(128), "a".repeat(129));
+    for key in ["to", "lane", "kind"] {
+        assert_eq!(laptop.post_send(message(key, &fits)).0, 200, "{key}");
+        let refused = laptop.post_send(message(key, &long));
+        assert_eq!(refused.0, 400, "{key}");
+        assert!(refused.1.contains("128 bytes"), "{key}: {}", refused.1);
+        assert!(laptop.call("relay_send", message(key, &long)).is_err());
+        let on_mac = relay.on_mac().post_send(message(key, &long));
+        assert_eq!(on_mac.0, 200, "{key} on the Mac");
+    }
+    // Its own name counts with the suffix.
+    let suffix = "@laptop".len();
+    let own = |len: usize| laptop.post_send(message("sender", &fits[..len])).0;
+    assert_eq!((own(128 - suffix), own(129 - suffix)), (200, 400));
+    let args = json!({"agent": long});
+    assert!(laptop.call("relay_inbox", args).is_err());
+}
+
+#[test]
+fn a_device_has_at_most_500_messages_unconsumed() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let message =
+        |sender: &str| json!({"sender": sender, "to": "orch-mac", "kind": "peer", "body": "x"});
+    for n in 0..500 {
+        let sender = format!("orch-{}", n % 3);
+        assert_eq!(laptop.post_send(message(&sender)).0, 200, "{n}");
+    }
+    let refused = laptop.post_send(message("orch-new"));
+    assert_eq!(refused.0, 400);
+    assert!(refused.1.contains("500"), "{}", refused.1);
+    assert!(laptop.send("orch-new", "orch-mac", "x").is_err());
+    let others = [relay.device(PHONE), relay.on_mac()];
+    assert!(others.iter().all(|o| o.post_send(message("a")).0 == 200));
+    let args = json!({"agent": "orch-mac", "ids": [1]});
+    relay.on_mac().call("relay_consume", args).unwrap();
+    assert_eq!(laptop.post_send(message("orch-new")).0, 200);
+    assert_eq!(laptop.post_send(message("orch-new")).0, 400);
+}
+
+#[test]
+fn a_device_has_at_most_48_open_tasks() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).with_tasks();
+    let args = json!({"agent": "orch-foo", "timeout_s": 60});
+    let tasks: Vec<Value> = (0..48)
+        .map(|_| laptop.call("relay_await", args.clone()).unwrap()["taskId"].clone())
+        .collect();
+    let refusal = laptop.call("relay_await", args.clone()).unwrap_err();
+    assert!(refusal.contains("48"), "{refusal}");
+    let phone = relay.device(PHONE).with_tasks();
+    phone.call("relay_await", args.clone()).unwrap();
+    laptop.rpc("tasks/cancel", json!({"taskId": tasks[0]}));
+    until("a task that ended makes room", || {
+        laptop.call("relay_await", args.clone()).is_ok()
+    });
+}
+
+#[test]
+fn a_device_does_not_speak_as_the_operator() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let message = |kind| json!({"sender": "a", "to": "orch-mac", "kind": kind, "body": "x"});
+    for kind in [
+        "operator",
+        "Operator",
+        "OPERATOR",
+        " operator ",
+        "oper ator",
+        "operator\u{200b}",
+    ] {
+        assert_eq!(laptop.post_send(message(kind)).0, 400, "{kind:?}");
+        assert!(laptop.call("relay_send", message(kind)).is_err());
+    }
+    assert!(relay.on_mac().inbox("orch-mac").is_empty());
+    assert_eq!(relay.on_mac().post_send(message("operator")).0, 200);
+}
+
+/// The database becomes a directory, so opening it fails.
+#[test]
+#[cfg(unix)]
+fn a_device_never_sees_where_the_database_is() {
+    let relay = Relay::start(Some(GOOD));
+    let db = relay.dir.join("relay.db");
+    std::fs::remove_file(&db).unwrap();
+    std::fs::create_dir(&db).unwrap();
+    let path = relay.dir.to_str().unwrap();
+    let send = json!({"sender": "a", "to": "b", "kind": "peer", "body": "x"});
+    let answers = |client: &Client| {
+        let wait = json!({"agent": "a", "timeout_s": 1});
+        [
+            client.post_send(send.clone()).1,
+            client.call("relay_send", send.clone()).unwrap_err(),
+            client
+                .call("relay_inbox", json!({"agent": "a"}))
+                .unwrap_err(),
+            client.call("relay_status", json!({})).unwrap_err(),
+            client.call("relay_await", wait).unwrap_err(),
+        ]
+    };
+    for answer in answers(&relay.device(LAPTOP)) {
+        assert!(!answer.contains(path), "{answer}");
+        assert!(!answer.contains("unable to open"), "{answer}");
+    }
+    let audit = format!("{:?}", relay.audit());
+    assert!(audit.contains("unable to open"), "{audit}");
+    for answer in answers(&relay.on_mac()) {
+        assert!(answer.contains(path), "{answer}");
+    }
+}
+
+#[test]
+fn a_device_has_at_most_32_sessions_and_the_oldest_makes_room() {
+    let relay = Relay::start(Some(GOOD));
+    let phone = relay.device(PHONE).open();
+    let mut sessions: Vec<Client> = (0..32).map(|_| relay.device(LAPTOP).open()).collect();
+    let works = |client: &Client| client.call("relay_status", json!({})).is_ok();
+    assert!(sessions.iter().all(works));
+    sessions.push(relay.device(LAPTOP).open());
+    let id = sessions.remove(0).session.unwrap();
+    let list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+    let oldest = relay
+        .device(LAPTOP)
+        .http("POST", "/mcp", &[("Mcp-Session-Id", &id)], &list);
+    assert_eq!(oldest.status, 404);
+    assert!(sessions.iter().all(works) && works(&phone));
+}
+
+#[test]
+fn a_wait_whose_token_was_replaced_does_not_hand_over_the_message() {
+    let relay = Relay::start(Some(GOOD));
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| {
+            let args = json!({"agent": "orch-gone", "timeout_s": 15});
+            relay.device(LAPTOP).open().call("relay_await", args)
+        });
+        wait_for(&relay, "orch-gone@laptop");
+        relay.configure(NEW_TOKEN);
+        relay
+            .on_mac()
+            .send("orch-mac", "orch-gone@laptop", "secret-body")
+            .unwrap();
+        let refusal = wait.join().unwrap().unwrap_err();
+        assert!(refusal.contains("no longer has access"), "{refusal}");
+        assert!(!refusal.contains("secret-body"), "{refusal}");
+    });
+    assert_eq!(relay.device(NEW_LAPTOP).inbox("orch-gone").len(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_pipe_as_config_blocks_nothing_and_lets_nobody_in() {
+    let to_pipe = |relay: &Relay| {
+        let path = relay.dir.join("remote.json");
+        let _ = std::fs::remove_file(&path);
+        let made = Command::new("mkfifo").args(["-m", "600"]).arg(&path);
+        assert!(made.status().unwrap().success());
+    };
+    assert_off(&Relay::start_with(None, to_pipe), "a pipe");
+    let relay = Relay::start(Some(GOOD));
+    assert_eq!(relay.device(LAPTOP).health(), 200);
+    to_pipe(&relay);
+    assert_eq!(relay.device(LAPTOP).health(), 401);
+    assert_eq!(http(relay.local, "GET", "/health", &[], "").status, 200);
+}
+
+#[test]
+fn refused_logins_after_the_first_are_counted_in_one_line() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_REFUSAL_LOG_S", "2");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    for _ in 0..6 {
+        assert_eq!(http(relay.remote, "GET", "/health", &[], "").status, 401);
+    }
+    let counts = || -> Vec<u64> {
+        let audit = std::fs::read_to_string(relay.dir.join("audit.jsonl")).unwrap();
+        // The last line may be half written.
+        let events = audit
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let refused = events.filter(|e| e["event"] == "remote_refused");
+        refused.map(|e| e["count"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(counts(), [1]);
+    until("a second line", || counts().len() > 1);
+    assert_eq!(counts(), [1, 5]);
 }
