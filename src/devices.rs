@@ -108,6 +108,9 @@ const SESSIONS_PER_DEVICE: usize = 32;
 const UNCONSUMED_PER_DEVICE: usize = 500;
 /// Bytes in the bodies of those messages, and in the device's settled tasks.
 pub const BYTES_PER_DEVICE: usize = 8 * 1024 * 1024;
+/// Bytes of everything the database holds from one device, consumed or not.
+/// Consumed messages stay for the retention time.
+const HELD_PER_DEVICE: usize = 64 * 1024 * 1024;
 /// Bytes in a name or label from a device: they come back in relay_status and in
 /// every audit line.
 const MAX_LABEL: usize = 128;
@@ -218,11 +221,14 @@ pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, Stri
         }
         let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
         let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let (messages, bytes) = queue::unconsumed_from(&suffix)?;
-        if bytes + body.len() > BYTES_PER_DEVICE {
+        let held = queue::held_from(&suffix)?;
+        if held.unconsumed_bytes + body.len() > BYTES_PER_DEVICE {
             return Err("messages from this device that are not consumed yet may have 8 MiB together, and this one would pass that".into());
         }
-        if messages >= UNCONSUMED_PER_DEVICE {
+        if held.bytes + body.len() > HELD_PER_DEVICE {
+            return Err("the relay holds 64 MiB of messages from this device, consumed ones included, the most it may have; a consumed message goes when its retention time is over (7 days unless the relay is set otherwise)".into());
+        }
+        if held.unconsumed >= UNCONSUMED_PER_DEVICE {
             return Err(OpError::Refused(format!(
                 "{UNCONSUMED_PER_DEVICE} messages from this device are not consumed yet, the most it may have"
             )));

@@ -851,12 +851,32 @@ impl From<rusqlite::Error> for OpError {
     }
 }
 
-/// What the senders whose name ends in `suffix` have sent and nobody has consumed
-/// yet: messages, and bytes in their bodies.
-pub fn unconsumed_from(suffix: &str) -> Result<(usize, usize), OpError> {
-    let sql = "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB))), 0) FROM messages
-         WHERE consumed_at IS NULL AND substr(sender, -length(?1)) = ?1";
-    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+/// What the db holds of the senders whose name ends in `suffix`.
+pub struct Held {
+    /// Messages that nobody has consumed yet, and bytes in their bodies.
+    pub unconsumed: usize,
+    pub unconsumed_bytes: usize,
+    /// Bytes of all of them, consumed or not, about as the file has them: a page
+    /// more than its text for each message, for its row, its place in the index
+    /// and what stays empty behind it.
+    pub bytes: usize,
+}
+
+pub fn held_from(suffix: &str) -> Result<Held, OpError> {
+    // octet_length does not read the text.
+    let sql = "SELECT COUNT(*) FILTER (WHERE consumed_at IS NULL),
+            COALESCE(SUM(octet_length(body)) FILTER (WHERE consumed_at IS NULL), 0),
+            COALESCE(SUM(4096 + octet_length(body) + octet_length(sender)
+                + octet_length(recipient) + octet_length(kind)
+                + COALESCE(octet_length(lane), 0)), 0)
+         FROM messages WHERE substr(sender, -length(?1)) = ?1";
+    let row = |r: &rusqlite::Row| {
+        Ok(Held {
+            unconsumed: r.get(0)?,
+            unconsumed_bytes: r.get(1)?,
+            bytes: r.get(2)?,
+        })
+    };
     Ok(open_for_op()?.query_row(sql, [suffix], row)?)
 }
 
