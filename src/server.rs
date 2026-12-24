@@ -21,8 +21,9 @@
 //! recipient in the awaiter registry for its whole lifetime — that registry
 //! is what the nudge watchdog and relay_status read.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
@@ -37,6 +38,7 @@ use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 
+use crate::devices::{self, Device, Remote};
 use crate::guide::{
     guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
 };
@@ -54,6 +56,19 @@ fn tasks() -> &'static TaskManager {
     T.get_or_init(TaskManager::new)
 }
 
+/// Task id -> the device that created it. Only device tasks are here; one is
+/// dropped once the task manager no longer knows it.
+fn task_owners() -> &'static Mutex<HashMap<String, String>> {
+    static O: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    O.get_or_init(Mutex::default)
+}
+
+fn set_task_owner(task_id: &str, device: &Device) {
+    let mut owners = task_owners().lock().unwrap();
+    owners.retain(|id, _| tasks().get_task(id).is_ok());
+    owners.insert(task_id.to_string(), device.name.clone());
+}
+
 pub struct RelayServer {
     /// GUIDE-GATE condition: set once relay://guide has been read this
     /// session (resource read or relay_guide tool). One RelayServer exists
@@ -61,6 +76,8 @@ pub struct RelayServer {
     /// main.rs) — and one per REQUEST on the stateless path, where this flag
     /// is meaningless and the gate is skipped (see module doc).
     guide_read: AtomicBool,
+    /// Set on the listener for other devices, None on the local one.
+    remote: Option<Arc<Remote>>,
 }
 
 /// Whether the request rides an rmcp session: the transport injects the
@@ -77,7 +94,42 @@ impl RelayServer {
     pub fn new() -> Self {
         RelayServer {
             guide_read: AtomicBool::new(false),
+            remote: None,
         }
+    }
+
+    pub fn for_devices(remote: Arc<Remote>) -> Self {
+        RelayServer {
+            remote: Some(remote),
+            ..RelayServer::new()
+        }
+    }
+
+    /// The device behind this request, None on the local listener. Read from
+    /// the request every time and never kept: one server answers many
+    /// requests. No device on the remote listener is a refusal.
+    fn device(&self, ext: &rmcp::model::Extensions) -> Result<Option<Device>, String> {
+        if self.remote.is_none() {
+            return Ok(None);
+        }
+        ext.get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<Device>())
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "no device behind this request".to_string())
+    }
+
+    /// A device reaches only the tasks it created. The answer for any other
+    /// task is the task manager's own for an id it does not know.
+    fn check_task(&self, id: &str, ext: &rmcp::model::Extensions) -> Result<(), ErrorData> {
+        let unknown = || ErrorData::invalid_params(format!("unknown task: {id}"), None);
+        let Some(device) = self.device(ext).map_err(|_| unknown())? else {
+            return Ok(());
+        };
+        if task_owners().lock().unwrap().get(id) != Some(&device.name) {
+            return Err(unknown());
+        }
+        Ok(())
     }
 
     fn on_guide_read(&self) {
@@ -298,7 +350,11 @@ impl ServerHandler for RelayServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(build_tools())
+        let mut tools = build_tools();
+        if self.remote.is_some() {
+            tools.retain(|t| devices::TOOLS.contains(&t.name.as_ref()));
+        }
+        Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(3_600_000)
             .with_cache_scope(CacheScope::Private))
     }
@@ -314,6 +370,19 @@ impl ServerHandler for RelayServer {
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
+        let device = match self.device(&context.extensions) {
+            Ok(device) => device,
+            Err(e) => return Ok(err_result(e).into()),
+        };
+        let args = match device.as_ref().map(|d| d.qualify(&name, &args)) {
+            None => args,
+            Some(Ok(qualified)) => qualified,
+            Some(Err(e)) => {
+                let refusal = err_result(e);
+                log_access(&name, &args, started, &refusal);
+                return Ok(refusal.into());
+            }
+        };
         // Guide gate: strictly per-session and in-memory. No persisted ack —
         // the client token (clientInfo name/version) is shared by every
         // session of the same client build, so a durable ledger would let the
@@ -371,6 +440,9 @@ impl ServerHandler for RelayServer {
                             })
                         },
                     );
+                    if let Some(device) = &device {
+                        set_task_owner(&task.task_id, device);
+                    }
                     return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
                 }
                 // In-call hold: the client (or its harness) owns backgrounding.
@@ -415,6 +487,13 @@ impl ServerHandler for RelayServer {
                     }
                     None => queue::op_await(&args, true).await,
                 };
+                // The wait may have outlived the device's token.
+                let held = match (&self.remote, &device) {
+                    (Some(remote), Some(d)) if !remote.still_knows(d) => {
+                        Err("this device no longer has access".to_string())
+                    }
+                    _ => held,
+                };
                 let out = match held {
                     Ok(v) => ok_result(v),
                     Err(e) => err_result(e),
@@ -431,7 +510,12 @@ impl ServerHandler for RelayServer {
                         ErrorData::internal_error(format!("tool task failed: {e}"), None)
                     })?;
                 let out = match out {
-                    Ok(v) => ok_result(v),
+                    Ok(mut v) => {
+                        if device.is_some() && name == "relay_status" {
+                            devices::trim_status(&mut v);
+                        }
+                        ok_result(v)
+                    }
                     Err(e) => err_result(e),
                 };
                 log_access(&name, &args, started, &out);
@@ -443,8 +527,9 @@ impl ServerHandler for RelayServer {
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         // A poll is proof of life: it keeps the task's coverage entry fresh
         // so the nudge watchdog treats this recipient as listened-for.
         queue::touch_task_cover(&request.task_id);
@@ -454,16 +539,18 @@ impl ServerHandler for RelayServer {
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         tasks().update_task(&request.task_id, request.input_responses)
     }
 
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         tasks().cancel_task(&request.task_id)
     }
 }

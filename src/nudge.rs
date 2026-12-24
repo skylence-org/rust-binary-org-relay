@@ -107,27 +107,36 @@ fn deliver_nudge(helper: &std::path::Path, recipient: &str) -> String {
     }
 }
 
-fn nudge_tick(
-    helper: &std::path::Path,
-    last: &mut HashMap<String, (Instant, String)>,
-) -> Result<(), String> {
-    let conn = open_db().map_err(|e| e.to_string())?;
+type Backlog = (String, i64, Option<String>, Option<String>);
+
+/// Recipients with unconsumed messages that the helper could ring. A name with
+/// a device (name@device, #52) lives on another machine: the helper types into
+/// panes on this one, so it is never asked.
+fn backlog(conn: &rusqlite::Connection) -> Result<Vec<Backlog>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT recipient,
                     COUNT(*) FILTER (WHERE consumed_at IS NULL),
                     MIN(ts) FILTER (WHERE consumed_at IS NULL),
                     MAX(consumed_at)
-             FROM messages GROUP BY recipient
+             FROM messages WHERE instr(recipient, '@') = 0 GROUP BY recipient
              HAVING COUNT(*) FILTER (WHERE consumed_at IS NULL) > 0",
         )
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(String, i64, Option<String>, Option<String>)> = stmt
+    let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
-    drop(stmt);
+    Ok(rows)
+}
+
+fn nudge_tick(
+    helper: &std::path::Path,
+    last: &mut HashMap<String, (Instant, String)>,
+) -> Result<(), String> {
+    let conn = open_db().map_err(|e| e.to_string())?;
+    let rows = backlog(&conn)?;
     drop(conn);
     // GHOST-BUSTER (measured 2026-08-05): a hold whose client died keeps its
     // name registered until timeout, and neither disconnects nor failed sends
@@ -262,6 +271,22 @@ mod tests {
             Some(NUDGE_COOLDOWN_S),
             NUDGE_COOLDOWN_S
         ));
+    }
+
+    #[test]
+    fn a_recipient_on_another_device_is_never_in_the_backlog() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::queue::init_schema(&conn).unwrap();
+        for to in ["orch-foo", "orch-foo@laptop"] {
+            conn.execute(
+                "INSERT INTO messages (ts, sender, recipient, kind, body)
+                 VALUES ('2026-01-01T00:00:00Z', 'w', ?1, 'peer', 'b')",
+                [to],
+            )
+            .unwrap();
+        }
+        let names: Vec<String> = backlog(&conn).unwrap().into_iter().map(|r| r.0).collect();
+        assert_eq!(names, ["orch-foo"]);
     }
 
     #[test]

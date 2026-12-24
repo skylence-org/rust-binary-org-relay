@@ -201,8 +201,11 @@ pub fn set_live_agents(names: Option<std::collections::HashSet<String>>) {
 
 /// Some(true): the fresh snapshot lists the name. Some(false): it does not,
 /// and an earlier one did. None: no evidence (no fresh snapshot, or a name
-/// herdr never listed).
+/// herdr never listed, or name@device: herdr here cannot know that one).
 pub fn agent_is_live(name: &str) -> Option<bool> {
+    if name.contains('@') {
+        return None;
+    }
     let live = live_agents()
         .lock()
         .unwrap()
@@ -1123,6 +1126,18 @@ mod tests {
             .find(|r| r["agent"] == "never-listed-probe")
             .expect("detail lists the hold");
         assert!(row["agent_live"].is_null(), "unknown reads as null");
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn a_name_on_another_device_is_unknown_whatever_herdr_says() {
+        let _serial = snapshot_lock().lock().unwrap();
+        publish_names(&["i52-orch@laptop"]);
+        assert_eq!(agent_is_live("i52-orch@laptop"), None);
+        publish_names(&["i52-other"]);
+        assert_eq!(agent_is_live("i52-orch@laptop"), None);
+        let _g = AwaitGuard::new("i52-orch@laptop");
+        assert!(awaiter_active("i52-orch@laptop"));
         set_live_agents(None);
     }
 

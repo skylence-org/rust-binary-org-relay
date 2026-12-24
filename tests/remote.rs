@@ -443,6 +443,7 @@ fn a_port_in_use_turns_remote_access_off_and_nothing_else() {
         taken = Some(TcpListener::bind(("127.0.0.1", r.remote)).unwrap());
     });
     assert_off(&relay, "port in use");
+    drop(taken);
 }
 
 #[test]
