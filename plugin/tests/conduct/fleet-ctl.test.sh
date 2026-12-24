@@ -224,5 +224,16 @@ spawn
 [ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] && [ "$(field .name)" = orch-x ] && [ "$(cat "$LOG")" = '[agent][list]' ] \
   && ok "a running agent with the --name name is found too, nothing is created" || bad "already running, --name" "rc=$RC out=$OUT"
 
+# Called through a chain of symlinks, two of them relative: pane-lib.sh is next
+# to the script, not next to the link.
+mkdir -p "$TMP/links" "$TMP/far"
+ln -s "$(cd "$HERE/../../scripts" && pwd)/fleet-ctl" "$TMP/links/abs"
+ln -s abs "$TMP/links/same"; ln -s ../links/same "$TMP/far/fleet-ctl"
+ARGS=""; REAL=$FLEET; FLEET="$TMP/far/fleet-ctl"
+spawn
+FLEET=$REAL
+[ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] \
+  && ok "called through symlinks, relative ones included, spawn works" || bad "symlink" "rc=$RC out=$OUT"
+
 echo "fleet-ctl: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -981,6 +981,12 @@ printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-f --stdin
 sh "$TGS" --todo lane-f --round-only >/dev/null 2>&1; tgrc=$?
 dw --name lane-f --todo lane-f --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
 [ $tgrc -ne 0 ] && [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == null' >/dev/null && printf '%s' "$ERR" | grep -q "round-only exited $tgrc" && ok "m-f: tier-gauge --round-only exiting $tgrc warns (the pointer omits the round; pass --bounce N)" || bad "m-f gauge failure" "tgrc=$tgrc rc=$RC out=$OUT err=$ERR"
+# Called through a chain of symlinks, two of them relative: pane-lib.sh is next
+# to the script, not next to the link (claudecode-jev-marketplace#19).
+mkdir -p "$TMP/links" "$TMP/far"
+ln -s "$DW" "$TMP/links/abs"; ln -s abs "$TMP/links/same"; ln -s ../links/same "$TMP/far/dispatch-worker"
+DW="$TMP/far/dispatch-worker" dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && grep -q '^agent start lane-a ' "$HERDR_STUB_LOG" && ok "called through symlinks, relative ones included, the dispatch works" || bad "symlink" "rc=$RC err=$ERR"
 # Placement needs the caller's pane. A shell that is not the orchestrator's
 # pane (an MCP tool shell, a daemon) has HERDR_PANE_ID empty; the split then
 # went to whatever pane herdr picked, in another workspace.

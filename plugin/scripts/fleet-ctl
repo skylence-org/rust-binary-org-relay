@@ -57,7 +57,16 @@ usage() {
 }
 command -v jq >/dev/null 2>&1 || { echo "fleet-ctl: jq is required" >&2; exit 2; }
 
-HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# pane-lib.sh is next to this script, also when it is called through a symlink.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)/$link ;;
+  esac
+done
+HERE=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd)
 . "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
 
 REPO=""; ORG=""; LABEL=""; WID=""; NAME=""
