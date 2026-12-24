@@ -114,6 +114,13 @@ impl Device {
                     return Err(format!("{key} is longer than {MAX_LABEL} bytes"));
                 }
             }
+            // Only the letters count, so that no space, case or invisible
+            // character makes a second spelling.
+            let kind = args.get("kind").and_then(Value::as_str).unwrap_or_default();
+            let letters: String = kind.chars().filter(char::is_ascii_alphabetic).collect();
+            if letters.eq_ignore_ascii_case("operator") {
+                return Err("a device cannot send kind operator: it is not the operator".into());
+            }
         }
         let key = match tool {
             "relay_send" => "sender",
