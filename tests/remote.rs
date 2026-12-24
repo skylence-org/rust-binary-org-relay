@@ -1128,8 +1128,9 @@ fn a_pipe_as_config_blocks_nothing_and_lets_nobody_in() {
     let to_pipe = |relay: &Relay| {
         let path = relay.dir.join("remote.json");
         let _ = std::fs::remove_file(&path);
-        let made = Command::new("mkfifo").args(["-m", "600"]).arg(&path);
-        assert!(made.status().unwrap().success());
+        let mut mkfifo = Command::new("mkfifo");
+        let made = mkfifo.args(["-m", "600"]).arg(&path).status();
+        assert!(made.unwrap().success());
     };
     assert_off(&Relay::start_with(None, to_pipe), "a pipe");
     let relay = Relay::start(Some(GOOD));
