@@ -32,13 +32,15 @@
 # once its job is gone: a cancel stops the shell of the step and leaves
 # build-slot behind in the queue (marketplace #21). Watched is every process
 # from this shell up to the runner's job process (Runner.Worker), so build-slot
-# may be started by a script, make or a subshell of the step. When one of them
-# ends or gets another parent while the call waits, the call leaves. What
-# happens above Runner.Worker, to the service of the runner, does not count.
+# may be started by a script, make or a subshell of the step, which has to wait
+# for it. When one of them gets another parent while the call waits, because the
+# one above it ended, the call leaves. A process that ps leaves out is no verdict.
+# What happens above Runner.Worker, to the service of the runner, does not count.
 # Not seen: without a Runner.Worker above it (a container job sees only its own
 # processes, another runner program has another name) only the parent is watched.
-# A ps without -o (Git Bash, busybox) never gives a verdict, and a parent that
-# is gone before build-slot starts leaves nothing to watch: such a call waits on.
+# A ps that does not take these options (Git Bash, busybox) never gives a verdict,
+# and a parent that is gone before build-slot starts leaves nothing to watch: such
+# a call waits on.
 # Outside a job a parent that is gone means nothing, waiters are started
 # detached on purpose. A build that already holds the slot is never stopped.
 #
@@ -51,12 +53,13 @@ set -u
 # nearest Runner.Worker, or only the link to the parent when there is none. Read
 # before anything else can take time. Parent already 1: it was gone before this
 # line, or never there, and nothing can be told from it.
-# comm is a full path on macOS and is cut at 15 characters on Linux.
+# comm is a full path on macOS and is cut at 15 characters on Linux. It can hold
+# any byte: without LC_ALL=C the awk of macOS stops at a name that is not UTF-8.
 job_table() { ps -A -ww -o pid=,ppid=,comm= 2>/dev/null; }
 JOB_LINKS=""
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$PPID" != 1 ]; then
   JOB_LINKS="$$:$PPID"
-  jtable=$(job_table) && JOB_LINKS=$(printf '%s\n' "$jtable" | awk -v own="$JOB_LINKS" -v parent="$PPID" '
+  jtable=$(job_table) && jlinks=$(printf '%s\n' "$jtable" | LC_ALL=C awk -v own="$JOB_LINKS" -v parent="$PPID" '
     { pid = $1; up[pid] = $2; sub(/.*[ \/]/, ""); if ($0 == "Runner.Worker") worker[pid] = 1 }
     END {
       links = own
@@ -65,7 +68,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$PPID" != 1 ]; then
         links = links " " p ":" up[p]
       }
       print own
-    }')
+    }') && JOB_LINKS=${jlinks:-$JOB_LINKS}
 fi
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
@@ -78,7 +81,7 @@ while [ "$#" -gt 0 ]; do
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
     --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
-    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched; a ps without -o never gives a verdict."; exit 0 ;;   # it used to queue for the slot as a command
+    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched; a ps that does not take these options never gives a verdict."; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
 done
@@ -169,9 +172,18 @@ claim() {
   [ $(($(date +%s) - cmt)) -le "$TICKET_TTL" ] || rm -f "$CLAIM"
   return 1
 }
+# 0 when process $1 started more than a minute after a lock of $2 seconds old was
+# made: not its holder, the pid was used again. No etime from ps: 1.
+reused() {
+  page=$(ps -o etime= -p "$1" 2>/dev/null | awk -F'[-:]' 'NF > 1 { print $NF + 60 * $(NF - 1) + (NF > 2 ? 3600 * $(NF - 2) : 0) + (NF > 3 ? 86400 * $(NF - 3) : 0) }')
+  [ -n "$page" ] && [ $((page + 60)) -lt "$2" ]
+}
 # Sets VERDICT for the current lock, whose pid file read $1: dead, stale or live.
+# A holder that ps shows alive keeps its lock whatever the age: the lock also ages
+# while the Mac sleeps, and builds longer than STALE exist. Age decides only when
+# ps cannot tell, or when the pid was used again.
 judge() {
-  VERDICT=live
+  VERDICT=live; alive=""
   # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
   # live holder of another user (the CI runner) read as dead. One call asks for
   # both pids: a ps that does not show this shell either is broken and says
@@ -187,7 +199,7 @@ judge() {
       *) all=$(ps -e 2>/dev/null) || all=""   # it failed: the table can be cut off before the holder's row
          seen=" $(printf '%s\n' "$all" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { printf "%s ", $i; break } }') " ;;
     esac
-    case "$seen" in *" $1 "*) ;; *" $$ "*) VERDICT=dead; return 0 ;; esac
+    case "$seen" in *" $1 "*) alive=1 ;; *" $$ "*) VERDICT=dead; return 0 ;; esac
   fi
   # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
   # filesystem report, so a BSD-first chain never fell back on Linux and the
@@ -199,7 +211,8 @@ judge() {
   # between mkdir and the pid write, or a reclaimer moved the dir back empty.
   # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
   if [ -z "$1" ] && [ $((now - mt)) -gt "${BUILD_SLOT_PIDLESS_GRACE:-30}" ]; then VERDICT=dead; return 0; fi
-  [ $((now - mt)) -le "$STALE" ] || VERDICT=stale
+  [ $((now - mt)) -gt "$STALE" ] || return 0
+  [ -n "$alive" ] && ! reused "$1" $((now - mt)) || VERDICT=stale
 }
 # 0 when a queued caller sees the same dead or stale lock as on its previous
 # pass. The callers ahead had a full poll to clear it and did not, so they
@@ -261,14 +274,14 @@ reclaim() {
 leave_if_job_gone() {
   [ -n "$JOB_LINKS" ] || return 0
   jtable=$(job_table) || return 0
-  broken=$(printf '%s\n' "$jtable" | awk -v links="$JOB_LINKS" -v self=$$ '
+  broken=$(printf '%s\n' "$jtable" | LC_ALL=C awk -v links="$JOB_LINKS" -v self=$$ '
     $2 ~ /^[0-9]+$/ { up[$1] = $2 }
     END {
       if (!(self in up)) exit
       n = split(links, link, " ")
       for (i = 1; i <= n; i++) {
         split(link[i], l, ":")
-        if (!(l[1] in up)) { print "process " l[1] " ended"; exit }
+        if (!(l[1] in up)) continue   # when it ended, the one below it has another parent
         if (up[l[1]] != l[2]) { print "the parent of process " l[1] " was " l[2] ", is " up[l[1]]; exit }
       }
     }')
