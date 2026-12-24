@@ -631,6 +631,34 @@ if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ -s "$Q/pse.
 else
   bad "ps without -o, live holder" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
 fi
+
+# 33. Case 30 for the lock that reclaim moved aside: the age of a stale one is
+#     read again there. A report instead of an age means "not stale": the lock
+#     goes back, and the next pass clears it (3 moves in all) (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene restataside "$LIVE"
+touch -t 200001010000 "$Q/lock"
+mkdir -p "$TMP/restataside"
+cat >"$TMP/restataside/stat" <<EOF
+#!/bin/sh
+for f in "\$@"; do :; done
+case "\$f" in *.reclaim.*)
+  if [ ! -d "\$Q/once" ]; then
+    [ "\$1" = -f ] && { mkdir "\$Q/once"; printf '  File: "lock"\n    ID: 1 Namelen: 255\n'; }
+    exit 1
+  fi ;;
+esac
+exec $(command -v stat) "\$@"
+EOF
+chmod +x "$TMP/restataside/stat"
+call x "$TMP/restataside:$ABLE"; P1=$CPID
+wait "$P1"; r1=$?
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+if [ -d "$Q/once" ] && [ "$r1" = 0 ] && [ "$(grep -c . "$Q/okmv.log")" = 3 ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+  ok "a report instead of the age of the moved-aside lock: it goes back and the caller still runs (#50)"
+else
+  bad "stat of the moved-aside lock" "rc=$r1 moves=$(grep -c . "$Q/okmv.log") ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
