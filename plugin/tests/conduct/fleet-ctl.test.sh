@@ -191,6 +191,10 @@ ORG=demo; ARGS="--name Demo.x"
 spawn
 [ "$RC" -eq 2 ] && printf '%s' "$OUT" | grep -q "refuses the agent name 'Demo.x'" && ! grep -qE '^\[(workspace|pane)\]' "$LOG" 2>/dev/null \
   && ok "--name goes by the same rule: exit 2, nothing created" || bad "bad --name" "rc=$RC out=$OUT"
+ARGS="--name lead-x"
+spawn
+[ "$RC" -eq 2 ] && printf '%s' "$OUT" | grep -q "'lead-x' does not start with orch.*later spawn" && [ ! -e "$LOG" ] \
+  && ok "a --name that does not start with orch: exit 2, says why, herdr is not called" || bad "--name prefix" "rc=$RC out=$OUT log=$(cat "$LOG" 2>&1)"
 ARGS=""
 spawn STUB_RENAME_FAIL=1
 failed 'agent name is already in use' && ! grep -q '^settled' "$LOG" \
@@ -215,9 +219,9 @@ for how in fail error empty; do
   [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'agent list could not be read.*Nothing was created' && [ "$(cat "$LOG")" = '[agent][list]' ] \
     && ok "the first agent list cannot be read ($how) while a conductor runs there: exit 1, nothing is created" || bad "first list, $how" "rc=$RC out=$OUT log=$(cat "$LOG")"
 done
-sed -i.bak 's/orch-old/lead-x/' "$TMP/agents"; ARGS="--name lead-x"
+sed -i.bak 's/orch-old/orch-x/' "$TMP/agents"; ARGS="--name orch-x"
 spawn
-[ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] && [ "$(field .name)" = lead-x ] && [ "$(cat "$LOG")" = '[agent][list]' ] \
+[ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] && [ "$(field .name)" = orch-x ] && [ "$(cat "$LOG")" = '[agent][list]' ] \
   && ok "a running agent with the --name name is found too, nothing is created" || bad "already running, --name" "rc=$RC out=$OUT"
 
 echo "fleet-ctl: $PASS passed, $FAIL failed"

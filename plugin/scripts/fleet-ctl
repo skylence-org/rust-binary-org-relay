@@ -10,14 +10,14 @@
 #   fleet-ctl retire --org ORG --workspace WID
 #
 # spawn is idempotent: if a live agent's cwd already matches --repo AND its
-# name starts with "orch" or is --name, nothing new is created; the existing
-# pane/agent is reported instead (F1: one orchestrator per repo, never a
-# duplicate).
+# name starts with "orch", nothing new is created; the existing pane/agent is
+# reported instead (F1: one orchestrator per repo, never a duplicate).
 #
 # The agent is named orch-ORG, or NAME with --name. herdr takes a lowercase
 # letter and then at most 31 lowercase letters, digits, - or _. A name that does
 # not fit is refused (exit 2) before anything is created, never shortened: it is
-# also the orchestrator's relay address.
+# also the orchestrator's relay address. NAME must start with "orch" too: that
+# prefix is how a later spawn finds a running conductor.
 #
 # spawn runs the full bootstrap sequence measured live 2026-08-01 across three
 # batches of 8 fresh orchestrators: workspace create, conduct launch (with
@@ -173,14 +173,18 @@ case "$CMD" in
       echo "fleet-ctl spawn: herdr refuses the agent name '$NAME' (${#NAME} characters): it takes a lowercase letter and then at most 31 lowercase letters, digits, - or _. Nothing was created. Pass a name that fits: --name NAME" >&2
       exit 2
     }
+    case "$NAME" in orch*) ;; *)
+      echo "fleet-ctl spawn: the agent name '$NAME' does not start with orch, and that prefix is how a later spawn finds a running conductor. Nothing was created. Pass another one: --name orch-NAME" >&2
+      exit 2 ;;
+    esac
 
-    # F1 idempotency: a live agent already at this cwd, named orch-* or --name,
-    # means do not spawn a second one (marketplace#89's binary-skyline duplicate).
+    # F1 idempotency: a live agent already at this cwd, named orch*, means do not
+    # spawn a second one (marketplace#89's binary-skyline duplicate).
     # Only a list that was read can say that none runs, as in pane_agent.
     agents=$($HERDR agent list 2>/dev/null) || agents=""
-    existing=$(printf '%s' "$agents" | jq -rn --arg cwd "$REPO" --arg name "$NAME" '
+    existing=$(printf '%s' "$agents" | jq -rn --arg cwd "$REPO" '
       input | if (.result.agents | type) != "array" then error("no agent list") else .result.agents end
-      | map(select(.cwd == $cwd) | select(.name // "" | test("^orch") or . == $name)) | .[0] // empty
+      | map(select(.cwd == $cwd) | select(.name // "" | test("^orch"))) | .[0] // empty
       | "\(.name)\t\(.pane_id)\t\(.workspace_id)"' 2>/dev/null) || {
       echo "fleet-ctl spawn: herdr agent list could not be read, so it is not known whether an orchestrator already runs at $REPO. Nothing was created" >&2
       exit 1
