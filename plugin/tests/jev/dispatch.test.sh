@@ -50,6 +50,7 @@
 # can run a second dispatch while the first one waits. The split counter and the
 # registry are under one lock, so simultaneous calls keep both right (#35).
 # HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
+# HERDR_STUB_LIST_LIVE=1 takes the agents of closed panes out of `agent list`.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -116,7 +117,7 @@ case "$1 $2" in
     esac
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { echo 'idle prompt'; exit 0; }
@@ -1091,6 +1092,61 @@ for i in 1 2 3 4 5 6; do sh "$DW" --name "par-$i" --prompt hi --no-gauge -- --pe
 : >"$SESS.lock"
 ds -- --permission-mode bypassPermissions
 [ $RC -eq 0 ] && [ "$(tsv "$(started)" 7)" = live ] && [ ! -e "$SESS.lock" ] && ok "S6 the lock of a killed writer is removed" || bad "S6 stale lock" "rc=$RC err=$ERR"
+echo "--- --park (marketplace#20 B) -------------------------------------------"
+# A worker and a reviewer in one lane tree, each with its own todo (the incident
+# of 2026-12-24). HERDR_STUB_LIST_LIVE=1: a pane that closed leaves the agent list.
+bd create lane-w --title "w" --body-file "$TMP/brief.md"; bd create rev-w --title "rw" --body-file "$TMP/brief.md"
+bd set-owner lane-w lane-w; bd set-status lane-w in_progress; bd set-owner rev-w rev-w; bd set-status rev-w in_progress
+UW=aaaaaaaa-1111-4111-8111-111111111111; UR=bbbbbbbb-2222-4222-8222-222222222222; UX=cccccccc-3333-4333-8333-333333333333
+bd comment lane-w "session: $UW name=lane-w cwd=$RLANE"; bd comment rev-w "session: $UR name=rev-w cwd=$RLANE"
+export HERDR_STUB_CWD="$RLANE" HERDR_STUB_LIST_LIVE=1
+W5='{"pane_id":"w1:p5","label":"lane-w: lane-w"}'; W6='{"pane_id":"w1:p6","label":"rev-w: rev-w"}'
+export HERDR_STUB_PANES="{\"result\":{\"panes\":[$W5,$W6]}}"
+# agents STATUS UUID: lane-w in w1:p5 with these, next to an idle rev-w.
+agents() { printf '{"result":{"agents":[{"name":"rev-w","pane_id":"w1:p6","agent_status":"idle","agent_session":{"value":"%s"}},{"name":"lane-w","pane_id":"w1:p5","agent_status":"%s","agent_session":%s}]}}' "$UR" "$1" "$([ -z "${2:-}" ] && echo null || printf '{"value":"%s"}' "$2")"; }
+wtodo() { sh "$PLUGIN/scripts/board" get lane-w; }
+now_is() { wtodo; cat "$SESS"; }
+# refused LABEL TEXT: the last call exited 2, said TEXT, and changed nothing since BEFORE.
+refused() {
+  if [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF -- "$2" && [ "$(now_is)" = "$BEFORE" ] && ! grep -qE '^(pane close|pane split|agent start)' "$HERDR_STUB_LOG"; then ok "$1"; else bad "$1" "rc=$RC err=$ERR out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+}
+BEFORE=$(now_is)
+for st in working unknown; do
+  HERDR_STUB_AGENTS=$(agents $st $UW) dw --park lane-w; refused "P1 an agent listed as $st is not parked" "herdr lists it as $st"
+done
+HERDR_STUB_AGENTS_FAIL=1 dw --park lane-w; refused "P2 agent list fails: not parked" "could not be read"
+HERDR_STUB_AGENTS='not json' dw --park lane-w; refused "P2 agent list is no JSON: not parked" "could not be read"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[]}}" dw --park lane-w; refused "P2 the list does not have the agent in that pane: not parked" "has no lane-w in pane w1:p5"
+HERDR_PANE_ID=w1:p5 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P3 the caller's own pane is not parked" "own pane"
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"other: other"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P4 a pane without this lane's label is not parked" "carries no 'lane-w: <todo>' label"
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --todo lane-w; refused "P4 a pane with no label is not parked, --todo or not" "is labelled ''"
+HERDR_STUB_PANES="{\"result\":{\"panes\":[$W6]}}" HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P4 a pane of another workspace is not parked" "not in this workspace"
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --cwd "$RLANE"; refused "P4 --cwd does not stand in for the label" "takes only"
+HERDR_STUB_AGENTS=$(agents idle) dw --park lane-w; refused "P5 herdr has no session id: not proven" "herdr says 'none'"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w; refused "P5 herdr's id is not the one on the todo: not proven" "says '$UR'"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w --session "$UX"; refused "P5 --session with an id neither of them names" "neither of the two"
+for st in verified complete; do
+  bd set-status lane-w $st; BEFORE=$(now_is)
+  HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P6 a $st todo is reaped, not parked" "is $st"
+done
+bd set-status lane-w in_progress
+bd create lane-n --title "n" --body-file "$TMP/brief.md"; BEFORE=$(now_is)
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-w: lane-n"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P7 no session: line on the todo: not proven" "says 'none'"
+# The good case: the worker goes, the reviewer in the same tree stays.
+meta() { sh "$PLUGIN/scripts/board" get "$1" --json | jq -c '{status,owner}'; }
+m0=$(meta lane-w)
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --why "waits on review"
+if [ $RC -eq 0 ] && wtodo | grep -qxF "[PARKED-SESSION: uuid=$UW name=lane-w cwd=$RLANE] waits on review" && [ "$(tsv $UW 7)" = parked ] && [ "$(grep '^pane close' "$HERDR_STUB_LOG")" = "pane close w1:p5" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.parked == true and .session == $u' >/dev/null; then ok "P8 an idle worker is parked: line on the todo, state parked, its own pane closed, status and owner kept"; else bad "P8 park" "rc=$RC out=$OUT err=$ERR state=$(tsv $UW 7) log=$(cat "$HERDR_STUB_LOG")"; fi
+[ "$(grep -nE '^(agent list|pane close)' "$HERDR_STUB_LOG" | tail -1 | cut -d: -f2-)" = "agent list" ] && ok "P8 herdr is asked after the close whether the name is gone" || bad "P8 check" "$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$(agents done $UW) dw --park rev-w
+[ $RC -eq 0 ] && [ "$(tsv $UR 7)" = parked ] && sh "$PLUGIN/scripts/board" get rev-w | grep -q "^\[PARKED-SESSION: uuid=$UR name=rev-w " && ok "P8 the reviewer of the same tree is parked with its own session" || bad "P8 reviewer" "rc=$RC err=$ERR"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w --session "$UW"
+[ $RC -eq 0 ] && wtodo | grep '^\[PARKED-SESSION' | tail -1 | grep -q "uuid=$UW " && ok "P9 --session names one of the two: parked with that one" || bad "P9 session" "rc=$RC err=$ERR"
+HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'pane close w1:p5 failed.*NOT parked' && [ "$(tsv $UW 7)" = park-failed ] && wtodo | grep -q 'PARK-FAILED: w1:p5' && ok "P10 a pane that does not close: exit 1, said, state park-failed" || bad "P10 close fail" "rc=$RC err=$ERR state=$(tsv $UW 7)"
+HERDR_STUB_LIST_LIVE= HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'does not say that lane-w is gone' && [ "$(tsv $UW 7)" = park-failed ] && ok "P10 herdr keeps the name after the close: exit 1, said, state park-failed" || bad "P10 name stays" "rc=$RC err=$ERR state=$(tsv $UW 7)"
+unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

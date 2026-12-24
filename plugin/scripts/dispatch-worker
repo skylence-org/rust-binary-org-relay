@@ -9,6 +9,7 @@
 #                   [--keep-tier TEXT] [--accept-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
+#   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
 #   --relaunch carries only what is passed again: the old lane's other agent
 #   args (--effort, --advisor, ...) and its waker registration are dropped
 #   unless repeated on the relaunch.
@@ -209,6 +210,20 @@
 # only: a busy-pane retry, a retry in a fresh split and a --relaunch each get
 # their own id and line.
 #
+# PARK (1.10.22, marketplace#20): --park NAME closes the pane of an idle lane that
+# waits on something outside it, and leaves todo status, owner and lane tree
+# alone. It files
+# `[PARKED-SESSION: uuid=<id> name=<agent> cwd=<tree>] <why>`, puts the session in
+# state parked, closes the pane, and waits until herdr no longer lists the name.
+# The id has to be proven: herdr's .agent_session.value of that pane equals the
+# last `session:` line of the todo, else --session UUID says which of the two it
+# is. Never the newest file of a folder: a reviewer shares the lane tree. Refused
+# (exit 2) with nothing changed: an agent herdr does not list as idle, done or
+# blocked, a list that cannot be read, a verified or complete todo (reap it), the
+# caller's own pane, and a pane not labelled 'NAME: <todo>' in this workspace. A
+# pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
+# todo, state park-failed.
+#
 # A Claude lane worker also needs full-auto args, which are NOT applied for you:
 #   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
 #     -- --permission-mode bypassPermissions
@@ -309,6 +324,7 @@ REVIEWER=0
 SESSION=""        # the session id of the current start
 SESSION_KEEP=0    # 1: the agent args pick the session, no id is made
 SESSION_OPEN=""   # the id filed for a start whose outcome is not known yet
+PARK=""; PARK_WHY=""; SESSION_ARG=""
 SESS="${HERDR_ORG_ROOT:-}/sessions.tsv"
 # pane-lib.sh is next to this script, also when it is called through a symlink.
 self=$0
@@ -378,6 +394,35 @@ sess_set() {
   fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
   rm -f "$SESS.lock"
 }
+# The sessions a todo names in its comments, in order, one per line: kind
+# (session or parked), uuid, name, cwd. An id whose start failed is left out.
+todo_sessions() {
+  ts_failed=""
+  [ ! -f "$SESS" ] || ts_failed=$(awk -F'\t' '$7 == "failed" { printf " %s ", $3 }' "$SESS")
+  "$BOARD" get "$TODO" 2>/dev/null | awk -v failed="$ts_failed" '
+    { line[NR] = $0; if ($0 == "## Comments") start = NR }
+    END {
+      for (i = start + 1; start && i <= NR; i++) {
+        l = line[i]
+        if (l ~ /^session: [0-9a-fA-F-]+( |$)/) { kind = "session"; sub(/^session: /, "", l) }
+        else if (l ~ /^\[PARKED-SESSION: uuid=[0-9a-fA-F-]+ .*\]/) { kind = "parked"; sub(/^\[PARKED-SESSION: uuid=/, "", l); sub(/\].*/, "", l) }
+        else continue
+        id = l; sub(/ .*/, "", id)
+        if (index(failed, " " id " ")) continue
+        name = ""; if (match(l, / name=[^ ]+/)) name = substr(l, RSTART + 6, RLENGTH - 6)
+        cwd = ""; if (match(l, / cwd=/)) cwd = substr(l, RSTART + 5)
+        printf "%s\t%s\t%s\t%s\n", kind, id, name, cwd
+      }
+    }'
+}
+# Where herdr lists an agent of name $1: its pane, "none", or "unknown" when the
+# list cannot be read.
+name_pane() {
+  np_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
+  printf '%s' "$np_json" | jq -r --arg n "$1" '
+    if (.result.agents | type) != "array" then "unknown"
+    else ([.result.agents[] | select(.name == $n)] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
+}
 # The id of the next start ($1, else a new one), in START_ARGS. A session the
 # agent args pick stays.
 next_session() {
@@ -427,6 +472,9 @@ while [ "$#" -gt 0 ]; do
     --upgrade-reason) UPGRADE_REASON=$2; shift 2 ;;
     --keep-tier) KEEP_TIER=$2; shift 2 ;;
     --relaunch) RELAUNCH=$2; NAME=$2; shift 2 ;;
+    --park) PARK=$2; NAME=$2; shift 2 ;;
+    --why) PARK_WHY=$2; shift 2 ;;
+    --session) SESSION_ARG=$2; shift 2 ;;
     --model) TOP_MODEL=$2; shift 2 ;;
     --wake-target) WAKE_TARGET=$2; shift 2 ;;
     --beat-note) BEAT_NOTE=$2; shift 2 ;;
@@ -482,13 +530,14 @@ if [ -n "$TOP_MODEL" ]; then
   EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $TOP_MODEL"
 fi
 
-# RELAUNCH: resolve the live lane before anything is measured or spawned.
-OLD_PANE=""
-if [ -n "$RELAUNCH" ]; then
+# The pane of a live lane, for --relaunch and --park (one implementation; MODE
+# names the caller). Sets OLD_PANE, OLD_SESSION, AGENT_CWD, and TODO and CWD when
+# they were not passed; anything that is not this lane's pane is refused.
+refuse() { echo "dispatch-worker: $MODE $NAME: $1; nothing was closed." >&2; exit 2; }
+lane_pane() {
   agent_json=$($HERDR agent get "$NAME" 2>/dev/null) || agent_json=""
   OLD_PANE=$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || OLD_PANE=""
-  [ -n "$OLD_PANE" ] || { echo "dispatch-worker: --relaunch $NAME: no live agent by that name (herdr agent get); dispatch it fresh instead." >&2; exit 2; }
-  refuse() { echo "dispatch-worker: --relaunch $NAME: $1; nothing was closed." >&2; exit 2; }
+  [ -n "$OLD_PANE" ] || { echo "dispatch-worker: $MODE $NAME: no live agent by that name (herdr agent get); dispatch it fresh instead." >&2; exit 2; }
   [ "$OLD_PANE" != "${HERDR_PANE_ID:-}" ] || refuse "pane $OLD_PANE is this caller's own pane"
   panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
   in_ws=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '[.result.panes[]? | select(.pane_id == $p)] | length' 2>/dev/null) || in_ws=0
@@ -507,14 +556,69 @@ if [ -n "$RELAUNCH" ]; then
       || refuse "pane $OLD_PANE is labelled '${label}', not '$NAME: $TODO', so it is not this lane's pane"
   fi
   [ -n "$CWD" ] || CWD=$AGENT_CWD
-  { [ -n "$CWD" ] && [ -d "$CWD" ]; } || { echo "dispatch-worker: --relaunch $NAME: lane tree '${CWD}' is missing; refusing to relaunch into nothing." >&2; exit 2; }
-  [ -n "$BOARD" ] || { echo "dispatch-worker: --relaunch needs the board CLI to read todo $TODO" >&2; exit 1; }
+  { [ -n "$CWD" ] && [ -d "$CWD" ]; } || refuse "lane tree '${CWD}' is missing"
+  [ -n "$BOARD" ] || { echo "dispatch-worker: $MODE needs the board CLI to read todo $TODO" >&2; exit 1; }
   st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
   case "$st" in
-    verified|complete) echo "dispatch-worker: --relaunch $NAME: todo $TODO is $st; a finished lane is reaped, never relaunched (L4)." >&2; exit 2 ;;
-    "") echo "dispatch-worker: --relaunch $NAME: todo $TODO not found on the board (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})." >&2; exit 2 ;;
+    verified|complete) refuse "todo $TODO is $st; the agent of a finished lane is reaped (L4)" ;;
+    "") refuse "todo $TODO not found on the board (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})" ;;
   esac
+}
+
+# RELAUNCH: resolve the live lane before anything is measured or spawned.
+OLD_PANE=""
+if [ -n "$RELAUNCH" ]; then
+  MODE=--relaunch
+  lane_pane
   case " $EXTRA_ARGS " in *" --permission-mode "*) ;; *) EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--permission-mode bypassPermissions" ;; esac
+fi
+
+# PARK (header): close the pane of an idle lane, with its session on record.
+if [ -n "$PARK" ]; then
+  MODE=--park
+  [ -n "${HERDR_ORG_ROOT:-}" ] || refuse "HERDR_ORG_ROOT is not set"
+  [ -z "$CWD$RELAUNCH$EXTRA_ARGS" ] || refuse "takes only --todo, --why and --session"
+  lane_pane
+  # One read for state and session, the last thing before the filing.
+  row=$($HERDR agent list 2>/dev/null | jq -r --arg p "$OLD_PANE" --arg n "$NAME" '
+    if (.result.agents | type) != "array" then "unreadable"
+    else ([.result.agents[] | select(.pane_id == $p and .name == $n)] | .[0]
+          | if . == null then "unlisted" else "\(.agent_status // "unknown") \(.agent_session.value // "")" end)
+    end' 2>/dev/null) || row=""
+  herdr_id=${row#* }; [ "$herdr_id" != "$row" ] || herdr_id=""
+  case "${row%% *}" in
+    idle|done|blocked) ;;
+    ""|unreadable) refuse "herdr agent list could not be read, so nothing says that it is idle" ;;
+    unlisted) refuse "herdr's agent list has no $NAME in pane $OLD_PANE" ;;
+    *) refuse "herdr lists it as ${row%% *}; only an idle agent is parked" ;;
+  esac
+  todo_id=$(todo_sessions | awk -F'\t' '$1 == "session" { u = $2 } END { print u }')
+  says="herdr says '${herdr_id:-none}', the last session: line of todo $TODO says '${todo_id:-none}'"
+  if [ -n "$SESSION_ARG" ]; then
+    { is_uuid "$SESSION_ARG" && { [ "$SESSION_ARG" = "$herdr_id" ] || [ "$SESSION_ARG" = "$todo_id" ]; }; } || refuse "--session $SESSION_ARG is neither of the two: $says"
+    SESSION=$SESSION_ARG
+  else
+    { is_uuid "$herdr_id" && [ "$herdr_id" = "$todo_id" ]; } || refuse "its session is not proven: $says. Pass --session UUID with the one that is this lane's"
+    SESSION=$herdr_id
+  fi
+  "$BOARD" comment "$TODO" "[PARKED-SESSION: uuid=$SESSION name=$NAME cwd=$CWD] $(printf '%s' "${PARK_WHY:-idle, waiting on something outside the lane}" | tr '\n' ' ')" >/dev/null || refuse "[PARKED-SESSION] could not be filed on todo $TODO"
+  sess_set "$SESSION" parked "$OLD_PANE"
+  park_failed() {
+    sess_set "$SESSION" park-failed
+    "$BOARD" comment "$TODO" "**[PARK-FAILED: $OLD_PANE]** $1" >/dev/null 2>&1 || true
+    echo "dispatch-worker: --park $NAME: $1" >&2
+    exit 1
+  }
+  [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
+  $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || park_failed "herdr pane close $OLD_PANE failed: $NAME is NOT parked, close the pane by hand"
+  # herdr drops the name a beat after its pane closes.
+  pk_i=0
+  while at=$(name_pane "$NAME"); [ "$at" != none ]; do
+    [ "$pk_i" -lt 10 ] || park_failed "pane $OLD_PANE was closed, but after 10 s herdr's agent list does not say that $NAME is gone (pane: $at): check by hand"
+    sleep 1; pk_i=$((pk_i + 1))
+  done
+  jq -n --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
+  exit 0
 fi
 if [ "$REPLACER" -eq 1 ]; then
   TIP=$(git -C "$CWD" rev-parse --short HEAD 2>/dev/null) || TIP=""
