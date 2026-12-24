@@ -250,7 +250,7 @@ impl<'a> Client<'a> {
         self.session = Some(id.expect("a session id").to_string());
         let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         assert_eq!(self.post(&ready).status, 202);
-        self.call("relay_guide", json!({}));
+        self.call("relay_guide", json!({})).unwrap();
         self
     }
 
@@ -698,7 +698,8 @@ fn a_session_of_another_device_does_not_exist() {
     let mac = relay.on_mac().open();
     let id = laptop.session.as_deref().unwrap();
     let list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
-    let requests: &[(&str, &[(&str, &str)], &str)] = &[
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let requests: &[(&str, Headers, &str)] = &[
         ("POST", &[], &list),
         ("GET", &[], ""),
         ("GET", &[("Last-Event-ID", "0/0")], ""),
