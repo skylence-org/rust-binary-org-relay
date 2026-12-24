@@ -193,7 +193,13 @@ fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &st
 }
 
 /// Send a request and read the head of the answer only; the rest stays open.
-fn begin(port: u16, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16, TcpStream) {
+fn begin(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, TcpStream) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -203,7 +209,7 @@ fn begin(port: u16, method: &str, path: &str, headers: &[(&str, &str)]) -> (u16,
         request += &format!("{name}: {value}\r\n");
     }
     stream
-        .write_all(format!("{request}\r\n").as_bytes())
+        .write_all(format!("{request}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
         .unwrap();
     let mut head = Vec::new();
     let mut byte = [0];
@@ -370,14 +376,19 @@ impl<'a> Client<'a> {
 
     /// The standing stream of the session.
     fn stream(&self) -> (u16, TcpStream) {
+        self.begin("GET", "")
+    }
+
+    fn begin(&self, method: &str, body: &str) -> (u16, TcpStream) {
         let bearer = format!("Bearer {}", self.token.unwrap());
         let headers = [
             ("Host", HOST),
-            ("Accept", "text/event-stream"),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
             ("Authorization", &bearer),
             ("Mcp-Session-Id", self.session.as_deref().unwrap()),
         ];
-        begin(self.port(), "GET", "/mcp", &headers)
+        begin(self.port(), method, "/mcp", &headers, body)
     }
 
     /// POST /send, as a script does it.
@@ -1031,6 +1042,32 @@ fn a_device_has_at_most_48_open_tasks() {
     until("a task that ended makes room", || {
         laptop.call("relay_await", args.clone()).is_ok()
     });
+}
+
+/// In a session a wait goes on after its connection is gone, so counting
+/// responses alone would let them pile up.
+#[test]
+fn waits_whose_client_hung_up_still_count() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    for id in 100..148 {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "relay_await", "arguments": {"agent": "orch-foo", "timeout_s": 600}}});
+        assert_eq!(laptop.begin("POST", &call.to_string()).0, 200);
+    }
+    let other = relay.device(LAPTOP);
+    let status = |client: &Client| client.call("relay_status", json!({}));
+    let mut refusal = String::new();
+    until("the 48 waits run", || {
+        refusal = status(&other).err().unwrap_or_default();
+        !refusal.is_empty()
+    });
+    assert!(refusal.contains("48 calls"), "{refusal}");
+    assert!(status(&relay.device(PHONE)).is_ok());
+    // The end of the session ends its waits.
+    let id = laptop.session.as_deref().unwrap();
+    laptop.http("DELETE", "/mcp", &[("Mcp-Session-Id", id)], "");
+    until("the places come back", || status(&other).is_ok());
 }
 
 #[test]
