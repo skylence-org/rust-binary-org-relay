@@ -476,11 +476,14 @@ fi
 #     would take the slot and two builds would run.
 scene ageout
 mkdir -p "$TMP/slowrm"
-printf '#!/bin/sh\ncase "$*" in *.claim.*) mkdir "$Q/rmonce" 2>/dev/null && sleep 8 ;; esac\nexec /bin/rm "$@"\n' >"$TMP/slowrm/rm"
+# Both stubs wait for the event, not for a time: with fixed sleeps the margin
+# was under 1 s, and on a busy box "held" cleared the lock itself (#50).
+printf '#!/bin/sh\nn=0\ncase "$*" in *.claim.*) mkdir "$Q/rmonce" 2>/dev/null && until [ -d "$Q/psonce" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done ;; esac\nexec /bin/rm "$@"\n' >"$TMP/slowrm/rm"
 chmod +x "$TMP/slowrm/rm"
-# "held" stops for 6 s, once, after it took the fresh claim and read the pid.
+# "held" stops, once, after it took the fresh claim and read the pid, until
+# "late" holds the slot.
 mkdir -p "$TMP/slowps"
-printf '#!/bin/sh\n[ -n "$(find "$Q"/lock.claim.* -mtime -1 2>/dev/null)" ] && mkdir "$Q/psonce" 2>/dev/null && sleep 6\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/slowps/ps"
+printf '#!/bin/sh\nn=0\n[ -n "$(find "$Q"/lock.claim.* -mtime -1 2>/dev/null)" ] && mkdir "$Q/psonce" 2>/dev/null && until [ -s "$Q/ran.log" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/slowps/ps"
 chmod +x "$TMP/slowps/ps"
 : >"$Q/lock.claim.$(id -u)"; touch -t 200001010000 "$Q/lock.claim.$(id -u)"
 export HOLD=14
@@ -489,9 +492,10 @@ unset HOLD
 export BUILD_SLOT_TEST_PAUSE_AFTER_MOVE=7
 call held "$TMP/slowps:$ABLE"; P2=$CPID
 unset BUILD_SLOT_TEST_PAUSE_AFTER_MOVE
-sleep 2
+# "third" comes only now: earlier, it could take the fresh claim itself.
+n=0; until [ -d "$Q/psonce" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done
 call third "$ABLE"; P3=$CPID
-cleared 25; c=$?
+cleared 40; c=$?
 [ $c -eq 0 ] || rm -rf "$Q/lock"
 wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
 if [ "$(cat "$Q/okmv.log")" = "$P1" ] && [ "$c$r1$r2$r3" = 0000 ] && [ -d "$Q/psonce" ] && [ "$(sort "$Q/ran.log" | tr '\n' ' ')" = "held late third " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
