@@ -1002,6 +1002,18 @@ for l in last loop; do
   DW="$TMP/links/$l" dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
   [ $RC -eq 0 ] && grep -q '^agent start lane-a ' "$HERDR_STUB_LOG" && ok "called through a directory symlink and .. ($l), the dispatch works" || bad "directory symlink, $l" "rc=$RC err=$ERR"
 done
+# The gauge and waker-ctl next to the script count for a linked call too.
+mkdir -p "$TMP/copy"; cp -R "$PLUGIN/scripts" "$TMP/copy/scripts"
+printf '#!/bin/sh\necho "tier-gauge: the stub refuses"\nexit 3\n' >"$TMP/copy/scripts/tier-gauge"
+printf '#!/bin/sh\n[ "$1" = present ] || echo "$*" >>"%s"\n' "$TMP/waker.log" >"$TMP/copy/scripts/waker-ctl"
+ln -s "$TMP/copy/scripts/dispatch-worker" "$TMP/links/copy"
+for how in scripts/dispatch-worker ../links/copy; do
+  DW="$TMP/copy/$how" JEV_STUB_ANSWERS=/dev/null dw --name lane-a --todo lane-a -- --permission-mode bypassPermissions
+  [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'refused by tier-gauge' && [ ! -s "$HERDR_STUB_LOG" ] && ok "a gauge that refuses stops the call of $how" || bad "gauge, $how" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+  : >"$TMP/waker.log"
+  DW="$TMP/copy/$how" dw --name lane-a --todo lane-a --wake-target orch-x --no-gauge -- --permission-mode bypassPermissions
+  [ $RC -eq 0 ] && grep -q '^register .*--lane lane-a --target orch-x' "$TMP/waker.log" && ok "waker-ctl registers the lane for the call of $how" || bad "waker, $how" "rc=$RC err=$ERR log=$(cat "$TMP/waker.log")"
+done
 # Placement needs the caller's pane. A shell that is not the orchestrator's
 # pane (an MCP tool shell, a daemon) has HERDR_PANE_ID empty; the split then
 # went to whatever pane herdr picked, in another workspace.
