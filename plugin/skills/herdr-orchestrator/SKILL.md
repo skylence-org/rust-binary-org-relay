@@ -121,6 +121,8 @@ Also: `herdr integration install claude` installs a session-identity hook for pa
 
    **NATIVE-ADDRESS HANDSHAKE (L6; Claude-kind lanes only).** A session cannot read its OWN native name (`ListAgents` lists everyone but the caller), so ping addresses travel by attribution. After dispatch: resolve the worker's row in `ListAgents` (newest session whose cwd is the lane tree), record it on the lane todo as `native: <name> [ref]`, then send ONE handshake ping — first contact carries the row's `name [ref]` verbatim — saying "handshake from <your-herdr-name>: pings are wakes, board+relay are the record; reply to this message's from address". The worker's reply address is the inbound wrapper's `from` attribute (`uds:/tmp/cc-socks/<pid>.sock`-style, bound to your process), copied verbatim — a brief cannot carry what you cannot read, and the attribution resolves without any `ListAgents` lookup (probe-measured 2026-08-12). No row in `ListAgents` (grok kind, feature off): skip the handshake, note `native: none` on the todo — relay + nudge net already cover.
 
+   **SESSION ID (a resume needs it, and nothing else identifies the session).** In the beat that records the native address, record the session of EVERY agent you start (worker, replacer, reviewer) on ITS OWN todo, before another agent starts in the same tree: `herdr agent list | jq -r '.result.agents[] | select(.name=="<lane>") | .agent_session.value'`, filed as `session: <uuid> name=<lane> cwd=<lane tree>`. Never take "the newest file in `~/.claude/projects/<cwd>`": a reviewer shares the lane tree, so the newest file is often the reviewer's. Measured 2026-12-24 (binary-skyline i1482, i1501): two resumes brought back the reviewers, who then fixed their own findings. FP: a live lane whose todo has no `session:` line; a `--resume` with a uuid that is not on that lane's todo.
+
 3. **SLEEP** only after ready work is in flight. A pending build, wait, or external is never a reason to idle the ORG: scan for independent unblocked todos and dispatch them first. End the turn only when every ready lane is in flight.
 
 4. **WAKE** (the await task settled with a message, a `[RELAY-NUDGE]` rang, a native ping (L6) started the turn, or the await timed out into a sweep): read the NEW board comments on EVERY in-flight lane first, not only the sender's (a ruling request posted on one lane's todo is otherwise first seen at that lane's DONE), then the waking lane's frame (`agent read --source visible`), then do exactly one of:
@@ -176,9 +178,14 @@ Also: `herdr integration install claude` installs a session-identity hook for pa
    filed ITSELF, hours earlier, on exactly that lane. A filing on a board you
    do not re-read is not a guard; only a procedure that forces the read is.
    RECOVERY when a session is killed anyway: a Claude worker resumes with its
-   context intact via `claude --resume <session-uuid>` in the lane's cwd (the
-   uuid is in the dispatch record and the session store; field-verified
-   2026-08-03). Recovery exists; it is never a reason the rule can relax.
+   context intact via `claude --resume <session-uuid>` in the lane's cwd
+   (field-verified 2026-08-03). The uuid is the `session:` line on that lane's
+   todo. Before resuming, check it:
+   `grep -m1 -o 'you own todo [a-z0-9-]*' ~/.claude/projects/*/<uuid>.jsonl`
+   must not name another todo (a replacer's pointer is worded differently: it
+   prints the phrase without a name). No `session:` line and the pane is gone:
+   dispatch a REPLACER, never guess. Recovery exists; it is never a reason the
+   rule can relax.
 
    TRANSITION — legacy waker rings: a prompt tagged `[RING g<gen>]` arriving on the composer is pre-relay traffic from a lane still waker-registered. It is a stale pointer: board first, drop it after the read, and `waker-ctl unregister --lane <slug>` so it is the last. The relay carries every live signal; no new lane is waker-registered. A `[RELAY-NUDGE]` is NOT in this class: it is the live net (L6), never a stale pointer — inbox first, then act.
 
@@ -327,6 +334,7 @@ Every row is a deviation this org actually produced; the local story always soun
 | "The ping landed, that's delivery" | A ping is a wake with no queue behind it. relay_send's `{"id":N}` is delivery; a ping with no relay row and no board line points at nothing durable (L6). |
 | "An idle await is free coverage" | Its timeout is a full turn over your whole context that does nothing but re-arm; four of them cost an afternoon (marketplace#1). Idle means no await; a native ping or the nudge net wakes you. |
 | "A ping after every relay_send is belt and braces" | `live_await: true` already woke the recipient in-process; the ping is a second turn for the same event. Ping only on `live_await: false` or a missing field — for a sender that stays awake (you); a worker's doorbell or blocker always pings once, its turn ends with the send. |
+| "The newest session file in the lane tree is the worker's" | A reviewer runs in the same tree. Resume only the uuid on the lane's `session:` line; none there means a REPLACER. |
 
 ### The reasoning trap (operator directive, 2026-08-03)
 
