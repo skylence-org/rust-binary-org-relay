@@ -21,7 +21,9 @@ else
 fi
 
 need "$ORG/scripts/jev-questions.json" '"tier-gauge"' '"review-gate"' "downgrade_bar" "gate_lines"
-need "$ORG/scripts/dispatch-worker" "tier-gauge" "--no-gauge" "TIER-GAUGE" "ADVISOR_UP"
+need "$ORG/scripts/dispatch-worker" "tier-gauge" "--no-gauge" "TIER-GAUGE" "ADVISOR_UP" '. "$HERE/pane-lib.sh"'
+need "$ORG/scripts/fleet-ctl" '. "$HERE/pane-lib.sh"'
+need "$ORG/scripts/pane-lib.sh" "pane_agent()" "trust_dialog_up()" "answer_trust()"
 need "$ORG/scripts/tier-gauge" "exit 3" "ungauged" "downgrade_bar"
 need "$ORG/scripts/review-gate-check" "MANDATORY-REVIEW" "WAIVABLE-UNGAUGED" "gate_lines"
 need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU" "BULK LANES"
