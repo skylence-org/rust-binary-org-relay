@@ -98,6 +98,7 @@ impl Relay {
             relay.configure(text);
         }
         before(&relay);
+        let configured = relay.dir.join("remote.json").exists();
         let child = daemon
             .env("ORG_RELAY_PORT", local.to_string())
             .env("ORG_RELAY_DB", relay.dir.join("relay.db"))
@@ -112,37 +113,61 @@ impl Relay {
             assert!(Instant::now() < deadline, "no daemon: {}", relay.stderr());
             std::thread::sleep(Duration::from_millis(50));
         }
+        // The other port is bound after the local one. A line says so, or why not.
+        let told = |log: &str| {
+            let mut lines = log.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+            lines.any(|l| l.contains("remote access"))
+        };
+        while configured && !told(&relay.stderr()) {
+            assert!(Instant::now() < deadline, "no word: {}", relay.stderr());
+            std::thread::sleep(Duration::from_millis(50));
+        }
         relay
     }
 
     fn configure(&self, text: &str) {
-        let path = self.dir.join("remote.json");
         let text = text
             .replace("$PORT", &self.remote.to_string())
             .replace("$LOCAL", &self.local.to_string());
-        std::fs::write(&path, text).unwrap();
-        self.mode(0o600);
+        // As the README has it: a new file, then mv.
+        std::fs::write(self.dir.join("new.json"), text).unwrap();
+        self.mode_of("new.json", 0o600);
+        std::fs::rename(self.dir.join("new.json"), self.dir.join("remote.json")).unwrap();
     }
 
     #[cfg(unix)]
     fn mode(&self, mode: u32) {
+        self.mode_of("remote.json", mode);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(&self, file: &str, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         let to = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(self.dir.join("remote.json"), to).unwrap();
+        std::fs::set_permissions(self.dir.join(file), to).unwrap();
     }
     #[cfg(not(unix))]
-    fn mode(&self, _: u32) {}
+    fn mode_of(&self, _: &str, _: u32) {}
 
     fn stderr(&self) -> String {
         std::fs::read_to_string(self.dir.join("stderr")).unwrap_or_default()
     }
 
     fn audit(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("audit.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        let log = std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap_or_default();
+        // The last line may be half written.
+        let whole = log.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+        whole.map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    /// The most memory the daemon has had, in MB.
+    #[cfg(target_os = "linux")]
+    fn peak_mb(&self) -> usize {
+        let pid = self.child.as_ref().unwrap().id();
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        let kb = line.unwrap().trim().trim_end_matches(" kB");
+        kb.parse::<usize>().unwrap() / 1000
     }
 
     fn on_mac(&self) -> Client<'_> {
@@ -329,8 +354,20 @@ impl<'a> Client<'a> {
         )
     }
 
-    fn rpc(&self, method: &str, mut params: Value) -> Value {
-        let answer = if self.session.is_some() {
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let answer = self.ask(method, params);
+        let text = answer
+            .body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .rfind(|l| l.starts_with('{'))
+            .unwrap_or(&answer.body);
+        serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("{method}: {e}: {} {}", answer.head, answer.body))
+    }
+
+    fn ask(&self, method: &str, mut params: Value) -> Answer {
+        if self.session.is_some() {
             self.post(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
         } else {
             let name = ["name", "taskId", "uri"]
@@ -350,15 +387,7 @@ impl<'a> Client<'a> {
                 headers.push(("Mcp-Name", &name));
             }
             self.http("POST", "/mcp", &headers, &message.to_string())
-        };
-        let text = answer
-            .body
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .rfind(|l| l.starts_with('{'))
-            .unwrap_or(&answer.body);
-        serde_json::from_str(text)
-            .unwrap_or_else(|e| panic!("{method}: {e}: {} {}", answer.head, answer.body))
+        }
     }
 
     /// Ok: the structured result. Err: the text of a refusal.
@@ -987,7 +1016,7 @@ fn a_device_sends_short_names_only() {
         message
     };
     let (fits, long) = ("a".repeat(128), "a".repeat(129));
-    for key in ["to", "lane", "kind"] {
+    for key in ["to", "lane"] {
         assert_eq!(laptop.post_send(message(key, &fits)).0, 200, "{key}");
         let refused = laptop.post_send(message(key, &long));
         assert_eq!(refused.0, 400, "{key}");
@@ -1026,44 +1055,510 @@ fn a_device_has_at_most_500_messages_unconsumed() {
     assert_eq!(laptop.post_send(message("orch-new")).0, 400);
 }
 
+fn mail(to: &str, body: &str) -> Value {
+    json!({"sender": "a", "to": to, "kind": "peer", "body": body})
+}
+
+fn ids(messages: &[Value]) -> Vec<i64> {
+    messages.iter().map(|m| m["id"].as_i64().unwrap()).collect()
+}
+
 #[test]
-fn a_device_has_at_most_8_mib_unconsumed_and_never_reads_more_at_once() {
+fn a_device_has_at_most_8_mib_unconsumed() {
     let relay = Relay::start(Some(GOOD));
     let laptop = relay.device(LAPTOP);
-    let megabyte = "x".repeat(1_000_000);
-    let message =
-        |body: &str| json!({"sender": "a", "to": "a@laptop", "kind": "peer", "body": body});
-    for n in 0..8 {
-        assert_eq!(laptop.post_send(message(&megabyte)).0, 200, "{n}");
+    let big = mail("a@laptop", &"x".repeat(100_000));
+    for n in 0..83 {
+        assert_eq!(laptop.post_send(big.clone()).0, 200, "{n}");
     }
-    let refused = laptop.post_send(message(&megabyte));
+    let refused = laptop.post_send(big.clone());
     assert_eq!(refused.0, 400);
     assert!(refused.1.contains("8 MiB"), "{}", refused.1);
-    assert_eq!(laptop.post_send(message("small")).0, 200);
-    assert_eq!(relay.on_mac().post_send(message(&megabyte)).0, 200);
+    assert_eq!(laptop.post_send(mail("a@laptop", "small")).0, 200);
+    assert_eq!(relay.on_mac().post_send(big.clone()).0, 200);
+    let first = json!({"agent": "a", "ids": [1]});
+    laptop.call("relay_consume", first).unwrap();
+    assert_eq!(laptop.post_send(big.clone()).0, 200);
+    assert_eq!(laptop.post_send(big).0, 400);
+}
 
-    // A task does not keep them all: it points to the inbox.
+/// A control character takes 6 bytes in the structured answer and 7 more in
+/// the text next to it.
+#[test]
+fn an_answer_to_a_device_is_at_most_1_mib_on_the_wire() {
+    let relay = Relay::start(Some(GOOD));
+    let body = "\u{1}".repeat(42_000);
+    for laptop in [relay.device(LAPTOP), relay.device(LAPTOP).open()] {
+        let mut sent = Vec::new();
+        for _ in 0..5 {
+            sent.push(laptop.send("a", "a@laptop", &body).unwrap()["id"].clone());
+        }
+        let mut read = Vec::new();
+        for (tool, args) in [
+            ("relay_inbox", json!({"agent": "a"})),
+            ("relay_await", json!({"agent": "a", "timeout_s": 5})),
+        ]
+        .iter()
+        .cycle()
+        .take(5)
+        {
+            let answer = laptop.ask("tools/call", json!({"name": tool, "arguments": args}));
+            let long = answer.body.len();
+            assert!(long < 1024 * 1024, "{tool}: {long} bytes on the wire");
+            let page = laptop.call(tool, args.clone()).unwrap();
+            let messages = page["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{tool}: the oldest one, and it is whole");
+            assert_eq!(messages[0]["body"], body.as_str());
+            assert_eq!(page["remaining"], 4 - read.len(), "{tool}");
+            read.push(messages[0]["id"].clone());
+            let done = json!({"agent": "a", "ids": ids(messages)});
+            laptop.call("relay_consume", done).unwrap();
+        }
+        assert_eq!(read, sent, "all of them, oldest first");
+        let all = json!({"agent": "a", "include_consumed": true});
+        let answer = laptop.ask(
+            "tools/call",
+            json!({"name": "relay_inbox", "arguments": all}),
+        );
+        assert!(answer.body.len() < 1024 * 1024, "{}", answer.body.len());
+        let page = laptop.call("relay_inbox", all).unwrap();
+        assert!(page["remaining"].as_u64().unwrap() >= 4, "consumed too");
+    }
+    // A long body from this Mac still arrives, and small mail comes a hundred at a time.
+    let long = "x".repeat(900_000);
+    relay.on_mac().send("m", "b@laptop", &long).unwrap();
+    for _ in 0..150 {
+        relay.on_mac().post_send(mail("b@laptop", "x"));
+    }
+    let laptop = relay.device(LAPTOP);
+    let first = laptop.inbox("b");
+    assert_eq!((first.len(), &first[0]["body"]), (1, &json!(long)));
+    let first = json!({"agent": "b", "ids": ids(&first)});
+    laptop.call("relay_consume", first).unwrap();
+    let page = laptop.call("relay_inbox", json!({"agent": "b"})).unwrap();
+    assert_eq!(
+        (&page["count"], &page["remaining"]),
+        (&json!(100), &json!(50))
+    );
+    let on_mac = relay
+        .on_mac()
+        .call("relay_inbox", json!({"agent": "b@laptop"}));
+    let on_mac = on_mac.unwrap();
+    assert_eq!(on_mac["count"], 150);
+    assert!(
+        on_mac.get("remaining").is_none(),
+        "the local answer is as it was"
+    );
+}
+
+#[test]
+fn a_body_from_a_device_is_at_most_128_kib() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let of = |len: usize| mail("orch-mac", &"x".repeat(len));
+    assert_eq!(laptop.post_send(of(128 * 1024)).0, 200);
+    // Over the limit of the body, and over that of the whole request.
+    for len in [128 * 1024 + 1, 300_000, 1_000_000] {
+        let refused = laptop.post_send(of(len));
+        assert!(refused.0 == 400 || refused.0 == 413, "{len}: {}", refused.0);
+        assert!(refused.1.contains("128 KiB"), "{len}: {}", refused.1);
+    }
+    let refused = laptop.call("relay_send", of(128 * 1024 + 1)).unwrap_err();
+    assert!(refused.contains("128 KiB"), "{refused}");
+    assert_eq!(relay.on_mac().post_send(of(1_000_000)).0, 200);
+}
+
+/// A few bytes of JSON can take a hundred times as much in memory, and rmcp
+/// keeps an initialize as long as the session.
+#[test]
+fn a_request_that_grows_in_memory_is_refused() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let session = laptop.session.as_deref().unwrap();
+    let dense = vec![json!({"a": 0}); 3000];
+    let numbers = vec![0; 3000];
+    let long = "x".repeat(50_000);
+    for junk in [json!(dense), json!(numbers), json!(long)] {
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {"experimental": {"x": {"y": junk}}},
+            "clientInfo": {"name": "test", "version": "1"}}});
+        let answer = laptop.http("POST", "/mcp", &[], &init.to_string());
+        assert_eq!(answer.status, 413, "{}", answer.body);
+        let wait = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "relay_await", "arguments": {"agent": "a", "timeout_s": 1, "junk": junk}}});
+        let with = [("Mcp-Session-Id", session)];
+        let answer = laptop.http("POST", "/mcp", &with, &wait.to_string());
+        assert_eq!(answer.status, 413, "{}", answer.body);
+    }
+    // In a message it is text, whatever it looks like.
+    let text = json!(dense).to_string();
+    laptop.send("a", "a@laptop", &text).unwrap();
+    assert_eq!(laptop.post_send(mail("a@laptop", &text)).0, 200);
+    assert_eq!(laptop.inbox("a")[0]["body"], text.as_str());
+}
+
+/// One session, 200 reads of a full inbox: 16 MB each before there was a limit.
+#[test]
+#[cfg(target_os = "linux")]
+fn reading_a_full_inbox_200_times_stays_within_150_mb() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    for _ in 0..83 {
+        laptop.post_send(mail("a@laptop", &"x".repeat(100_000)));
+    }
+    let read = json!({"name": "relay_inbox", "arguments": {"agent": "a"}});
+    for n in 1..=200 {
+        laptop.ask("tools/call", read.clone());
+        if n % 10 == 0 {
+            let peak = relay.peak_mb();
+            assert!(peak < 150, "{peak} MB after {n} reads");
+        }
+    }
+    say(&format!(
+        "200 reads in one session: peak {} MB",
+        relay.peak_mb()
+    ));
+}
+
+/// Past the test harness, which keeps what a passing test prints.
+#[cfg(target_os = "linux")]
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "MEASURED {text}");
+}
+
+/// Everything one device can pile up, one after the other and none given back.
+#[test]
+#[cfg(target_os = "linux")]
+fn one_device_stays_within_150_mb_whatever_it_does() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    for _ in 0..83 {
+        laptop.post_send(mail("a@laptop", &"x".repeat(100_000)));
+    }
+    let read = |id: usize| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "relay_inbox", "arguments": {"agent": "a"}}})
+        .to_string()
+    };
+    // Sessions, each with answers that a later request with the same id overtook.
+    let sessions: Vec<Client> = (0..32).map(|_| relay.device(LAPTOP).open()).collect();
+    for session in &sessions {
+        let overtaken: Vec<_> = (0..6).map(|_| session.begin("POST", &read(5))).collect();
+        drop(overtaken);
+    }
+    say(&format!(
+        "32 sessions with overtaken answers: peak {} MB",
+        relay.peak_mb()
+    ));
+    // Settled tasks, as many as fit.
+    let tasks = relay.device(LAPTOP).with_tasks();
+    for _ in 0..10 {
+        let _ = tasks.call("relay_await", json!({"agent": "a", "timeout_s": 5}));
+    }
+    say(&format!("and settled tasks: peak {} MB", relay.peak_mb()));
+    // Waits with as much as they may carry, their clients gone.
+    let junk: Vec<Value> = (0..105).map(|_| json!({"a": 0})).collect();
+    let wait = |id: usize, agent: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "relay_await",
+            "arguments": {"agent": agent, "timeout_s": 600, "junk": junk, "more": "x".repeat(28_000)}}})
+    };
+    for id in 100..130 {
+        let begun = sessions[id % 32].begin("POST", &wait(id, "quiet").to_string());
+        assert_eq!(begun.0, 200);
+    }
+    for id in 200..248 {
+        let params = wait(id, "quiet")["params"].clone();
+        tasks.rpc("tools/call", params);
+    }
+    say(&format!(
+        "and 30 waits and 48 tasks: peak {} MB",
+        relay.peak_mb()
+    ));
+    // Answers that nobody reads, more of them than the kernel takes over.
+    let mut unread = Vec::new();
+    for n in 0..48 {
+        let mut stream = TcpStream::connect(("127.0.0.1", relay.remote)).unwrap();
+        let (session, body) = (sessions[n % 32].session.as_deref().unwrap(), read(n + 300));
+        let one = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {LAPTOP}\r\n\
+             Mcp-Session-Id: {session}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(one.repeat(8).as_bytes()).unwrap();
+        unread.push(stream);
+    }
+    std::thread::sleep(Duration::from_secs(10));
+    let peak = relay.peak_mb();
+    say(&format!(
+        "and 48 connections that do not read: peak {peak} MB"
+    ));
+    let started = Instant::now();
+    relay.on_mac().send("orch-mac", "orch-foo", "one").unwrap();
+    say(&format!("a local send meanwhile: {:?}", started.elapsed()));
+    assert!(peak < 150, "{peak} MB");
+}
+
+/// The database of the daemon, to put in quickly what a device takes long for.
+fn rows(relay: &Relay, sender: &str, count: usize, body: &str) {
+    let mut db = rusqlite::Connection::open(relay.dir.join("relay.db")).unwrap();
+    let all = db.transaction().unwrap();
+    for _ in 0..count {
+        let now = "2099-01-01T00:00:00Z";
+        let row = (now, sender, body);
+        let sql = "INSERT INTO messages (ts, sender, recipient, kind, body, consumed_at)
+             VALUES (?1, ?2, 'a@laptop', 'peer', ?3, ?1)";
+        all.execute(sql, row).unwrap();
+    }
+    all.commit().unwrap();
+}
+
+#[test]
+fn the_database_holds_at_most_64_mib_from_one_device() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    // Send, consume, repeat: consumed mail stays for the retention time.
+    let big = mail("a@laptop", &"x".repeat(100_000));
+    let mut sent = 0;
+    let refused = loop {
+        let answer = laptop.post_send(big.clone());
+        if answer.0 != 200 {
+            break answer.1;
+        }
+        sent += 1;
+        assert!(sent < 700, "still no limit after {sent}");
+        let id = serde_json::from_str::<Value>(&answer.1).unwrap()["id"].clone();
+        let done = json!({"agent": "a", "ids": [id]});
+        laptop.call("relay_consume", done).unwrap();
+    };
+    assert!(sent > 600, "refused after {sent}");
+    assert!(refused.contains("64 MiB"), "{refused}");
+    assert!(refused.contains("retention"), "{refused}");
+    assert!(laptop
+        .send("other", "orch-mac", &"x".repeat(100_000))
+        .is_err());
+    let size = |file: &str| std::fs::metadata(relay.dir.join(file)).map_or(0, |m| m.len());
+    let files = size("relay.db") + size("relay.db-wal");
+    assert!(files < 75 * 1024 * 1024, "{files} bytes on disk");
+    for other in [relay.device(PHONE), relay.on_mac()] {
+        assert_eq!(other.post_send(big.clone()).0, 200);
+    }
+}
+
+/// A message of one byte takes far more than that.
+#[test]
+fn small_messages_count_for_what_they_take() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    rows(&relay, "a@laptop", 16_000, "x");
+    assert_eq!(laptop.post_send(mail("orch-mac", "x")).0, 200);
+    rows(&relay, "b@laptop", 400, "x");
+    let refused = laptop.post_send(mail("orch-mac", "x"));
+    assert_eq!(refused.0, 400);
+    assert!(refused.1.contains("64 MiB"), "{}", refused.1);
+    assert_eq!(relay.device(PHONE).post_send(mail("orch-mac", "x")).0, 200);
+}
+
+#[test]
+fn a_device_consumes_at_most_1000_ids_in_one_call() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let consume = |client: &Client, count: usize| {
+        let ids: Vec<usize> = (1_000_000..1_000_000 + count).collect();
+        client.call("relay_consume", json!({"agent": "a", "ids": ids}))
+    };
+    assert_eq!(consume(&laptop, 1000).unwrap()["of"], 1000);
+    let refused = consume(&laptop, 1001).unwrap_err();
+    assert!(refused.contains("1000"), "{refused}");
+    assert_eq!(consume(&relay.on_mac(), 1001).unwrap()["of"], 1001);
+    // The audit line of the device is short, that of the Mac as it was.
+    let audit = relay.audit();
+    let lines = audit.iter().filter(|e| e["event"] == "consume");
+    let listed = lines.map(|e| (e["requested"].clone(), e["ids"].as_array().unwrap().len()));
+    let listed: Vec<_> = listed.collect();
+    assert_eq!(listed, [(json!(1000), 20), (json!(1001), 1001)]);
+}
+
+/// The oldest results go within hours, so until then a device that asks for a
+/// task gets a call that waits.
+#[test]
+fn a_device_whose_tasks_are_full_gets_a_call_instead() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
     let tasks = relay.device(LAPTOP).with_tasks();
     let args = json!({"agent": "a", "timeout_s": 5});
-    let task = tasks.call("relay_await", args).unwrap();
-    let ask = json!({"taskId": task["taskId"]});
-    let mut kept = String::new();
-    until("the task settles", || {
-        kept = tasks.rpc("tasks/get", ask.clone()).to_string();
-        kept.contains("completed")
-    });
-    assert!(kept.contains("read relay_inbox"), "{} bytes", kept.len());
+    for size in [100_000, 10_000, 1000, 1] {
+        for _ in 0..4 {
+            laptop.send("a", "a@laptop", &"x".repeat(size)).unwrap();
+        }
+        // Tasks that settle at once, until one of this size no longer fits.
+        for n in 0.. {
+            assert!(n < 100, "tasks of {size} never fill it");
+            let begun = tasks.call("relay_await", args.clone()).unwrap();
+            if begun["taskId"].is_null() {
+                assert_eq!(begun["count"], 4, "a held call with the mail: {begun}");
+                assert!(relay
+                    .device(PHONE)
+                    .with_tasks()
+                    .call("relay_await", args.clone())
+                    .unwrap()["taskId"]
+                    .is_string());
+                return;
+            }
+            let ask = json!({"taskId": begun["taskId"]});
+            let mut kept = String::new();
+            until("the task settles", || {
+                kept = tasks.rpc("tasks/get", ask.clone()).to_string();
+                kept.contains("completed")
+            });
+            if size > 1 && kept.contains("read relay_inbox") {
+                break;
+            }
+        }
+        let done = json!({"agent": "a", "ids": ids(&laptop.inbox("a"))});
+        laptop.call("relay_consume", done).unwrap();
+    }
+    panic!("the device never ran full");
+}
 
-    let messages = laptop.inbox("a");
-    assert_eq!(messages.len(), 10);
-    let ids: Vec<&Value> = messages.iter().map(|m| &m["id"]).collect();
-    let consumed = laptop.call("relay_consume", json!({"agent": "a", "ids": ids}));
-    assert_eq!(consumed.unwrap()["consumed"], 10);
-    assert_eq!(laptop.post_send(message(&megabyte)).0, 200);
-    let all = json!({"agent": "a", "include_consumed": true});
-    let refusal = laptop.call("relay_inbox", all).unwrap_err();
-    assert!(refusal.contains("8 MiB"), "{} bytes", refusal.len());
-    assert_eq!(laptop.inbox("a").len(), 1);
+/// A keep-alive connection on which nothing is asked, and one with answers
+/// that nobody reads.
+#[test]
+fn a_device_that_lost_its_token_loses_its_connections() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_CHECK_S", "1");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    for _ in 0..20 {
+        relay
+            .on_mac()
+            .post_send(mail("a@laptop", &"x".repeat(100_000)));
+    }
+    let ask = |token: &str, line: &str, body: &str, times: usize| {
+        let mut stream = TcpStream::connect(("127.0.0.1", relay.remote)).unwrap();
+        let one = format!(
+            "{line} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: relay_inbox\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(one.repeat(times).as_bytes()).unwrap();
+        stream
+    };
+    let read = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+        "name": "relay_inbox", "arguments": {"agent": "a"}, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}}}})
+    .to_string();
+    let mut idle = ask(LAPTOP, "GET /health", "", 1);
+    let mut phone = ask(PHONE, "GET /health", "", 1);
+    let mut unread = ask(LAPTOP, "POST /mcp", &read, 40);
+    // Half a request: the daemon waits for the rest.
+    let mut half = TcpStream::connect(("127.0.0.1", relay.remote)).unwrap();
+    let head = format!(
+        "POST /send HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {LAPTOP}\r\n\
+         Content-Length: 1000\r\n\r\n{{"
+    );
+    half.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    relay.configure(ONLY_PHONE);
+    assert!(ends(&mut idle, Duration::from_secs(15)), "the idle one");
+    assert!(ends(&mut half, Duration::from_secs(15)), "half a request");
+    let mut all = Vec::new();
+    let wait = Some(Duration::from_secs(15));
+    unread.set_read_timeout(wait).unwrap();
+    let end = unread.read_to_end(&mut all).map_err(|e| e.kind());
+    let closed = matches!(end, Ok(_) | Err(std::io::ErrorKind::ConnectionReset));
+    assert!(closed, "the unread one: {end:?}");
+    let answers = String::from_utf8_lossy(&all);
+    let answers = answers.matches("HTTP/1.1 200").count();
+    assert!(answers < 40, "all {answers} answers came");
+    assert!(!ends(&mut phone, Duration::from_secs(4)), "the phone's");
+}
+
+/// The file while somebody writes over it: no reason to end anybody's wait.
+#[test]
+fn a_file_caught_half_written_ends_nobody_the_first_time() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_CHECK_S", "3");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    let phone = relay.device(PHONE).open();
+    let mut stream = phone.stream();
+    assert_eq!(stream.0, 200);
+    let broken = || std::fs::write(relay.dir.join("remote.json"), "{").unwrap();
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| {
+            let args = json!({"agent": "orch-wait", "timeout_s": 60});
+            relay.device(PHONE).open().call("relay_await", args)
+        });
+        wait_for(&relay, "orch-wait@phone");
+        for _ in 0..3 {
+            broken();
+            assert_eq!(phone.health(), 401, "nobody new gets in");
+            std::thread::sleep(Duration::from_millis(2500));
+            relay.configure(GOOD);
+            std::thread::sleep(Duration::from_millis(4000));
+        }
+        assert!(!wait.is_finished());
+        // Twice in a row is no accident.
+        broken();
+        let refusal = wait.join().unwrap().unwrap_err();
+        assert!(refusal.contains("cannot read"), "{refusal}");
+        assert!(!refusal.contains("no longer has access"), "{refusal}");
+    });
+    assert!(ends(&mut stream.1, Duration::from_secs(10)));
+}
+
+#[test]
+fn a_file_that_is_gone_ends_everybody_at_once() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_CHECK_S", "4");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| {
+            let args = json!({"agent": "orch-wait", "timeout_s": 60});
+            relay.device(PHONE).open().call("relay_await", args)
+        });
+        wait_for(&relay, "orch-wait@phone");
+        std::fs::remove_file(relay.dir.join("remote.json")).unwrap();
+        let started = Instant::now();
+        let refusal = wait.join().unwrap().unwrap_err();
+        assert!(refusal.contains("no longer has access"), "{refusal}");
+        assert!(started.elapsed() < Duration::from_millis(7500));
+    });
+}
+
+/// One place left, many senders at the same moment: one of them gets it.
+#[test]
+fn two_sends_at_once_do_not_both_take_the_last_place() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    for _ in 0..499 {
+        laptop.post_send(mail("a@laptop", "x"));
+    }
+    for round in 0..8 {
+        let together = std::sync::Barrier::new(12);
+        let sent = std::thread::scope(|scope| {
+            let senders: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        together.wait();
+                        relay.device(LAPTOP).post_send(mail("a@laptop", "x")).0
+                    })
+                })
+                .collect();
+            let answers = senders.into_iter().map(|s| s.join().unwrap());
+            answers.filter(|status| *status == 200).count()
+        });
+        assert_eq!(sent, 1, "round {round}");
+        let oldest = json!({"agent": "a", "ids": ids(&laptop.inbox("a")[..1])});
+        assert_eq!(laptop.call("relay_consume", oldest).unwrap()["consumed"], 1);
+    }
 }
 
 #[test]
@@ -1111,9 +1606,13 @@ fn waits_whose_client_hung_up_still_count() {
 }
 
 #[test]
-fn a_device_does_not_speak_as_the_operator() {
+fn a_device_sends_only_the_kinds_of_the_list() {
     let relay = Relay::start(Some(GOOD));
     let laptop = relay.device(LAPTOP);
+    let message = |kind| json!({"sender": "a", "to": "orch-old", "kind": kind, "body": "x"});
+    for kind in "doorbell ring blocker incident peer question answer job other".split(' ') {
+        assert_eq!(laptop.post_send(message(kind)).0, 200, "{kind}");
+    }
     let message = |kind| json!({"sender": "a", "to": "orch-mac", "kind": kind, "body": "x"});
     for kind in [
         "operator",
@@ -1122,6 +1621,12 @@ fn a_device_does_not_speak_as_the_operator() {
         " operator ",
         "oper ator",
         "operator\u{200b}",
+        "0perator",
+        "\u{43e}perator",
+        "the operator",
+        "OPERATOR GO",
+        "approval",
+        "Peer",
     ] {
         assert_eq!(laptop.post_send(message(kind)).0, 400, "{kind:?}");
         assert!(laptop.call("relay_send", message(kind)).is_err());
