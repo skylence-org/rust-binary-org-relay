@@ -194,6 +194,21 @@
 # pane>, <why>]. Refused when the todo is verified/complete or the lane tree
 # is missing.
 #
+# SESSIONS (1.10.22, marketplace#20): every claude start gets its own
+# --session-id <uuid> from this script, so a killed or parked lane can come back
+# with its context. An agent arg --session-id names the id of the first start;
+# --resume, -r, --continue and -c keep the session they pick, and nothing is
+# added. No uuidgen and no /proc/sys/kernel/random/uuid: no id, one line on
+# stderr, and the start goes on without one. Before each start the script files
+# `session: <uuid> name=<agent> cwd=<lane tree>` on the todo and adds one
+# tab-separated line to $HERDR_ORG_ROOT/sessions.tsv:
+#   slug  name  uuid  cwd  pane  started(UTC)  state  args
+# (slug is - without --todo; args are the agent args without --session-id).
+# state: starting, live, failed (no agent came up: never resumed), unknown (herdr
+# could not be asked), closed (reaped by --relaunch). An id is used for one start
+# only: a busy-pane retry, a retry in a fresh split and a --relaunch each get
+# their own id and line.
+#
 # A Claude lane worker also needs full-auto args, which are NOT applied for you:
 #   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
 #     -- --permission-mode bypassPermissions
@@ -291,6 +306,10 @@ RELAY_TO=""
 LAUNCH_MAX="${DISPATCH_LAUNCH_MAX:-900}"
 NO_ADVISOR=0
 REVIEWER=0
+SESSION=""        # the session id of the current start
+SESSION_KEEP=0    # 1: the agent args pick the session, no id is made
+SESSION_OPEN=""   # the id filed for a start whose outcome is not known yet
+SESS="${HERDR_ORG_ROOT:-}/sessions.tsv"
 # pane-lib.sh is next to this script, also when it is called through a symlink.
 self=$0
 while [ -L "$self" ]; do
@@ -321,6 +340,67 @@ usage() {
 # was missed and a second --effort medium appended).
 arg_value() {
   printf '%s\n' "$2" | awk -v f="$1" '{for(i=1;i<=NF;i++){ if($i==f && i<NF){print $(i+1); exit} if(index($i, f "=")==1){print substr($i, length(f)+2); exit} }}'
+}
+
+# SESSIONS (header).
+is_uuid() { printf '%s' "$1" | grep -qE '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'; }
+# A new lower-case uuid, or nothing.
+new_uuid() {
+  nu=$(uuidgen 2>/dev/null) || nu=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || nu=""
+  nu=$(printf '%s' "$nu" | tr 'A-F' 'a-f')
+  if is_uuid "$nu"; then printf '%s\n' "$nu"; fi
+}
+# sessions.tsv has several writers (dispatches run side by side), and a state
+# change rewrites the file: one O_EXCL lock. It is held for milliseconds, so a
+# lock that stays for 5 s was left by a killed writer and is removed once.
+sess_lock() {
+  sl_i=0
+  until ( set -C; : >"$SESS.lock" ) 2>/dev/null; do
+    sl_i=$((sl_i + 1))
+    [ "$sl_i" -ne 50 ] || rm -f "$SESS.lock"
+    [ "$sl_i" -lt 60 ] || { echo "dispatch-worker: WARNING: $SESS cannot be written (lock $SESS.lock)" >&2; return 1; }
+    sleep 0.1
+  done
+}
+# Field $2 of the line of session $1, or nothing.
+sess_get() {
+  [ -f "$SESS" ] || return 0
+  awk -F'\t' -v u="$1" -v f="$2" '$3 == u { v = $f } END { print v }' "$SESS"
+}
+# Session $1 is in state $2, in pane $3 (empty: the pane it had). Its line is
+# changed in place, or added when it has none.
+sess_set() {
+  sess_lock || return 0
+  if [ -n "$(sess_get "$1" 3)" ]; then
+    awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" '$3 == u { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
+  else
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$EXTRA_ARGS" >>"$SESS"
+  fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
+  rm -f "$SESS.lock"
+}
+# The id of the next start ($1, else a new one), in START_ARGS. A session the
+# agent args pick stays.
+next_session() {
+  START_ARGS=$EXTRA_ARGS
+  [ "$SESSION_KEEP" -eq 0 ] || return 0
+  SESSION=${1:-$(new_uuid)}
+  if [ -n "$SESSION" ]; then START_ARGS="$EXTRA_ARGS --session-id $SESSION"
+  else echo "dispatch-worker: no uuidgen and no /proc/sys/kernel/random/uuid: $NAME starts without a session id." >&2; fi
+}
+# On record before the start, so a dispatch that is killed leaves the id behind.
+file_session() {
+  [ -n "$SESSION" ] || return 0
+  SESSION_OPEN=$SESSION
+  sess_set "$SESSION" starting "$pane_id"
+  [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
+  "$BOARD" comment "$TODO" "session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >/dev/null 2>&1 \
+    || echo "dispatch-worker: WARNING: not filed on $TODO: session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >&2
+}
+# The start behind SESSION_OPEN ended in state $1.
+settle_session() {
+  [ -n "$SESSION_OPEN" ] || return 0
+  sess_set "$SESSION_OPEN" "$1"
+  SESSION_OPEN=""
 }
 
 # The doctrine's default effort for a model (1.9.0, see the header).
@@ -415,6 +495,7 @@ if [ -n "$RELAUNCH" ]; then
   [ "${in_ws:-0}" -gt 0 ] 2>/dev/null || refuse "pane $OLD_PANE is not in this workspace's pane list"
   label=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '.result.panes[]? | select(.pane_id == $p) | .label // empty' 2>/dev/null | head -1) || label=""
   AGENT_CWD=$(printf '%s' "$agent_json" | jq -r '.result.agent.cwd // empty' 2>/dev/null) || AGENT_CWD=""
+  OLD_SESSION=$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_session.value // empty' 2>/dev/null) || OLD_SESSION=""
   if [ -z "$TODO" ]; then
     case "$label" in "$NAME: "*) TODO=${label#"$NAME: "} ;; esac
   fi
@@ -594,6 +675,23 @@ case "$DEFAULTED" in
     fi ;;
 esac
 
+# SESSIONS (header): what the agent args say about the session. A --session-id
+# of the caller leaves EXTRA_ARGS: it is for the first start only.
+OWN_SESSION=$(arg_value --session-id "$EXTRA_ARGS")
+case " $EXTRA_ARGS " in
+  *" --resume "*|*" --resume="*|*" -r "*|*" --continue "*|*" -c "*)
+    SESSION_KEEP=1
+    SESSION=$OWN_SESSION
+    # A fork gets an id nobody here knows, unless --session-id names it.
+    case " $EXTRA_ARGS " in *" --fork-session "*) ;; *)
+      [ -n "$SESSION" ] || SESSION=$(arg_value --resume "$EXTRA_ARGS")
+      [ -n "$SESSION" ] || SESSION=$(arg_value -r "$EXTRA_ARGS") ;;
+    esac
+    is_uuid "$SESSION" || SESSION="" ;;
+  *) [ -z "$OWN_SESSION" ] || EXTRA_ARGS=$(printf ' %s' "$EXTRA_ARGS" | sed 's/ --session-id[ =][^ ]*//; s/^ //') ;;
+esac
+next_session "$OWN_SESSION"
+
 # Without it the worker's board calls fail (board has no default org since
 # 0.1.6; before that they silently landed in ~/.herdr-org/default and lost
 # milestones, marketplace#125): fail at spawn time instead. Skyline-routed
@@ -661,7 +759,7 @@ fi
 # args; matches the live capture pinned in the test suite).
 launch_len() {
   q=$(printf '%s' "$1" | tr -cd "'" | wc -c | tr -d ' ')
-  b=$(printf '%s %s' "$EXTRA_ARGS" "$1" | wc -c | tr -d ' ')
+  b=$(printf '%s %s' "$START_ARGS" "$1" | wc -c | tr -d ' ')
   echo $(( 7 + b + 2 + 3 * q ))
 }
 POINTER_FILED=0
@@ -732,6 +830,7 @@ wait_name_release() {
 if [ -n "$OLD_PANE" ]; then
   [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
   $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || { echo "dispatch-worker: --relaunch $NAME: herdr pane close $OLD_PANE failed" >&2; exit 1; }
+  [ -z "$(sess_get "$OLD_SESSION" 3)" ] || sess_set "$OLD_SESSION" closed
   [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE reaped, $WHY]** $NAME closed for a relaunch at model=$MODEL" >/dev/null 2>&1 || true; }
   wait_name_release "the --relaunch reap"
 fi
@@ -922,6 +1021,7 @@ release_claim() {
 on_exit() {
   stop_start
   [ -z "$START_LOG" ] || rm -f "$START_LOG"
+  [ "$STARTED" -eq 1 ] || settle_session failed
   close_split
   release_claim
 }
@@ -944,7 +1044,7 @@ trap 'exit 130' INT TERM
 # treated as echo only when it is ABOVE the first TUI-shaped row (#31): that
 # row and every row below it are the TUI, whatever the pointer names.
 frame_seen() {
-  fs_typed=$(printf 'claude %s %s' "$EXTRA_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
+  fs_typed=$(printf 'claude %s %s' "$START_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
   printf '%s\n' "$1" | DW_TYPED=$fs_typed awk '
     function shape(r) {
       sub(/^[ \t]+/, "", r)
@@ -1050,9 +1150,10 @@ while :; do
     # with the prompt auto-submitted as the first message (documented CLI
     # behavior), so nothing is typed into the composer (L11).
     start_rc=0
-    if [ -n "$EXTRA_ARGS" ]; then
+    file_session
+    if [ -n "$START_ARGS" ]; then
       # shellcheck disable=SC2086
-      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $EXTRA_ARGS "$PROMPT" || start_rc=$?
+      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $START_ARGS "$PROMPT" || start_rc=$?
     else
       start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- "$PROMPT" || start_rc=$?
     fi
@@ -1067,6 +1168,8 @@ while :; do
     esac
     tries=$((tries + 1))
     [ "$tries" -lt 10 ] || break
+    settle_session failed
+    next_session
     sleep 1
   done
   [ "$start_rc" -eq 0 ] && break
@@ -1131,6 +1234,7 @@ while :; do
     # herdr cannot be asked: closing could kill a worker, retrying could start a
     # second one on this todo. Leave the pane, name it, stop.
     STARTED=1
+    settle_session unknown
     left="herdr agent list could not be read, so pane $dead is NOT closed and NOT retried (a worker may be running there)"
     if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
       "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: ${why_txt:-agent start $why on pane $dead: $START_ERR}; $left" >/dev/null 2>&1 || true
@@ -1169,6 +1273,8 @@ while :; do
     # The name is still bound to the dead pane for a beat (same wait as
     # --relaunch): start the retry only once herdr has released it.
     wait_name_release "the failed start was closed"
+    settle_session failed
+    next_session
     ATTEMPT=2
     continue
   fi
@@ -1185,6 +1291,7 @@ while :; do
   exit 1
 done
 STARTED=1
+settle_session live
 
 # Lane marker (org-stop-gate.sh): org-lane-mark.sh sees only a dispatch typed
 # into the tool call, never one run from inside a script, so record the lane
@@ -1267,7 +1374,7 @@ if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
 fi
 
-printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s}\n' \
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s,"session":%s}\n' \
   "$(printf '%s' "$NAME" | jq -Rs .)" \
   "$(printf '%s' "$pane_id" | jq -Rs .)" \
   "$(printf '%s' "$KIND" | jq -Rs .)" \
@@ -1291,5 +1398,6 @@ printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effo
   "$([ "$POINTER_FILED" -eq 1 ] && echo true || echo false)" \
   "$(launch_len "$PROMPT")" \
   "$ATTEMPT" \
-  "$(printf '%s' "$RECOVERED" | jq -Rs .)"
+  "$(printf '%s' "$RECOVERED" | jq -Rs .)" \
+  "$(printf '%s' "$SESSION" | jq -Rs .)"
 [ "$EXIT_RC" -eq 0 ] || exit "$EXIT_RC"

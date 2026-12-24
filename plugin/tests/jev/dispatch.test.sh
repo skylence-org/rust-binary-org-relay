@@ -24,7 +24,8 @@
 # JSON) | nopane (agent_pane_not_found JSON) | namenf (agent_name_not_found:
 # the agent came up, so NOT a usage error) | notready (agent_not_ready, the
 # trust dialog is up). The three usage shapes are the real ones captured on
-# herdr 0.9.5 (#23).
+# herdr 0.9.5 (#23). busy-once: the first call finds no shell prompt yet
+# (agent_pane_busy), the next one starts.
 # HERDR_STUB_CLOSE_FAIL=1 makes every `pane close` fail (review I2); set to a
 # pane id, only that pane's close fails (review I2-r2: the relaunch's old
 # pane still closes).
@@ -48,6 +49,7 @@
 # `agent start` until HERDR_STUB_LOG.release exists, then fails like `bad`, so a test
 # can run a second dispatch while the first one waits. The split counter and the
 # registry are under one lock, so simultaneous calls keep both right (#35).
+# HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -92,6 +94,7 @@ case "$1 $2" in
     n=$(grep -c '^agent start' "$HERDR_STUB_LOG")
     case "${HERDR_STUB_START:-}" in
       timeout-once) [ "$n" -le 1 ] && { echo 'error: timed out waiting for agent startup' >&2; exit 1; } ;;
+      busy-once) [ "$n" -le 1 ] && { echo '{"error":{"code":"agent_pane_busy","message":"pane is not an available shell"}}' >&2; exit 1; } ;;
       slow) sleep 2 ;;
       hang) echo $$ >"$HERDR_STUB_LOG.startpid"; exec sleep 60 ;;
       timeout) echo 'error: timed out waiting for agent startup' >&2; exit 1 ;;
@@ -137,7 +140,7 @@ case "$1 $2" in
     if [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG"; then
       echo '{"error":{"code":"agent_not_found","message":"agent target lane-a not found"},"id":"cli:agent:get"}'; exit 1
     fi
-    printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s"}}}\n' "${HERDR_STUB_AGENT_PANE:-w1:p5}" "${HERDR_STUB_CWD:-/nonexistent}" ;;
+    printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s","agent_session":{"value":"%s"}}}}\n' "${HERDR_STUB_AGENT_PANE:-w1:p5}" "${HERDR_STUB_CWD:-/nonexistent}" "${HERDR_STUB_SESSION:-}" ;;
   "pane rename") exit 0 ;;
   "pane read")   printf '%s' "${HERDR_STUB_PANE_FRAME:-}" ;;
   *)             exit 0 ;;
@@ -386,7 +389,8 @@ EOF
 )
 dw --name lane-a --no-gauge --prompt 'you own todo m6-probe-lane. It'"'"'s a probe: "quoted" $HOME & | ; chars, board get m6-probe-lane.' -- --model sonnet --effort medium --permission-mode bypassPermissions
 tb=$(printf '%s' "$TYPED" | wc -c | tr -d ' ')
-[ $RC -eq 0 ] && [ "$tb" = 173 ] && printf '%s' "$OUT" | jq -e --argjson t "$tb" '.launch_bytes == $t' >/dev/null && ok "launch_len equals the live-captured herdr typed line (173 bytes, review M6)" || bad "typed line pin" "rc=$RC tb=$tb out=$OUT"
+# The capture is older than ` --session-id <uuid>` (marketplace#20), which costs 50 bytes.
+[ $RC -eq 0 ] && [ "$tb" = 173 ] && printf '%s' "$OUT" | jq -e --argjson t "$((tb + 50))" '.launch_bytes == $t' >/dev/null && ok "launch_len equals the live-captured herdr typed line (173 bytes, review M6) plus 50 for the session id" || bad "typed line pin" "rc=$RC tb=$tb out=$OUT"
 np=$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')
 DISPATCH_LAUNCH_MAX=300 dw --name lane-a --todo lane-a --no-gauge --prompt "$(printf 'x%.0s' $(seq 1 400))" -- --permission-mode bypassPermissions
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'custom --prompt over budget is refused' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && [ "$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')" = "$np" ] && ok "over-budget custom --prompt WITH a todo: refused, nothing filed as [POINTER] (review M3)" || bad "budget prompt todo" "rc=$RC err=$ERR"
@@ -433,12 +437,13 @@ if [ $RC -eq 3 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! g
 # echo, never the TUI. P1: restore output interleaved into the echo, the
 # continuation row starting with "? for shortcuts".
 P29="you own todo lane-a: check the ? for shortcuts footer and the esc to interrupt spinner"
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+S29=29292929-2929-4929-8929-292929292929
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high --session-id $S29 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --session-id $S29 --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#29 F6 P1 interleaved echo, row starting with a footer phrase: bare shell, closed + retried once"; else bad "#29 F6 P1 interleaved" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # P2: soft wrap with the trailing space trimmed, so the joined rows lose a
 # space and the quoted-pointer cut misses.
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high --session-id $S29 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --session-id $S29 --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, bare shell, no agent]**'; then ok "#29 F6 P2 trimmed soft wrap, row starting with esc to interrupt: bare shell, closed + retried once"; else bad "#29 F6 P2 trimmed wrap" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # REAL FRAMES (marketplace#29), captured 2026-12-01 from herdr 0.7.5
@@ -940,7 +945,8 @@ S=$(startline)
 bd create lane-e4 --title "e4" --body-file "$TMP/brief.md"
 printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-e4 --stdin
 printf '**[BOUNCE 4 / ESCALATION]**\nDIGEST\n- tier-up\n' | bd comment lane-e4 --stdin
-dw --name lane-e4 --todo lane-e4 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+# The long temp paths put this pointer near the 900-byte budget, which is not the subject here.
+DISPATCH_LAUNCH_MAX=1000 dw --name lane-e4 --todo lane-e4 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
 S=$(startline)
 [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == 4' >/dev/null && printf '%s' "$S" | grep -qF '[BOUNCE 4 / ESCALATION]' && ! printf '%s' "$S" | grep -qF '4/3' && ok "round 4: the pointer names the [BOUNCE 4 / ESCALATION] comment, never 4/3" || bad "escalation" "rc=$RC out=$OUT start=$S"
 # Parity: dispatch-worker's round is tier-gauge's round, same todo.
@@ -1027,6 +1033,64 @@ HERDR_PANE_ID= dw --name lane-p --todo lane-p --direction right --no-gauge -- --
 unset HERDR_WORKSPACE_ID
 HERDR_PANE_ID=wq9:p1 dw --name lane-p --todo lane-p --no-gauge -- --permission-mode bypassPermissions
 grep -q '^pane list --workspace wq9$' "$HERDR_STUB_LOG" && grep -q '^pane split --pane wq9:p1 ' "$HERDR_STUB_LOG" && ok "workspace taken from the pane id: pane list and split stay in it" || bad "workspace scope" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+echo "--- a session id per start (marketplace#20 A) ---------------------------"
+SESS="$HERDR_ORG_ROOT/sessions.tsv"
+bd create lane-s --title "s" --body-file "$TMP/brief.md"
+UU='[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'
+U1=11111111-1111-4111-8111-111111111111; U2=22222222-2222-4222-8222-222222222222
+# Field $2 of the line of session $1; the ids started, in order; the ids on lane-s, in order.
+tsv() { awk -F'\t' -v u="$1" -v f="$2" '$3 == u { print $f }' "$SESS"; }
+started() { grep '^agent start' "$HERDR_STUB_LOG" | sed -n 's/.* --session-id \([^ ]*\).*/\1/p'; }
+filed() { sh "$PLUGIN/scripts/board" get lane-s | sed -n 's/^session: \([^ ]*\) .*/\1/p'; }
+ds() { dw --name lane-s --todo lane-s --cwd "$RLANE" --no-gauge "$@"; }
+n0=$(wc -l <"$SESS" | tr -d ' ')
+ds -- --permission-mode bypassPermissions
+sid=$(printf '%s' "$OUT" | jq -r .session)
+if [ $RC -eq 0 ] && printf '%s' "$sid" | grep -qE "^$UU$" && [ "$(started)" = "$sid" ] && sh "$PLUGIN/scripts/board" get lane-s | grep -qxF "session: $sid name=lane-s cwd=$RLANE"; then ok "S1 a start gets its own --session-id, in the JSON and as the session: line on the todo"; else bad "S1 session id" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+row=$(awk -F'\t' -v u="$sid" '$3 == u' "$SESS")
+if [ "$(wc -l <"$SESS" | tr -d ' ')" = "$((n0 + 1))" ] && printf '%s\n' "$row" | grep -qE "^lane-s	lane-s	$sid	$RLANE	w1:p9	[0-9-]{10}T[0-9:]{8}Z	live	--permission-mode bypassPermissions --model sonnet --effort high$"; then ok "S1 one line in sessions.tsv: slug, name, uuid, cwd, pane, started, state live, args"; else bad "S1 tsv" "row=$row"; fi
+# S2: the caller's own session flags win.
+for a in "--session-id $U1" "--session-id=$U1"; do
+  ds -- $a --permission-mode bypassPermissions
+  if [ $RC -eq 0 ] && [ "$(started)" = "$U1" ] && printf '%s' "$OUT" | jq -e --arg u "$U1" '.session == $u' >/dev/null; then ok "S2 an agent arg $a wins"; else bad "S2 $a" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+done
+ds -- --resume "$U2" --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ -z "$(started)" ] && grep -q "^agent start .* --resume $U2 " "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e --arg u "$U2" '.session == $u' >/dev/null && [ "$(filed | tail -1)" = "$U2" ]; then ok "S2 an agent arg --resume wins: no id added, the resumed one is filed"; else bad "S2 resume arg" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+n0=$(filed | wc -l)
+ds -- --continue --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ -z "$(started)" ] && printf '%s' "$OUT" | jq -e '.session == ""' >/dev/null && [ "$(filed | wc -l)" = "$n0" ]; then ok "S2 --continue: no id added (claude refuses the pair), none claimed"; else bad "S2 continue" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+# S3: no generator. Linux always has the /proc one.
+mkdir -p "$TMP/noid"; printf '#!/bin/sh\nexit 1\n' >"$TMP/noid/uuidgen"; chmod +x "$TMP/noid/uuidgen"
+PATH="$TMP/noid:$PATH" ds -- --permission-mode bypassPermissions
+if [ -r /proc/sys/kernel/random/uuid ]; then
+  [ $RC -eq 0 ] && started | grep -qE "^$UU$" && ok "S3 no uuidgen: the id comes from /proc" || bad "S3 proc" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+else
+  [ $RC -eq 0 ] && [ -z "$(started)" ] && printf '%s' "$OUT" | jq -e '.session == ""' >/dev/null && printf '%s' "$ERR" | grep -q 'starts without a session id' && ok "S3 no id source: started without one, stderr says so" || bad "S3 none" "rc=$RC out=$OUT err=$ERR"
+fi
+# S4: every start its own id, a failed one marked, the last one on the todo the live one.
+for how in timeout-once busy-once; do
+  HERDR_STUB_START=$how ds -- --permission-mode bypassPermissions
+  a=$(started | sed -n 1p); b=$(started | sed -n 2p)
+  if [ $RC -eq 0 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$(tsv "$a" 7) $(tsv "$b" 7)" = "failed live" ] && [ "$(filed | tail -2 | tr '\n' ' ')" = "$a $b " ] && printf '%s' "$OUT" | jq -e --arg u "$b" '.session == $u' >/dev/null; then ok "S4 $how: two starts, two ids, the first failed, the second live"; else bad "S4 $how" "rc=$RC a=$a($(tsv "$a" 7)) b=$b($(tsv "$b" 7)) err=$ERR"; fi
+done
+HERDR_STUB_START=timeout-once ds -- --session-id "$U1" --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(started | sed -n 1p)" = "$U1" ] && [ "$(started | sed -n 2p)" != "$U1" ] && ok "S4 the caller's id is used for the first start only" || bad "S4 own id retry" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_START=bad ds -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(tsv "$(started)" 7)" = failed ] && ok "S4 a start that failed is failed in sessions.tsv" || bad "S4 bad" "rc=$RC state=$(tsv "$(started)" 7)"
+HERDR_STUB_AGENTS_FAIL=1 HERDR_STUB_START=timeout ds -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(tsv "$(started)" 7)" = unknown ] && ok "S4 herdr cannot say whether it started: unknown, not failed" || bad "S4 unknown" "rc=$RC state=$(tsv "$(started)" 7)"
+# S5: a relaunch is a new session, and the reaped one is closed.
+ds -- --permission-mode bypassPermissions; a=$(started)
+HERDR_STUB_SESSION=$a HERDR_STUB_CWD="$RLANE" HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-s: lane-s"}]}}' dw --relaunch lane-s --model sonnet --keep-tier x --no-gauge
+b=$(started)
+[ $RC -eq 0 ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$(tsv "$a" 7) $(tsv "$b" 7)" = "closed live" ] && ok "S5 --relaunch: a new id, the old session is closed" || bad "S5 relaunch" "rc=$RC a=$(tsv "$a" 7) b=$(tsv "$b" 7) err=$ERR"
+# S6: dispatches side by side lose no line and no state.
+n0=$(wc -l <"$SESS" | tr -d ' '); : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents"; pids=""
+for i in 1 2 3 4 5 6; do sh "$DW" --name "par-$i" --prompt hi --no-gauge -- --permission-mode bypassPermissions >/dev/null 2>&1 & pids="$pids $!"; done; wait $pids
+[ "$(wc -l <"$SESS" | tr -d ' ')" = "$((n0 + 6))" ] && [ "$(grep -cE '^-	par-[1-6]	.*	live	' "$SESS")" = 6 ] && [ ! -e "$SESS.lock" ] && ok "S6 six dispatches at once: six lines, all live, no lock left" || bad "S6 parallel" "$(tail -6 "$SESS")"
+: >"$SESS.lock"
+ds -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(tsv "$(started)" 7)" = live ] && [ ! -e "$SESS.lock" ] && ok "S6 the lock of a killed writer is removed" || bad "S6 stale lock" "rc=$RC err=$ERR"
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
