@@ -85,8 +85,9 @@ struct TaskOwner {
 const TASK_BYTES: usize = 1024;
 
 impl TaskOwners {
-    /// Returns how many older records it looked at: those it dropped, and one.
-    fn add(&mut self, task_id: &str, device: &str, now: Instant) -> usize {
+    /// Drop the records whose task is gone. Returns how many it looked at:
+    /// those, and one.
+    fn forget_old(&mut self, now: Instant) -> usize {
         let mut looked = 0;
         while let Some((at, id)) = self.by_age.front() {
             looked += 1;
@@ -100,6 +101,11 @@ impl TaskOwners {
             }
             self.by_age.pop_front();
         }
+        looked
+    }
+
+    fn add(&mut self, task_id: &str, device: &str, now: Instant) -> usize {
+        let looked = self.forget_old(now);
         let owner = TaskOwner {
             device: device.to_string(),
             bytes: TASK_BYTES,
@@ -110,7 +116,8 @@ impl TaskOwners {
         looked
     }
 
-    fn full(&self, device: &str) -> bool {
+    fn full(&mut self, device: &str, now: Instant) -> bool {
+        self.forget_old(now);
         self.kept
             .get(device)
             .is_some_and(|kept| *kept >= devices::BYTES_PER_DEVICE)
@@ -479,10 +486,16 @@ impl ServerHandler for RelayServer {
             return Ok(refusal.into());
         }
 
+        // A device whose settled tasks fill their 8 MiB gets a call that waits.
+        let full = |d: &Device| {
+            let mut owners = task_owners().lock().unwrap();
+            owners.full(&d.name, Instant::now())
+        };
         let as_task = name == "relay_await"
             && context
                 .client_capabilities()
-                .is_some_and(|caps| caps.supports_tasks());
+                .is_some_and(|caps| caps.supports_tasks())
+            && !device.as_ref().is_some_and(full);
         // A device's place for this call, or for the task it becomes.
         let mut ticket = None;
         if let (Some(remote), Some(device)) = (&self.remote, &device) {
@@ -509,12 +522,6 @@ impl ServerHandler for RelayServer {
             "relay_await" => {
                 if as_task {
                     let owner = device.map(|d| d.name);
-                    let full = |d: &String| task_owners().lock().unwrap().full(d);
-                    if owner.as_ref().is_some_and(full) {
-                        let refusal = err_result("the settled tasks of this device fill their 8 MiB; the oldest go within hours. Until then call relay_await without tasks".to_string());
-                        log_access(&name, &args, started, &refusal);
-                        return Ok(refusal.into());
-                    }
                     // SEP-2663 path: materialize the hold as a task and hand
                     // back the handle immediately.
                     let status = args
@@ -795,9 +802,12 @@ mod tests {
         assert!(owners.settle("one", half));
         assert!(!owners.settle("two", half), "one KiB each is counted too");
         assert!(owners.settle("two", half - 2 * TASK_BYTES));
-        assert!(owners.full("laptop") && !owners.full("phone"));
-        owners.add("three", "phone", start + TASK_OWNER_KEPT);
-        assert!(!owners.full("laptop"), "the old ones are gone");
+        assert!(owners.full("laptop", start) && !owners.full("phone", start));
+        let almost = start + TASK_OWNER_KEPT - Duration::from_secs(1);
+        assert!(owners.full("laptop", almost));
+        // Nobody has to add a task for the old ones to go.
+        assert!(!owners.full("laptop", start + TASK_OWNER_KEPT));
+        assert!(owners.by_id.is_empty());
     }
 
     #[test]
