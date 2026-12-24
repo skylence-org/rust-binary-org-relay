@@ -497,7 +497,7 @@ wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
 if [ "$(cat "$Q/okmv.log")" = "$P1" ] && [ "$c$r1$r2$r3" = 0000 ] && [ -d "$Q/psonce" ] && [ "$(sort "$Q/ran.log" | tr '\n' ' ')" = "held late third " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
   ok "a caller whose claim was removed does not move the lock: no two builds at once (#48)"
 else
-  bad "claim removed under its holder" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
+  bad "claim removed under its holder" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left) err=$(cat "$Q/late.err" "$Q/held.err" "$Q/third.err")"
 fi
 
 # 27. A ps that fails to run says nothing about the holder: callers keep off a
@@ -567,6 +567,27 @@ if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$failed" =
   ok "a ps that fails once does not make a live holder dead (#50)"
 else
   bad "ps fails once" "held=$held want=$LIVE moves=$moves early=$early failed=$failed rc=$r1$r2 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log")"
+fi
+
+# 30. The lock is replaced between the two stat calls that read its age. On
+#     Linux the second one then prints a filesystem report and exits 1. That
+#     report is no age: dash died on it with exit 2 and the command never ran
+#     (case 26 on CI, 2026-12-23; #50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene restat "$LIVE"
+mkdir -p "$TMP/restat"
+printf '#!/bin/sh\nfor f in "$@"; do :; done\n[ "$f" = "$Q/lock" ] || exec %s "$@"\necho "$1" >>"$Q/stat.log"\n[ "$1" = -f ] && printf "  File: \\"lock\\"\\n    ID: 1 Namelen: 255\\n"\nexit 1\n' "$(command -v stat)" >"$TMP/restat/stat"
+chmod +x "$TMP/restat/stat"
+call x "$TMP/restat:$ABLE"; P1=$CPID
+sleep 1
+held=$(cat "$Q/lock/pid" 2>/dev/null); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$held" = "$LIVE" ] && [ -z "$early" ] && grep -q -- -f "$Q/stat.log" && [ "$r1" = 0 ] && [ "$(ran)" = "x " ] && ! grep -q 'File:' "$Q/x.err"; then
+  ok "a lock replaced while its age is read: the caller waits on and then runs (#50)"
+else
+  bad "lock replaced during stat" "held=$held want=$LIVE early=$early rc=$r1 ran=$(ran) err=$(cat "$Q/x.err")"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"

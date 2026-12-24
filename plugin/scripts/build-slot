@@ -125,7 +125,9 @@ judge() {
   # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
   # filesystem report, so a BSD-first chain never fell back on Linux and the
   # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
-  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || echo "$now")
+  # A lock that comes back between the two calls gets that report and exit 1
+  # from the second: the age is then 0, not the report (#50).
+  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null) || mt=$now
   # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
   # between mkdir and the pid write, or a reclaimer moved the dir back empty.
   # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
@@ -175,7 +177,7 @@ reclaim() {
   apid=$(cat "$aside/pid" 2>/dev/null || true)
   if [ "$apid" = "$2" ]; then
     if [ "$1" = dead ]; then rm -rf "$aside"; return 0; fi
-    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null || echo "$anow")
+    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null) || amt=$anow
     if [ $((anow - amt)) -gt "$STALE" ]; then rm -rf "$aside"; return 0; fi
   fi
   # A live lock was moved aside: put it back.
