@@ -477,11 +477,14 @@ fi
 #     would take the slot and two builds would run.
 scene ageout
 mkdir -p "$TMP/slowrm"
-printf '#!/bin/sh\ncase "$*" in *.claim.*) mkdir "$Q/rmonce" 2>/dev/null && sleep 8 ;; esac\nexec /bin/rm "$@"\n' >"$TMP/slowrm/rm"
+# Both stubs wait for the event, not for a time: with fixed sleeps the margin
+# was under 1 s, and on a busy box "held" cleared the lock itself (#50).
+printf '#!/bin/sh\nn=0\ncase "$*" in *.claim.*) mkdir "$Q/rmonce" 2>/dev/null && until [ -d "$Q/psonce" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done ;; esac\nexec /bin/rm "$@"\n' >"$TMP/slowrm/rm"
 chmod +x "$TMP/slowrm/rm"
-# "held" stops for 6 s, once, after it took the fresh claim and read the pid.
+# "held" stops, once, after it took the fresh claim and read the pid, until
+# "late" holds the slot.
 mkdir -p "$TMP/slowps"
-printf '#!/bin/sh\n[ -n "$(find "$Q"/lock.claim.* -mtime -1 2>/dev/null)" ] && mkdir "$Q/psonce" 2>/dev/null && sleep 6\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/slowps/ps"
+printf '#!/bin/sh\nn=0\n[ -n "$(find "$Q"/lock.claim.* -mtime -1 2>/dev/null)" ] && mkdir "$Q/psonce" 2>/dev/null && until [ -s "$Q/ran.log" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/slowps/ps"
 chmod +x "$TMP/slowps/ps"
 : >"$Q/lock.claim.$(id -u)"; touch -t 200001010000 "$Q/lock.claim.$(id -u)"
 export HOLD=14
@@ -490,15 +493,16 @@ unset HOLD
 export BUILD_SLOT_TEST_PAUSE_AFTER_MOVE=7
 call held "$TMP/slowps:$ABLE"; P2=$CPID
 unset BUILD_SLOT_TEST_PAUSE_AFTER_MOVE
-sleep 2
+# "third" comes only now: earlier, it could take the fresh claim itself.
+n=0; until [ -d "$Q/psonce" ] || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done
 call third "$ABLE"; P3=$CPID
-cleared 25; c=$?
+cleared 40; c=$?
 [ $c -eq 0 ] || rm -rf "$Q/lock"
 wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
 if [ "$(cat "$Q/okmv.log")" = "$P1" ] && [ "$c$r1$r2$r3" = 0000 ] && [ -d "$Q/psonce" ] && [ "$(sort "$Q/ran.log" | tr '\n' ' ')" = "held late third " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
   ok "a caller whose claim was removed does not move the lock: no two builds at once (#48)"
 else
-  bad "claim removed under its holder" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
+  bad "claim removed under its holder" "mv by=$(tr '\n' ' ' <"$Q/okmv.log")want=$P1 cleared=$c rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left) err=$(cat "$Q/late.err" "$Q/held.err" "$Q/third.err")"
 fi
 
 # 27. A ps that fails to run says nothing about the holder: callers keep off a
@@ -521,7 +525,8 @@ else
 fi
 
 # 28. A caller that lost its claim to another one neither moves the lock nor
-#     removes the claim that is there now. Once that claim is gone it goes on.
+#     removes the claim that is there now, also when a TERM ends it right then
+#     (#50). Once that claim is gone a caller goes on.
 scene lost
 export BUILD_SLOT_TEST_PAUSE_AFTER_READ=2
 call slow "$ABLE"; P1=$CPID
@@ -536,6 +541,20 @@ if [ "$kept" = 1 ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$r1" = 0 ] && [ 
 else
   bad "lost claim" "kept=$kept moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left)"
 fi
+scene lostterm
+export BUILD_SLOT_TEST_PAUSE_AFTER_READ=3
+call slow "$ABLE"; P1=$CPID
+unset BUILD_SLOT_TEST_PAUSE_AFTER_READ
+owner=$(cat "$Q/lock.claim.$(id -u)" 2>/dev/null)
+rm -f "$Q/lock.claim.$(id -u)"; echo 1 >"$Q/lock.claim.$(id -u)"
+kill -TERM "$P1"; wait "$P1"; r1=$?
+kept=$(cat "$Q/lock.claim.$(id -u)" 2>/dev/null)
+if [ "$owner" = "$P1" ] && [ "$r1" = 143 ] && [ "$kept" = 1 ] && [ -z "$(ran)" ]; then
+  ok "a caller that lost its claim and gets a TERM leaves the new claim alone (#50)"
+else
+  bad "lost claim, TERM" "owner=$owner want=$P1 rc=$r1 kept=$kept ran=$(ran)"
+fi
+
 echo "--- build-slot --priority (marketplace #21) ------------------------------"
 # 29/30. A priority caller takes the slot before every normal caller that
 #     waits; priority callers keep their own arrival order. Its ticket holds
@@ -567,6 +586,112 @@ if [ "$r1$r2$r3" = 000 ] && [ "$(ran)" = "c1 c2 a " ] && [ ! -s "$Q/over.log" ] 
   ok "two priority callers run in their own arrival order, then the normal one"
 else
   bad "two priority callers" "rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
+fi
+
+# 31. A ps that fails once, on each caller's first call, says nothing about the
+#     holder either: callers keep off a live lock (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene psfail1 "$LIVE"
+mkdir -p "$TMP/psfail1"
+printf '#!/bin/sh\nmkdir "$Q/ps.$ME" 2>/dev/null && exit 1\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/psfail1/ps"
+chmod +x "$TMP/psfail1/ps"
+call x1 "$TMP/psfail1:$ABLE"; P1=$CPID; call x2 "$TMP/psfail1:$ABLE"; P2=$CPID
+sleep 7
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran); failed=$(ls -d "$Q"/ps.* 2>/dev/null | grep -c .)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?; wait "$P2"; r2=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$failed" = 2 ] && [ "$r1$r2" = 00 ] && [ "$(ran)" = "x1 x2 " ] && [ ! -s "$Q/over.log" ]; then
+  ok "a ps that fails once does not make a live holder dead (#50)"
+else
+  bad "ps fails once" "held=$held want=$LIVE moves=$moves early=$early failed=$failed rc=$r1$r2 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log")"
+fi
+
+# 32. The lock is replaced between the two stat calls that read its age. On
+#     Linux the second one then prints a filesystem report and exits 1. That
+#     report is no age: dash died on it with exit 2 and the command never ran
+#     (case 26 on CI, 2026-12-23; #50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene restat "$LIVE"
+mkdir -p "$TMP/restat"
+printf '#!/bin/sh\nfor f in "$@"; do :; done\n[ "$f" = "$Q/lock" ] || exec %s "$@"\necho "$1" >>"$Q/stat.log"\n[ "$1" = -f ] && printf "  File: \\"lock\\"\\n    ID: 1 Namelen: 255\\n"\nexit 1\n' "$(command -v stat)" >"$TMP/restat/stat"
+chmod +x "$TMP/restat/stat"
+call x "$TMP/restat:$ABLE"; P1=$CPID
+sleep 1
+held=$(cat "$Q/lock/pid" 2>/dev/null); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$held" = "$LIVE" ] && [ -z "$early" ] && grep -q -- -f "$Q/stat.log" && [ "$r1" = 0 ] && [ "$(ran)" = "x " ] && ! grep -q 'File:' "$Q/x.err"; then
+  ok "a lock replaced while its age is read: the caller waits on and then runs (#50)"
+else
+  bad "lock replaced during stat" "held=$held want=$LIVE early=$early rc=$r1 ran=$(ran) err=$(cat "$Q/x.err")"
+fi
+
+# 33. Cygwin's ps, the one of Git Bash, has no -o. Its `ps -e` can put a status
+#     letter before the PID, and every line here names the holder's pid in the
+#     columns after it: only the PID column counts. A dead lock is cleared (#50).
+mkdir -p "$TMP/cygps"
+cat >"$TMP/cygps/ps" <<EOF
+#!/bin/sh
+[ "\$1" = -e ] || { echo "ps: unknown option -- o" >&2; exit 1; }
+echo asked >>"\$Q/pse.log"
+echo "      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND"
+$(command -v ps) -A -o pid= | awk -v h="\$(cat "\$Q/lock/pid" 2>/dev/null)" '{ printf "S %7d %7d %7d %10d  ?  197609 12:00:00 /usr/bin/sh\n", \$1, h, h, h }'
+EOF
+chmod +x "$TMP/cygps/ps"
+scene cygdead
+call x "$TMP/cygps:$ABLE"; P1=$CPID
+cleared 8; c=$?
+[ $c -eq 0 ] || rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$c$r1" = 00 ] && [ -s "$Q/pse.log" ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+  ok "a ps without -o: a dead lock is cleared (#50)"
+else
+  bad "ps without -o, dead holder" "cleared=$c rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
+fi
+
+# 34. The same ps, live holder: it keeps its lock (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene cyglive "$LIVE"
+call x "$TMP/cygps:$ABLE"; P1=$CPID
+sleep 2
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ -s "$Q/pse.log" ] && [ "$r1" = 0 ] && [ "$(ran)" = "x " ]; then
+  ok "a ps without -o: a live holder keeps its lock (#50)"
+else
+  bad "ps without -o, live holder" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
+fi
+
+# 35. Case 32 for the lock that reclaim moved aside: the age of a stale one is
+#     read again there. A report instead of an age means "not stale": the lock
+#     goes back, and the next pass clears it (3 moves in all) (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene restataside "$LIVE"
+touch -t 200001010000 "$Q/lock"
+mkdir -p "$TMP/restataside"
+cat >"$TMP/restataside/stat" <<EOF
+#!/bin/sh
+for f in "\$@"; do :; done
+case "\$f" in *.reclaim.*)
+  if [ ! -d "\$Q/once" ]; then
+    [ "\$1" = -f ] && { mkdir "\$Q/once"; printf '  File: "lock"\n    ID: 1 Namelen: 255\n'; }
+    exit 1
+  fi ;;
+esac
+exec $(command -v stat) "\$@"
+EOF
+chmod +x "$TMP/restataside/stat"
+call x "$TMP/restataside:$ABLE"; P1=$CPID
+wait "$P1"; r1=$?
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+if [ -d "$Q/once" ] && [ "$r1" = 0 ] && [ "$(grep -c . "$Q/okmv.log")" = 3 ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+  ok "a report instead of the age of the moved-aside lock: it goes back and the caller still runs (#50)"
+else
+  bad "stat of the moved-aside lock" "rc=$r1 moves=$(grep -c . "$Q/okmv.log") ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"

@@ -2,7 +2,7 @@
 # build-slot: machine-wide compile serializer (one build at a time).
 # Usage: build-slot cargo clippy --all-targets -- -D warnings
 #        build-slot --priority REASON <command> [args...]
-#        build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ...
+#        build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ...
 # mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
 # Callers get the slot in arrival order (the ticket queue below).
 #
@@ -18,21 +18,26 @@
 # anything that runs tests (`test`, `nextest`, `--tests` with `test`), builds
 # artifacts (`build`, `run`, `bench`) or is not cargo is refused (exit 2). It
 # queues on the same lock as every gate build, so one compile still runs at a
-# time machine-wide, and it runs ONCE per lane and round: a second call for
-# the same --lane and --round is refused (exit 3; marker in
+# time machine-wide, and it runs ONCE per lane and round. No flag is round 1,
+# the original pass. --bounce N (1-4, the N of [BOUNCE N/3] and of
+# dispatch-worker --bounce N; 4 = the escalation) is round N+1, so the number
+# in a bounce is the number to pass (#37). --round N names the round itself;
+# both together are refused (exit 2). A second call for the same --lane and
+# round is refused (exit 3; marker in
 # ${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-<lane>-r<round>), also
 # when two calls queued on the slot together (the marker is re-tested once
 # the lock is held, review M4). Tests stay orchestrator-only.
 set -u
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
-WORKER=0; LANE=""; ROUND=1; PRIO=""; REASON=""
-USAGE="usage: build-slot [--priority REASON] <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..."
+WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0; PRIO=""; REASON=""
+USAGE="usage: build-slot [--priority REASON] <command> [args...] | build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --worker-check) WORKER=1; shift ;;
     --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
-    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; shift 2 ;;
+    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
+    --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
     -h|--help) echo "$USAGE"; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
@@ -50,6 +55,10 @@ fi
 MARKER=""
 if [ "$WORKER" -eq 1 ]; then
   printf '%s' "$LANE" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "build-slot: --worker-check needs --lane <slug> (the lane todo slug)" >&2; exit 2; }
+  if [ "$HAS_BOUNCE" -eq 1 ]; then
+    [ "$HAS_ROUND" -eq 0 ] || { echo "build-slot: --bounce N already means round N+1; pass --bounce or --round, not both" >&2; exit 2; }
+    case "$BOUNCE" in [1-4]) ROUND=$((BOUNCE + 1)) ;; *) echo "build-slot: --bounce takes the bounce number, 1 to 4, got '$BOUNCE'" >&2; exit 2 ;; esac
+  fi
   case "$ROUND" in [1-9]|[1-9][0-9]) ;; *) echo "build-slot: --round takes a round number, got '$ROUND'" >&2; exit 2 ;; esac
   [ "$1" = cargo ] || { echo "build-slot: --worker-check runs cargo check or cargo clippy only, not '$1' (L7)" >&2; exit 2; }
   case "${2:-}" in
@@ -81,8 +90,9 @@ TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
 TICKET=""
 mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
 CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
-# The claim (see claim) names its owner. Only the owner removes it or relies on
-# it: another caller may have judged it aged and removed it meanwhile.
+# The claim (see claim) names its owner. A caller releases it or relies on it
+# only while it is the owner: another caller may have judged it aged and removed
+# it meanwhile.
 mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
 unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
 trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -124,13 +134,27 @@ claim() {
 judge() {
   VERDICT=live
   # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
-  # live holder of another user (the CI runner) read as dead. A ps that does
-  # not see this shell either is broken and says nothing about the holder.
-  if [ -n "$1" ] && ! ps -p "$1" >/dev/null 2>&1 && ps -p $$ >/dev/null 2>&1; then VERDICT=dead; return 0; fi
+  # live holder of another user (the CI runner) read as dead. One call asks for
+  # both pids: a ps that does not show this shell either is broken and says
+  # nothing about the holder, and two calls can fail apart (#50).
+  # Two forms, because Cygwin's ps (Git Bash) has no -o and exits 1. When the
+  # first does not show this shell, one `ps -e` is judged the same way, alone.
+  # The PID of its lines is the first all-digit field: Cygwin can put a status
+  # letter before it, and has other pids after it.
+  if [ -n "$1" ]; then
+    seen=" $(ps -o pid= -p "$1" -p $$ 2>/dev/null | tr -s ' \n' '  ') "
+    case "$seen" in
+      *" $$ "*) ;;
+      *) seen=" $(ps -e 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { printf "%s ", $i; break } }') " ;;
+    esac
+    case "$seen" in *" $1 "*) ;; *" $$ "*) VERDICT=dead; return 0 ;; esac
+  fi
   # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
   # filesystem report, so a BSD-first chain never fell back on Linux and the
   # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
-  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null || echo "$now")
+  # A lock that comes back between the two calls gets that report and exit 1
+  # from the second: the age is then 0, not the report (#50).
+  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null) || mt=$now
   # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
   # between mkdir and the pid write, or a reclaimer moved the dir back empty.
   # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
@@ -180,7 +204,7 @@ reclaim() {
   apid=$(cat "$aside/pid" 2>/dev/null || true)
   if [ "$apid" = "$2" ]; then
     if [ "$1" = dead ]; then rm -rf "$aside"; return 0; fi
-    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null || echo "$anow")
+    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null) || amt=$anow
     if [ $((anow - amt)) -gt "$STALE" ]; then rm -rf "$aside"; return 0; fi
   fi
   # A live lock was moved aside: put it back.

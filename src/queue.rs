@@ -181,20 +181,35 @@ fn live_agents() -> &'static Mutex<Option<(std::collections::HashSet<String>, In
     L.get_or_init(|| Mutex::new(None))
 }
 
+// Every name a snapshot has listed since the daemon started. Absence proves
+// death only for these: a session herdr has no agent name for never shows up,
+// and neither does an agent of another user's herdr.
+fn listed_agents() -> &'static Mutex<std::collections::HashSet<String>> {
+    static L: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Publish the watchdog's herdr view. `None` (herdr unreachable) clears the
-/// snapshot so filtering stops rather than acting on stale data.
+/// snapshot so filtering stops rather than acting on stale data; the names
+/// listed so far are kept.
 pub fn set_live_agents(names: Option<std::collections::HashSet<String>>) {
+    if let Some(s) = &names {
+        listed_agents().lock().unwrap().extend(s.iter().cloned());
+    }
     *live_agents().lock().unwrap() = names.map(|s| (s, Instant::now()));
 }
 
-/// Some(true/false) when a fresh snapshot can answer; None means no evidence.
+/// Some(true): the fresh snapshot lists the name. Some(false): it does not,
+/// and an earlier one did. None: no evidence (no fresh snapshot, or a name
+/// herdr never listed).
 pub fn agent_is_live(name: &str) -> Option<bool> {
-    live_agents()
+    let live = live_agents()
         .lock()
         .unwrap()
         .as_ref()
         .filter(|(_, at)| at.elapsed().as_secs() <= LIVE_SNAPSHOT_FRESH_S)
-        .map(|(s, _)| s.contains(name))
+        .map(|(s, _)| s.contains(name))?;
+    (live || listed_agents().lock().unwrap().contains(name)).then_some(live)
 }
 
 /// Coverage for the nudge and status: a hold or live task cover exists AND
@@ -226,7 +241,7 @@ pub fn awaiting_names() -> Vec<String> {
 }
 
 /// Per-name hold detail for relay_status: hold count, oldest hold age, and
-/// what the live-agent snapshot says (null = no fresh evidence). Ghosts show
+/// what the live-agent snapshot says (null = unknown, see agent_is_live). Ghosts show
 /// here with `agent_live: false` for forensics even though the filtered
 /// `awaiting` list excludes them.
 pub fn awaiting_detail() -> Vec<Value> {
@@ -806,10 +821,10 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
         "relay_status" => {
             // Per queue: how old its oldest unconsumed message is, whether the
             // recipient is covered right now, whether herdr lists it, and when
-            // this daemon last heard from it. An old queue with no coverage, no
-            // live agent and no recent sighting is the orphan shape (a peer
-            // org's agent, a reaped lane): purge it with relay-ctl purge, never
-            // automatically.
+            // this daemon last heard from it. An old queue with no coverage,
+            // agent_live not true and no recent sighting is the orphan shape (a
+            // peer org's agent, a reaped lane): purge it with relay-ctl purge,
+            // never automatically.
             let mut stmt = conn
                 .prepare(
                     "SELECT recipient, COUNT(*), MIN(ts) FROM messages WHERE consumed_at IS NULL GROUP BY recipient",
@@ -1051,10 +1066,16 @@ mod tests {
     // (snapshot_lock is defined at module scope above so nudge.rs tests,
     // which also read the live-agent snapshot, can share the same lock.)
 
+    fn publish_names(names: &[&str]) {
+        set_live_agents(Some(names.iter().map(|n| n.to_string()).collect()));
+    }
+
     #[test]
     fn ghost_filter_drops_dead_names_and_never_filters_without_evidence() {
         let _serial = snapshot_lock().lock().unwrap();
         let _g = AwaitGuard::new("ghost-filter-probe");
+        // Listed once, so a later snapshot without it means dead.
+        publish_names(&["ghost-filter-probe"]);
         // No snapshot: no evidence, coverage stands.
         set_live_agents(None);
         assert!(
@@ -1083,6 +1104,36 @@ mod tests {
         set_live_agents(Some(s));
         assert!(awaiter_active("ghost-filter-probe"));
         // Clear so parallel tests never see a filtering snapshot.
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn never_listed_name_is_unknown_not_dead() {
+        let _serial = snapshot_lock().lock().unwrap();
+        let _g = AwaitGuard::new("never-listed-probe");
+        publish_names(&["someone-else"]);
+        let live = awaiter_active("never-listed-probe");
+        assert!(live, "a name herdr never listed is not proven dead");
+        assert!(awaiting_names().contains(&"never-listed-probe".to_string()));
+        let sent = send_result(11, "never-listed-probe", live);
+        assert_eq!(sent["live_await"], true);
+        let detail = awaiting_detail();
+        let row = detail
+            .iter()
+            .find(|r| r["agent"] == "never-listed-probe")
+            .expect("detail lists the hold");
+        assert!(row["agent_live"].is_null(), "unknown reads as null");
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn listed_name_is_still_known_after_a_snapshot_gap() {
+        let _serial = snapshot_lock().lock().unwrap();
+        publish_names(&["gap-probe"]);
+        set_live_agents(None);
+        assert_eq!(agent_is_live("gap-probe"), None, "no snapshot, no verdict");
+        publish_names(&["someone-else"]);
+        assert_eq!(agent_is_live("gap-probe"), Some(false));
         set_live_agents(None);
     }
 
@@ -1227,6 +1278,8 @@ mod tests {
     #[test]
     fn send_result_reports_live_coverage() {
         let _serial = snapshot_lock().lock().unwrap();
+        // Listed once, so a later snapshot without it means dead.
+        publish_names(&["send-probe"]);
         set_live_agents(None);
         let cold = send_result(7, "send-probe", awaiter_active("send-probe"));
         assert_eq!(cold["id"], 7);

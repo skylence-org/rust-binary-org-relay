@@ -83,6 +83,8 @@ jobs:
         run: sh plugin/tests/setup/trust-repos.test.sh
       - name: conduct launch-defaults suite
         run: sh plugin/tests/conduct/conduct.test.sh
+      - name: fleet-ctl spawn suite (stubbed herdr)
+        run: sh plugin/tests/conduct/fleet-ctl.test.sh
       - name: conduct Windows launcher suite (sh half)
         run: sh plugin/tests/conduct/conduct-windows.test.sh
       # macos-latest is arm64; the release builds its x64 binary there too.

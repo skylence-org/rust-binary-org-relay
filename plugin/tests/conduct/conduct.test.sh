@@ -17,6 +17,8 @@ printf '%s\n' "$*" >"$CONDUCT_TEST_OUT"
 printf 'advisor_off=%s\n' "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-}" >>"$CONDUCT_TEST_OUT"
 printf 'acw=%s\n' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW-unset}" >>"$CONDUCT_TEST_OUT"
 printf 'cm=%s\n' "${CLAUDE_CODE_EXPERIMENTAL_CODE_MODE-unset}" >>"$CONDUCT_TEST_OUT"
+# The argv itself, one bracketed element per argument, so a split prompt shows.
+for a in "$@"; do printf '[%s]\n' "$a"; done >>"$CONDUCT_TEST_OUT"
 EOF
 chmod +x "$TMP/bin/claude"
 
@@ -74,6 +76,27 @@ run CONDUCT_CODE_MODE=1
 [ "$CM" = "cm=1" ] && ok "CONDUCT_CODE_MODE=1: Code Mode on" || bad "code mode on" "$CM"
 run CONDUCT_CODE_MODE=
 [ "$CM" = "cm=unset" ] && ok "empty CONDUCT_CODE_MODE: the box setting decides" || bad "code mode suppress" "$CM"
+
+# --orient (#34): conduct owns the canonical pointer, so fleet-ctl types plain
+# words through `herdr pane run`, which drops quotes.
+POINTER="You are this org's conductor. Invoke the herdr-agent-org:herdr-orchestrator skill FIRST, before any org action - it is your role contract - then run ORIENT."
+argv() { sed -n '5,$p' "$TMP/out" | tr '\n' ' '; }
+
+runargs --orient
+[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [--model] [opus] [$POINTER] " ] && ok "--orient: the whole pointer is ONE argument, after the injected flags" || bad "orient" "argv=$(argv)"
+runargs --orient --model fable
+[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient --model fable: the explicit model wins" || bad "orient model" "argv=$(argv)"
+runargs --model fable --orient
+[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient works after other args and never reaches claude" || bad "orient last" "argv=$(argv)"
+run
+[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [--model] [opus] " ] && ok "no --orient: no prompt" || bad "no orient" "argv=$(argv)"
+
+for flag in --resume --resume=abc -r --continue -c; do
+  rm -f "$TMP/out"
+  msg=$(env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" CONDUCT_TEST_OUT="$TMP/out" sh "$CONDUCT" testorg --orient "$flag" 2>&1); rc=$?
+  [ "$rc" -eq 2 ] && [ ! -e "$TMP/out" ] && [ "$(printf '%s\n' "$msg" | wc -l | tr -d ' ')" = 1 ] \
+    && ok "--orient $flag: exit 2, one line, claude not started" || bad "orient $flag" "rc=$rc msg=$msg"
+done
 
 echo "conduct: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
