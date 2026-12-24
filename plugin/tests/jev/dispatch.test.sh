@@ -497,7 +497,11 @@ dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "successful start: the pane is kept" || bad "pane kept" "$(cat "$HERDR_STUB_LOG")"
 : >"$HERDR_STUB_LOG"
 HERDR_STUB_START=slow sh "$DW" --name lane-a --todo lane-a --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions >/dev/null 2>&1 &
-dwpid=$!; sleep 1; kill -TERM "$dwpid" 2>/dev/null; wait "$dwpid"; RC=$?
+dwpid=$!
+# Wait for the event, not for a time (#35). The start, not the split: its line
+# is logged before dispatch-worker has read the pane id it has to close.
+n=0; until grep -q '^agent start' "$HERDR_STUB_LOG" || [ $n -ge 150 ]; do sleep 0.2; n=$((n + 1)); done
+kill -TERM "$dwpid" 2>/dev/null; wait "$dwpid"; RC=$?
 [ "$RC" -ne 0 ] && grep -q '^pane close w1:p9' "$HERDR_STUB_LOG" && ok "TERM during a slow start: the split pane is closed (best-effort trap), non-zero exit" || bad "term" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
 echo "--- herdr 0.9.5: not ready, busy worker, nothing closed over a live agent (#21) ---"
 AG_WORK='{"result":{"agents":[{"agent":"claude","name":"lane-a","pane_id":"w1:p9","agent_status":"working"}]}}'
