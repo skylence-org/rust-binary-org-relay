@@ -79,7 +79,7 @@
 # ends the start client and closes the pane it split, best-effort (never on
 # SIGKILL).
 #
-# START OUTCOMES (1.10.4, #21; 1.10.13, #36): `herdr agent start` waits for
+# START OUTCOMES (1.10.4, #21; 1.10.17, #36): `herdr agent start` waits for
 # "ready for input", but the pointer rides the launch arguments, so the worker is
 # busy from its first second and herdr would hold the call until --timeout. The
 # start therefore runs in the background while `herdr agent list` is read about

@@ -98,6 +98,9 @@ wait "$c1"; r1=$?; wait "$c2"; r2=$?
 runs=$(grep -c '^cargo check' "$CARGO_LOG")
 { [ "$r1$r2" = 03 ] || [ "$r1$r2" = 30 ]; } && [ "$runs" = 1 ] && grep -q 'while this call waited' "$TMP/c1.err" "$TMP/c2.err" && ok "two concurrent checks, same lane and round: one runs, the other is refused after the wait (exit 3)" || bad "concurrent" "r1=$r1 r2=$r2 runs=$runs err=$(cat "$TMP/c1.err" "$TMP/c2.err")"
 
+# --help is an option, not a command to queue for the slot with.
+out=$($BS_SH "$BS" --help 2>&1); RC=$?
+[ $RC -eq 0 ] && printf '%s' "$out" | grep -q '^usage: build-slot' && [ ! -e "$BUILD_SLOT_LOCK" ] && ok "--help prints the usage and takes no slot" || bad "help" "rc=$RC out=$out"
 echo
 echo "build-slot: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

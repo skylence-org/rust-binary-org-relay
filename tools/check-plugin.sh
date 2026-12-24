@@ -24,7 +24,8 @@ need "$ORG/scripts/jev-questions.json" '"tier-gauge"' '"review-gate"' "downgrade
 need "$ORG/scripts/dispatch-worker" "tier-gauge" "--no-gauge" "TIER-GAUGE" "ADVISOR_UP"
 need "$ORG/scripts/tier-gauge" "exit 3" "ungauged" "downgrade_bar"
 need "$ORG/scripts/review-gate-check" "MANDATORY-REVIEW" "WAIVABLE-UNGAUGED" "gate_lines"
-need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU"
+need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU" "BULK LANES"
+need "$SK/herdr-worker/SKILL.md" "BULK LANE"
 need "$ORG/scripts/conduct" "herdr-agent-org:herdr-orchestrator"
 need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
 for f in "$ORG/scripts/conduct" "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
