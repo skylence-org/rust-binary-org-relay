@@ -1,9 +1,16 @@
 #!/bin/sh
 # build-slot: machine-wide compile serializer (one build at a time).
 # Usage: build-slot cargo clippy --all-targets -- -D warnings
+#        build-slot --priority REASON <command> [args...]
 #        build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ...
 # mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
 # Callers get the slot in arrival order (the ticket queue below).
+#
+# --priority REASON is for release workflows and for what the operator names,
+# and nothing else. The call gets the slot before every normal caller that
+# waits, priority callers in their own arrival order. It never stops the build
+# that holds the slot. REASON ([A-Za-z0-9][A-Za-z0-9._-]*, for example
+# release-0.7.1) is written into the call's ticket. Not with --worker-check.
 #
 # --worker-check (L7 amendment PROPOSAL, 0.1.11; dropped by reverting its
 # commits, command in the README): the ONE compile-only check a lane worker may run on its own crate
@@ -19,13 +26,14 @@
 set -u
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
-WORKER=0; LANE=""; ROUND=1
-USAGE="usage: build-slot <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..."
+WORKER=0; LANE=""; ROUND=1; PRIO=""; REASON=""
+USAGE="usage: build-slot [--priority REASON] <command> [args...] | build-slot --worker-check --lane SLUG [--round N] cargo check|clippy ..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --worker-check) WORKER=1; shift ;;
     --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; shift 2 ;;
+    --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
     -h|--help) echo "$USAGE"; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
@@ -34,6 +42,11 @@ done
 case " $* " in
   *nextest*) echo "build-slot: cargo-nextest is OPERATOR-ONLY (banned 2026-06-06, froze the machine); not running it" >&2; exit 2 ;;
 esac
+if [ -n "$PRIO" ]; then
+  [ "$WORKER" -eq 0 ] || { echo "build-slot: --priority is not for --worker-check; a lane check is never a priority build" >&2; exit 2; }
+  # tr, not grep: grep -E would accept a value with one matching line.
+  case "$REASON" in ''|[._-]*) false ;; *) [ "$(printf '%s' "$REASON" | LC_ALL=C tr -cd 'A-Za-z0-9._-')" = "$REASON" ] ;; esac || { echo "build-slot: --priority takes a reason like release-0.7.1 ([A-Za-z0-9][A-Za-z0-9._-]*), got '$REASON'" >&2; exit 2; }
+fi
 MARKER=""
 if [ "$WORKER" -eq 1 ]; then
   printf '%s' "$LANE" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "build-slot: --worker-check needs --lane <slug> (the lane todo slug)" >&2; exit 2; }
@@ -73,8 +86,12 @@ CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
 mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
 unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
 trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-t="$QUEUE/$(date +%s).$$"
-( set -C; : > "$t" ) 2>/dev/null && TICKET=$t
+# A priority ticket is 0<arrival epoch>.<pid>: it sorts before every normal one,
+# also for the copies of this script that already queue (1.10.15 on), and holds
+# the reason. A normal ticket is empty.
+t="$QUEUE/${PRIO:+0}$(date +%s).$$"
+( set -C; printf '%s' "$REASON" > "$t" ) 2>/dev/null && TICKET=$t
+[ -z "$PRIO" ] || [ -z "$TICKET" ] || echo "build-slot: queued with priority ($REASON)" >&2
 # 0 when no fresh ticket sorts before ours, or there is no queue.
 my_turn() {
   [ -n "$TICKET" ] || return 0

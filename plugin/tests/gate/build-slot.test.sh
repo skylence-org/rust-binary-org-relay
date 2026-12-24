@@ -79,6 +79,24 @@ runs=$(grep -c '^cargo check' "$CARGO_LOG")
 # --help is an option, not a command to queue for the slot with.
 out=$($BS_SH "$BS" --help 2>&1); RC=$?
 [ $RC -eq 0 ] && printf '%s' "$out" | grep -q '^usage: build-slot' && [ ! -e "$BUILD_SLOT_LOCK" ] && ok "--help prints the usage and takes no slot" || bad "help" "rc=$RC out=$out"
+
+# --priority (marketplace #21): a reason is required and nothing is queued when
+# it is missing or wrong; a lane check is never a priority build.
+export BUILD_SLOT_QUEUE="$TMP/argq"
+refused() { # LABEL ARGS...
+  label=$1; shift; bs "$@"
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && [ ! -e "$BUILD_SLOT_QUEUE" ] && printf '%s' "$ERR" | grep -q '^build-slot: --priority' && ok "refused (exit 2, nothing queued): $label" || bad "refuse $label" "rc=$RC err=$ERR"
+}
+refused "no value" --priority
+refused "empty value" --priority '' cargo check
+refused "a space" --priority 'a b' cargo check
+refused "a path" --priority ../x cargo check
+refused "a second line" --priority $'a\n../x' cargo check
+refused "--priority before --worker-check" --priority x --worker-check --lane i59-p cargo check
+refused "--priority after --worker-check" --worker-check --lane i59-p --priority x cargo check
+unset BUILD_SLOT_QUEUE
+bs --priority release-0.7.1 cargo build --release
+[ $RC -eq 0 ] && grep -q '^cargo build --release$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && printf '%s' "$ERR" | grep -q 'priority.*release-0\.7\.1' && ok "--priority with a reason: the command runs under the lock, one line says why" || bad "priority run" "rc=$RC err=$ERR"
 echo
 echo "build-slot: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
