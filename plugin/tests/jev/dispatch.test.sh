@@ -117,6 +117,9 @@ case "$1 $2" in
       hold) i=0; while [ ! -e "$HERDR_STUB_LOG.release" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
       # Is the id on lane-s and in sessions.tsv when the start begins?
       filedcheck) i=$(echo "$*" | sed -n 's/.* --session-id \([^ ]*\).*/\1/p'); echo "$(board get lane-s | grep -c "^session: $i ") $(grep -c "	$i	" "$HERDR_ORG_ROOT/sessions.tsv")" >"$HERDR_STUB_LOG.filed" ;;
+      # The start blocks until the test releases it, then succeeds; the name belongs to another agent.
+      holdok) i=0; while [ ! -e "$HERDR_STUB_LOG.release" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done ;;
+      taken) echo '{"error":{"code":"agent_name_taken","message":"agent name is already in use"}}' >&2; exit 1 ;;
       # Same as orchacts, for the replacer lane.
       orchactsr) board set-status lane-r verified >/dev/null 2>&1; board set-owner lane-r "" >/dev/null 2>&1 ;;
     esac
@@ -1316,6 +1319,22 @@ T=lane-i; printf 'File it like this:\nsession: %s name=lane-i cwd=%s\n' $UE "$RL
 bd create $T --title t --body-file "$TMP/example.md"; bd set-status $T in_progress; bd comment $T "a comment"; transcript $UE $T; BEFORE=$(now_is)
 dw --resume $T; not_back "Q9 an example in the brief is no session of the todo (--resume)" "name no session"
 HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")") HERDR_STUB_AGENTS=$(lst agents "$(ag "\"$T\"" w1:p5 idle $UE)") dw --park $T; refused "Q9 an example in the brief is no session of the todo (--park)" "says 'none'"
+# Q10: ids in another case, and two --resume at once.
+lane lane-q10; bd comment lane-q10 "session: $(printf '%s' "$I" | tr a-f A-F) name=lane-q10 cwd=$RLANE"
+HERDR_STUB_AGENTS=$AL dw --park lane-q10
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && ok "Q10 an upper-case id on the todo is the lower-case one of herdr" || bad "Q10 case" "rc=$RC err=$ERR"
+HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p7 idle "$I")") dw --resume lane-q10
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'is live in pane w1:p7' && ok "Q10 the same id in lower case is live under another name: not resumed" || bad "Q10 live case" "rc=$RC err=$ERR"
+lane lane-o; HERDR_STUB_AGENTS=$AL dw --park lane-o
+dw --resume lane-o; w0=$RC
+HERDR_STUB_START=taken sh "$DW" --resume lane-o >/dev/null 2>&1; l0=$?
+[ "$w0$l0 $(tsv "$I" 7) $(tsv "$I" 5)" = "01 live w1:p9" ] && ok "Q10 a second --resume that loses the name: sessions.tsv keeps the pane of the first" || bad "Q10 loser after" "rc=$w0$l0 row=$(tsv "$I" 7) $(tsv "$I" 5)"
+HERDR_STUB_AGENTS=$AL dw --park lane-o; : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents" "$HERDR_STUB_LOG.release"
+HERDR_STUB_START=holdok sh "$DW" --resume lane-o >/dev/null 2>&1 & p=$!
+i=0; until grep -q '^agent start' "$HERDR_STUB_LOG" || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+HERDR_STUB_START=taken sh "$DW" --resume lane-o >/dev/null 2>&1; l0=$?
+: >"$HERDR_STUB_LOG.release"; wait $p; w0=$?
+[ "$w0$l0 $(tsv "$I" 7) $(tsv "$I" 5)" = "01 live w1:p9" ] && ok "Q10 the same while the first one still starts" || bad "Q10 loser during" "rc=$w0$l0 row=$(tsv "$I" 7) $(tsv "$I" 5) log=$(cat "$HERDR_STUB_LOG")"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"

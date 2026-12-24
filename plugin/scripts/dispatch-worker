@@ -388,10 +388,12 @@ arg_value() {
 
 # SESSIONS (header).
 is_uuid() { printf '%s' "$1" | grep -qE '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'; }
+lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
+same_id() { [ "$(lower "$1")" = "$(lower "$2")" ]; }
 # A new lower-case uuid, or nothing.
 new_uuid() {
   nu=$(uuidgen 2>/dev/null) || nu=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || nu=""
-  nu=$(printf '%s' "$nu" | tr 'A-F' 'a-f')
+  nu=$(lower "$nu")
   if is_uuid "$nu"; then printf '%s\n' "$nu"; fi
 }
 # sessions.tsv has several writers (dispatches run side by side), and a state
@@ -406,17 +408,18 @@ sess_lock() {
     sleep 0.1
   done
 }
-# Field $2 of the line of session $1, or nothing.
+# Field $2 of the line of session $1, or nothing. Ids compare in lower case.
 sess_get() {
   [ -f "$SESS" ] || return 0
-  awk -F'\t' -v u="$1" -v f="$2" '$3 == u { v = $f } END { print v }' "$SESS"
+  awk -F'\t' -v u="$1" -v f="$2" 'tolower($3) == tolower(u) { v = $f } END { print v }' "$SESS"
 }
 # Session $1 is in state $2, in pane $3 (empty: the pane it had). Its line is
 # changed in place, or added when it has none. The args are kept for --resume.
+# With $4 the line changes only while it has that pane.
 sess_set() {
   sess_lock || return 0
   if [ -n "$(sess_get "$1" 3)" ]; then
-    awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" '$3 == u { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
+    awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" -v w="${4:-}" 'tolower($3) == tolower(u) && (w == "" || $5 == w) { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
   else
     ss_args=$(printf ' %s' "$EXTRA_ARGS" | sed -E 's/ (--resume[ =]|-r )[^ ]*//; s/ (--continue|-c|--fork-session)( |$)/\2/g; s/^ //')
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$ss_args" >>"$SESS"
@@ -429,7 +432,7 @@ sess_set() {
 # cwd are what can be found in it. An id whose start failed is left out.
 todo_sessions() {
   ts_failed=""
-  [ ! -f "$SESS" ] || ts_failed=$(awk -F'\t' '$7 == "failed" { printf " %s ", $3 }' "$SESS")
+  [ ! -f "$SESS" ] || ts_failed=$(awk -F'\t' '$7 == "failed" { printf " %s ", tolower($3) }' "$SESS")
   "$BOARD" get "$TODO" 2>/dev/null | awk -v failed="$ts_failed" '
     { line[NR] = $0; if ($0 == "## Comments") start = NR }
     END {
@@ -443,7 +446,7 @@ todo_sessions() {
           else if (index(l, "[PARKED-SESSION: uuid=" id " ") == 1 && l ~ /\]/) { kind = "parked"; sub(/\].*/, "", l) }
         }
         if (kind == "bad") { sub(/^.*PARKED-SESSION/, "", l); sub(/\].*/, "", l) }
-        else if (index(failed, " " id " ")) continue
+        else if (index(failed, " " tolower(id) " ")) continue
         cwd = ""; if (match(l, / cwd=/)) cwd = substr(l, RSTART + 5)
         printf "%s\t%s\t%s\t%s\t%s\n", kind, id, name, cwd, all
       }
@@ -455,7 +458,7 @@ name_pane() {
   np_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
   printf '%s' "$np_json" | jq -r --arg n "$1" '
     if (.result.agents | type) != "array" then "unknown"
-    else ([.result.agents[] | select(.name == $n or .agent_session.value == $n)] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
+    else ([.result.agents[] | select(.name == $n or (.agent_session.value // "" | ascii_downcase) == ($n | ascii_downcase))] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
 }
 # The id of the next start ($1, else a new one), in START_ARGS. A session the
 # agent args pick stays.
@@ -470,18 +473,21 @@ next_session() {
 file_session() {
   [ -n "$SESSION" ] || return 0
   SESSION_OPEN=$SESSION
+  SESSION_PANE=$pane_id
   # A resumed session stays resumable when this start fails.
-  AFTER_FAILURE=failed
-  [ "$SESSION_KEEP" -eq 0 ] || { AFTER_FAILURE=$(sess_get "$SESSION" 7); AFTER_FAILURE=${AFTER_FAILURE:-parked}; }
+  AFTER_FAILURE=failed; AFTER_PANE=""
+  [ "$SESSION_KEEP" -eq 0 ] || { AFTER_FAILURE=$(sess_get "$SESSION" 7); AFTER_FAILURE=${AFTER_FAILURE:-parked}; AFTER_PANE=$(sess_get "$SESSION" 5); }
   sess_set "$SESSION" starting "$pane_id"
   [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
   "$BOARD" comment "$TODO" "session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >/dev/null 2>&1 \
     || echo "dispatch-worker: WARNING: not filed on $TODO: session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >&2
 }
-# The start behind SESSION_OPEN ended in state $1.
+# The start behind SESSION_OPEN ended in state $1. Two --resume at once write the same
+# line: the one that started writes its own pane, and the one that failed gives the old
+# state and pane back only while the line still has the pane of its own split.
 settle_session() {
   [ -n "$SESSION_OPEN" ] || return 0
-  if [ "$1" = failed ]; then sess_set "$SESSION_OPEN" "$AFTER_FAILURE"; else sess_set "$SESSION_OPEN" "$1"; fi
+  if [ "$1" = failed ]; then sess_set "$SESSION_OPEN" "$AFTER_FAILURE" "$AFTER_PANE" "$SESSION_PANE"; else sess_set "$SESSION_OPEN" "$1" "$SESSION_PANE"; fi
   SESSION_OPEN=""
 }
 
@@ -551,7 +557,7 @@ if [ -n "$RESUME" ]; then
     # sessions.tsv, else --name, else the one name the todo has.
     is_uuid "$SESSION_ARG" || refuse_resume "--session $SESSION_ARG is no uuid"
     SESSION=$SESSION_ARG
-    last=$(printf '%s\n' "$rows" | awk -F'\t' -v u="$SESSION" '$2 == u && ($3 != "" || l == "") { l = $0 } END { print l }')
+    last=$(printf '%s\n' "$rows" | awk -F'\t' -v u="$SESSION" 'tolower($2) == tolower(u) && ($3 != "" || l == "") { l = $0 } END { print l }')
     was=$(printf '%s\n' "$last" | cut -f3); [ -n "$was" ] || was=$(sess_get "$SESSION" 2)
     { [ -z "$NAME" ] || [ -z "$was" ] || [ "$NAME" = "$was" ]; } || refuse_resume "session $SESSION is of $was, not of $NAME"
     NAME=${NAME:-$was}
@@ -570,14 +576,15 @@ if [ -n "$RESUME" ]; then
     SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
     { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
   fi
+  # claude writes its ids in lower case; a note by hand may not.
   transcript=""
-  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$SESSION".jsonl; do [ ! -f "$f" ] || transcript=$f; done
+  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$(lower "$SESSION")".jsonl; do [ ! -f "$f" ] || { transcript=$f; SESSION=$(lower "$SESSION"); }; done
   [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
   # The first pointer in the transcript says whose session it is. A name that is
   # missing there (a custom --prompt) is no proof against it.
   whose=$(grep -m1 -oE '(you own|REPLACER for) todo [A-Za-z0-9._-]*' "$transcript" | head -1 | sed 's/.* todo //; s/[.]*$//') || whose=""
   { [ -z "$whose" ] || [ "$whose" = "$TODO" ]; } || refuse_resume "session $SESSION belongs to todo $whose (first pointer in its transcript)"
-  { [ -n "$whose" ] || "$BOARD" get "$TODO" 2>/dev/null | sed '1,/^## Comments$/d' | grep -qF "$SESSION"; } || refuse_resume "nothing ties session $SESSION to this todo: its transcript has no pointer, and no comment names it"
+  { [ -n "$whose" ] || "$BOARD" get "$TODO" 2>/dev/null | sed '1,/^## Comments$/d' | grep -qiF "$SESSION"; } || refuse_resume "nothing ties session $SESSION to this todo: its transcript has no pointer, and no comment names it"
   # A note without a cwd: the transcript has the one the session was started in.
   [ -n "$CWD" ] || CWD=$(grep -m1 -oE '"cwd":"[^"]*"' "$transcript" | head -1 | sed 's/^"cwd":"//; s/"$//') || CWD=""
   [ -n "$CWD" ] || CWD=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$3 == n && $4 != "" { c = $4 } END { print c }')
@@ -731,10 +738,10 @@ if [ -n "$PARK" ]; then
   todo_id=$(todo_sessions | awk -F'\t' -v n="$NAME" '$1 == "session" && $3 == n { u = $2 } END { print u }')
   says="herdr says '${herdr_id:-none}', the last session: line of $NAME on todo $TODO says '${todo_id:-none}'"
   if [ -n "$SESSION_ARG" ]; then
-    { is_uuid "$SESSION_ARG" && { [ "$SESSION_ARG" = "$herdr_id" ] || [ "$SESSION_ARG" = "$todo_id" ]; }; } || refuse "--session $SESSION_ARG is neither of the two: $says"
+    { is_uuid "$SESSION_ARG" && { same_id "$SESSION_ARG" "$herdr_id" || same_id "$SESSION_ARG" "$todo_id"; }; } || refuse "--session $SESSION_ARG is neither of the two: $says"
     SESSION=$SESSION_ARG
   else
-    { is_uuid "$herdr_id" && [ "$herdr_id" = "$todo_id" ]; } || refuse "its session is not proven: $says. Pass --session UUID with the one that is this lane's"
+    { is_uuid "$herdr_id" && same_id "$herdr_id" "$todo_id"; } || refuse "its session is not proven: $says. Pass --session UUID with the one that is this lane's"
     SESSION=$herdr_id
   fi
   "$BOARD" comment "$TODO" "[PARKED-SESSION: uuid=$SESSION name=$NAME cwd=$CWD] $(printf '%s' "${PARK_WHY:-idle, waiting on something outside the lane}" | tr '\n' ' ')" >/dev/null || refuse "[PARKED-SESSION] could not be filed on todo $TODO"
