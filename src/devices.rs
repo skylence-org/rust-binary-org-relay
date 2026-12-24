@@ -8,12 +8,22 @@
 //! extensions, and both /send and the MCP handler (server.rs) read it there.
 //! `Device::qualify` then rewrites the caller's own name to name@device, the one
 //! place where names change.
+//!
+//! Whatever happens on this port, the local one keeps working. So everything
+//! a device or a stranger can pile up here has a limit: connections, open
+//! responses, running calls, tasks, and database files in use at one time.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -21,11 +31,16 @@ use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
+use http_body::{Frame, SizeHint};
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
 
 use crate::queue::{self, OpError};
 use crate::server::RelayServer;
@@ -44,6 +59,28 @@ pub const TOOLS: &[&str] = &[
 const MIN_TOKEN_LEN: usize = 32;
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Connections on this listener, of everybody together, logged in or not. The
+/// local listener shares the process's files, 256 of them under launchd.
+const CONNECTIONS: usize = 96;
+/// What one device has open of each kind in Open.
+pub const OPEN_PER_DEVICE: usize = 48;
+/// Database operations of all devices together at one time. Each one opens up to
+/// three files, and one message can wake every wait of a device at once.
+const DB_AT_ONCE: usize = 8;
+pub static DB_SLOTS: Semaphore = Semaphore::const_new(DB_AT_ONCE);
+/// How often the open responses are held against the devices in the file.
+const CHECK_S: u64 = 20;
+/// From ending a device's waits to ending its responses, which carry the error.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+pub const NO_ACCESS: &str = "this device no longer has access";
+
+/// A time a test can shorten through the environment. Only a debug build looks.
+fn seconds(var: &str, default: u64) -> Duration {
+    let own = cfg!(debug_assertions).then(|| std::env::var(var).ok());
+    let own = own.flatten().and_then(|v| v.parse().ok());
+    Duration::from_secs(own.unwrap_or(default))
+}
+
 /// A device whose token came with this request. No Debug on purpose: it holds
 /// the token.
 #[derive(Clone)]
@@ -53,6 +90,10 @@ pub struct Device {
 }
 
 impl Device {
+    fn is(&self, other: &Device) -> bool {
+        self.name == other.name && self.token == other.token
+    }
+
     /// Refuse a tool that is not for devices, and make the caller's own name
     /// (`sender`, `agent`) name@device. `to` stays as it is: without a suffix it is
     /// a name on this machine. A missing name is left to the tool to report.
@@ -88,7 +129,12 @@ impl Device {
 /// qualify.
 pub async fn run(_device: &Device, tool: &str, args: Value) -> Result<Value, String> {
     let tool = tool.to_string();
-    tokio::task::spawn_blocking(move || queue::op_sync(&tool, &args))
+    let slot = DB_SLOTS.acquire().await.expect("never closed");
+    let work = move || {
+        let _slot = slot;
+        queue::op_sync(&tool, &args)
+    };
+    tokio::task::spawn_blocking(work)
         .await
         .unwrap_or_else(|e| Err(OpError::Internal(e.to_string())))
         .map_err(error_text)
@@ -219,6 +265,156 @@ fn host_matches(headers: &HeaderMap, host: &str) -> bool {
         .is_some_and(|a| a.host().eq_ignore_ascii_case(host))
 }
 
+/// What a device can have open, each with a limit of its own.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Open {
+    /// From the login until the last byte of the answer.
+    Response,
+    /// A tool call at work. In a session it goes on when its response is gone.
+    Call,
+    /// A task that has not settled.
+    Task,
+}
+
+struct OpenEntry {
+    kind: Open,
+    device: Device,
+    /// Dropped with the entry, which is what the ticket waits for.
+    _end: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct OpenEntries {
+    next: u64,
+    by_id: HashMap<u64, OpenEntry>,
+    /// Whether Remote::watch runs.
+    watched: bool,
+}
+
+/// A place among the things a device has open. Dropping it gives the place back.
+pub struct Ticket {
+    remote: Arc<Remote>,
+    id: u64,
+    ended: oneshot::Receiver<()>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.remote.open.lock().unwrap().by_id.remove(&self.id);
+    }
+}
+
+/// Resolves, once, when the device behind the ticket has lost its access. Never
+/// without a ticket: that is the local listener.
+pub async fn ended(ticket: &mut Option<Ticket>) {
+    match ticket {
+        Some(ticket) => {
+            let _ = (&mut ticket.ended).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// A response body that holds its device's place, and stops when the device
+/// has lost its access.
+struct TicketBody {
+    body: Body,
+    ticket: Ticket,
+    ended: bool,
+}
+
+impl HttpBody for TicketBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        if self.ended || Pin::new(&mut self.ticket.ended).poll(cx).is_ready() {
+            self.ended = true;
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended || self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Accepts a connection only with a free place for it. The others wait in the
+/// kernel, where they cost this process no file.
+struct Limited {
+    listener: TcpListener,
+    places: Arc<Semaphore>,
+}
+
+impl axum::serve::Listener for Limited {
+    type Io = Connection;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Connection, SocketAddr) {
+        let place = self.places.clone().acquire_owned().await;
+        let _place = place.expect("never closed");
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
+        (Connection { stream, _place }, addr)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+struct Connection {
+    stream: TcpStream,
+    _place: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
 /// What the remote listener knows while it runs. `port` and `host` are those of
 /// the start; the devices are read from the file on every request, so taking
 /// one out works at once and without a restart.
@@ -232,9 +428,80 @@ pub struct Remote {
     /// Refused logins since the last audit line; None = no line in the last
     /// minute.
     refused: Mutex<Option<u64>>,
+    open: Mutex<OpenEntries>,
 }
 
 impl Remote {
+    fn new(
+        path: PathBuf,
+        local_port: u16,
+        host: String,
+        sessions: Arc<LocalSessionManager>,
+    ) -> Self {
+        Remote {
+            path,
+            local_port,
+            host,
+            sessions,
+            owners: Mutex::default(),
+            refused: Mutex::default(),
+            open: Mutex::default(),
+        }
+    }
+
+    /// A place for one more of this kind, None when the device has them all.
+    pub fn enter(self: &Arc<Self>, kind: Open, device: &Device) -> Option<Ticket> {
+        let (end, ended) = oneshot::channel();
+        let mut open = self.open.lock().unwrap();
+        let same = |e: &&OpenEntry| e.kind == kind && e.device.name == device.name;
+        if open.by_id.values().filter(same).count() >= OPEN_PER_DEVICE {
+            return None;
+        }
+        let id = open.next;
+        open.next += 1;
+        let entry = OpenEntry {
+            kind,
+            device: device.clone(),
+            _end: end,
+        };
+        open.by_id.insert(id, entry);
+        if !std::mem::replace(&mut open.watched, true) {
+            tokio::spawn(self.clone().watch());
+        }
+        Some(Ticket {
+            remote: self.clone(),
+            id,
+            ended,
+        })
+    }
+
+    /// The one timer of the listener, there only while something is open: end
+    /// what belongs to a device that is no longer in the file with that token.
+    async fn watch(self: Arc<Self>) {
+        let interval = seconds("ORG_RELAY_TEST_CHECK_S", CHECK_S);
+        loop {
+            tokio::time::sleep(interval).await;
+            {
+                let mut open = self.open.lock().unwrap();
+                if open.by_id.is_empty() {
+                    open.watched = false;
+                    return;
+                }
+            }
+            // A wait first, while its response can still carry the error.
+            self.end_strangers(&[Open::Call, Open::Task]);
+            tokio::time::sleep(LAST_WORDS).await;
+            self.end_strangers(&[Open::Response]);
+        }
+    }
+
+    fn end_strangers(&self, kinds: &[Open]) {
+        let known = self.devices().unwrap_or_default();
+        let mut open = self.open.lock().unwrap();
+        open.by_id
+            .retain(|_, e| !kinds.contains(&e.kind) || known.iter().any(|d| d.is(&e.device)));
+    }
+
     /// The devices right now. Any problem with the file means nobody.
     fn devices(&self) -> Result<Vec<Device>, String> {
         match load(&self.path, self.local_port) {
@@ -258,10 +525,8 @@ impl Remote {
     /// Whether this token still opens the door. For an answer that was a long
     /// time coming: a wait can outlive the device's place in the file.
     pub fn still_knows(&self, device: &Device) -> bool {
-        self.devices().is_ok_and(|all| {
-            all.iter()
-                .any(|d| d.name == device.name && d.token == device.token)
-        })
+        self.devices()
+            .is_ok_and(|all| all.iter().any(|d| d.is(device)))
     }
 
     /// Drop the owners of sessions that ended or expired, then run `f` on the
@@ -339,18 +604,61 @@ async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -
             return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
         }
     }
+    let Some(mut ticket) = remote.enter(Open::Response, &device) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let name = device.name.clone();
     req.extensions_mut().insert(device);
-    let response = next.run(req).await;
-    if session.is_none() {
-        let opened = response.headers().get(HEADER_SESSION_ID);
-        if let Some(id) = opened.and_then(|v| v.to_str().ok()) {
-            remote
-                .with_owners(|owners| owners.insert(id.to_string(), name))
-                .await;
+    let opens_one = session.is_none();
+    let answer = async move {
+        let response = tokio::select! {
+            response = next.run(req) => response,
+            _ = &mut ticket.ended => return StatusCode::UNAUTHORIZED.into_response(),
+        };
+        if opens_one {
+            let opened = response.headers().get(HEADER_SESSION_ID);
+            if let Some(id) = opened.and_then(|v| v.to_str().ok()) {
+                remote
+                    .with_owners(|owners| owners.insert(id.to_string(), name))
+                    .await;
+            }
+        }
+        response.map(|body| {
+            Body::new(TicketBody {
+                body,
+                ticket,
+                ended: false,
+            })
+        })
+    };
+    if opens_one {
+        finish(answer).await
+    } else {
+        answer.await
+    }
+}
+
+/// Run this to its end even when the client hangs up. rmcp makes the session
+/// before it answers, so a client gone in between would leave one that belongs
+/// to nobody. A request that opens no session gets the same few seconds, and is
+/// then dropped as it would have been at once.
+async fn finish(answer: impl Future<Output = Response> + Send + 'static) -> Response {
+    struct Abandon(AbortHandle);
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            let task = self.0.clone();
+            if !task.is_finished() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    task.abort();
+                });
+            }
         }
     }
-    response
+    let task = tokio::spawn(answer);
+    let _abandon = Abandon(task.abort_handle());
+    task.await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Take out of relay_status what says where things are on this machine.
@@ -375,14 +683,12 @@ fn router(path: PathBuf, local_port: u16, host: String) -> axum::Router {
 
     // Its own session manager: a session of the local listener is unknown here.
     let sessions = crate::session_manager();
-    let remote = Arc::new(Remote {
+    let remote = Arc::new(Remote::new(
         path,
         local_port,
-        host: host.clone(),
-        sessions: sessions.clone(),
-        owners: Mutex::default(),
-        refused: Mutex::default(),
-    });
+        host.clone(),
+        sessions.clone(),
+    ));
     let for_server = remote.clone();
     let service = StreamableHttpService::new(
         move || Ok(RelayServer::for_devices(for_server.clone())),
@@ -410,8 +716,11 @@ pub async fn start(local_port: u16) {
         Err(e) => return off(e),
     };
     let addr = format!("127.0.0.1:{}", config.port);
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(listener) => Limited {
+            listener,
+            places: Arc::new(Semaphore::new(CONNECTIONS)),
+        },
         Err(e) => return off(format!("bind {addr} failed: {e}")),
     };
     eprintln!(
@@ -442,14 +751,39 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn remote(sessions: Arc<LocalSessionManager>) -> Remote {
-        Remote {
-            path: PathBuf::new(),
-            local_port: 0,
-            host: String::new(),
-            sessions,
-            owners: Mutex::default(),
-            refused: Mutex::default(),
-        }
+        Remote::new(PathBuf::new(), 0, String::new(), sessions)
+    }
+
+    /// Every wait of a device can wake at the same moment.
+    #[tokio::test]
+    async fn a_device_waits_for_one_of_the_few_database_slots() {
+        let all = DB_SLOTS.acquire_many(DB_AT_ONCE as u32).await.unwrap();
+        let short = Duration::from_millis(200);
+        // The wait writes an audit line; not into the real stream.
+        let dir = std::env::temp_dir().join(format!("org-relay-slots-{}", std::process::id()));
+        std::env::set_var("ORG_RELAY_DB", dir.join("relay.db"));
+        let args = json!({"agent": "slot-probe@laptop"});
+        let laptop = device("laptop");
+        let call = run(&laptop, "relay_inbox", args.clone());
+        assert!(tokio::time::timeout(short, call).await.is_err());
+        let wait = queue::op_await(&args, true, Some(&DB_SLOTS));
+        assert!(tokio::time::timeout(short, wait).await.is_err());
+        drop(all);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_finished_after_its_client_is_gone() {
+        let (tell, told) = oneshot::channel();
+        let answer = finish(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tell.send(()).unwrap();
+            StatusCode::OK.into_response()
+        });
+        let gone = tokio::time::timeout(Duration::from_millis(10), answer).await;
+        assert!(gone.is_err());
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        assert!(told.unwrap().is_ok());
     }
 
     #[test]

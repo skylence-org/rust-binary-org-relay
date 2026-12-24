@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 pub const AWAIT_MAX_S: u64 = 3600;
 /// Long by default: the await is armed as the LAST call of a turn. A client
@@ -974,8 +975,13 @@ pub fn filter_after(msgs: Vec<Value>, after_id: i64) -> (Vec<Value>, usize) {
 /// AwaitGuard held here registers coverage) or as the future backing a task
 /// (`direct_cover: false` — the caller holds a TaskCoverGuard keyed by task
 /// id, so coverage tracks tasks/get poll liveness instead of this future's
-/// mere existence). Only ids above `after_id` (default 0: all) wake it.
-pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, OpError> {
+/// mere existence). Only ids above `after_id` (default 0: all) wake it. With
+/// `slots`, each look at the database takes one of them.
+pub async fn op_await(
+    args: &Value,
+    direct_cover: bool,
+    slots: Option<&'static Semaphore>,
+) -> Result<Value, OpError> {
     let agent = req_str(args, "agent")?;
     let timeout_s = args
         .get("timeout_s")
@@ -998,8 +1004,13 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, OpError
         // and the select cannot be missed (notified() buffers one permit).
         let notified = notify.notified();
         let a = agent.clone();
+        let slot = match slots {
+            Some(slots) => Some(slots.acquire().await.expect("never closed")),
+            None => None,
+        };
         let polled =
             tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize), OpError> {
+                let _slot = slot;
                 let c = open_for_op()?;
                 let all = inbox(&c, &a, false)?;
                 let (kept, deferred) = filter_after(all, after_id);

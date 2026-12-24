@@ -38,7 +38,7 @@ use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 
-use crate::devices::{self, Device, Remote};
+use crate::devices::{self, Device, Open, Remote, NO_ACCESS};
 use crate::guide::{
     guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
 };
@@ -399,6 +399,26 @@ impl ServerHandler for RelayServer {
             return Ok(refusal.into());
         }
 
+        let as_task = name == "relay_await"
+            && context
+                .client_capabilities()
+                .is_some_and(|caps| caps.supports_tasks());
+        // A device's place for this call, or for the task it becomes.
+        let mut ticket = None;
+        if let (Some(remote), Some(device)) = (&self.remote, &device) {
+            let kind = if as_task { Open::Task } else { Open::Call };
+            ticket = remote.enter(kind, device);
+            if ticket.is_none() {
+                let refusal = err_result(format!(
+                    "this device has {} calls or tasks open, the most it may have: wait until one ends",
+                    devices::OPEN_PER_DEVICE
+                ));
+                log_access(&name, &args, started, &refusal);
+                return Ok(refusal.into());
+            }
+        }
+        let slots = device.as_ref().map(|_| &devices::DB_SLOTS);
+
         match name.as_str() {
             "relay_guide" => {
                 self.on_guide_read();
@@ -407,10 +427,7 @@ impl ServerHandler for RelayServer {
                 Ok(out.into())
             }
             "relay_await" => {
-                let client_declared_tasks = context
-                    .client_capabilities()
-                    .is_some_and(|caps| caps.supports_tasks());
-                if client_declared_tasks {
+                if as_task {
                     // SEP-2663 path: materialize the hold as a task and hand
                     // back the handle immediately. TTL covers the longest
                     // possible hold plus an hour of result retention.
@@ -435,11 +452,14 @@ impl ServerHandler for RelayServer {
                                     .and_then(|v| v.as_str())
                                     .map(|a| TaskCoverGuard::new(ctx.task_id(), a));
                                 tokio::select! {
-                                    out = queue::op_await(&args, false) => match out {
+                                    out = queue::op_await(&args, false, slots) => match out {
                                         Ok(v) => Ok(ok_result(v)),
                                         Err(e) => Ok(err_result(error_text(e))),
                                     },
                                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
+                                    _ = devices::ended(&mut ticket) => {
+                                        Ok(err_result(NO_ACCESS.to_string()))
+                                    }
                                 }
                             })
                         },
@@ -457,46 +477,55 @@ impl ServerHandler for RelayServer {
                 // carries a progressToken; without one, the client-side
                 // CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT export is the only
                 // defense (bootstrap doctrine).
-                let held = match context.meta.get_progress_token() {
-                    Some(token) => {
-                        let peer = context.peer.clone();
-                        let hold = queue::op_await(&args, true);
-                        tokio::pin!(hold);
-                        // 20s cadence: resets the client's MCP idle timer well
-                        // inside its 300s bound. NOT a liveness probe: rmcp's
-                        // notification sink is fire-and-forget (`let _ =
-                        // try_send`), so a dead client's sends never surface an
-                        // error here — measured twice, 2026-08-05 (ghost
-                        // smokes v1/v2: 45s and 20s cadences, 150s and 420s
-                        // horizons, zero observable failures). Ghost holds are
-                        // instead filtered OUT of coverage views by the
-                        // watchdog's live-agent snapshot (queue.rs).
-                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
-                        tick.tick().await; // discard the immediate first tick
-                        let mut beats = 0f64;
-                        loop {
-                            tokio::select! {
-                                out = &mut hold => break out,
-                                _ = tick.tick() => {
-                                    beats += 1.0;
-                                    let _ = peer
-                                        .notify_progress(ProgressNotificationParam::new(
-                                            token.clone(),
-                                            beats,
-                                        ))
-                                        .await;
+                let hold = async {
+                    match context.meta.get_progress_token() {
+                        Some(token) => {
+                            let peer = context.peer.clone();
+                            let hold = queue::op_await(&args, true, slots);
+                            tokio::pin!(hold);
+                            // 20s cadence: resets the client's MCP idle timer well
+                            // inside its 300s bound. NOT a liveness probe: rmcp's
+                            // notification sink is fire-and-forget (`let _ =
+                            // try_send`), so a dead client's sends never surface an
+                            // error here — measured twice, 2026-08-05 (ghost
+                            // smokes v1/v2: 45s and 20s cadences, 150s and 420s
+                            // horizons, zero observable failures). Ghost holds are
+                            // instead filtered OUT of coverage views by the
+                            // watchdog's live-agent snapshot (queue.rs).
+                            let mut tick =
+                                tokio::time::interval(std::time::Duration::from_secs(20));
+                            tick.tick().await; // discard the immediate first tick
+                            let mut beats = 0f64;
+                            loop {
+                                tokio::select! {
+                                    out = &mut hold => break out,
+                                    _ = tick.tick() => {
+                                        beats += 1.0;
+                                        let _ = peer
+                                            .notify_progress(ProgressNotificationParam::new(
+                                                token.clone(),
+                                                beats,
+                                            ))
+                                            .await;
+                                    }
                                 }
                             }
                         }
+                        None => queue::op_await(&args, true, slots).await,
                     }
-                    None => queue::op_await(&args, true).await,
-                }
-                .map_err(error_text);
+                };
+                let held = tokio::select! {
+                    out = hold => out.map_err(error_text),
+                    _ = devices::ended(&mut ticket) => Err(NO_ACCESS.to_string()),
+                    // Nobody reads the answer any more, so a device gets its
+                    // place back. On the local listener the wait runs on.
+                    _ = context.ct.cancelled(), if device.is_some() => {
+                        Err("cancelled".to_string())
+                    }
+                };
                 // The wait may have outlived the device's token.
                 let held = match (&self.remote, &device) {
-                    (Some(remote), Some(d)) if !remote.still_knows(d) => {
-                        Err("this device no longer has access".to_string())
-                    }
+                    (Some(remote), Some(d)) if !remote.still_knows(d) => Err(NO_ACCESS.to_string()),
                     _ => held,
                 };
                 let out = match held {
