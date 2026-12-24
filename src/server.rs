@@ -21,9 +21,10 @@
 //! recipient in the awaiter registry for its whole lifetime — that registry
 //! is what the nudge watchdog and relay_status read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
@@ -56,17 +57,42 @@ fn tasks() -> &'static TaskManager {
     T.get_or_init(TaskManager::new)
 }
 
-/// Task id -> the device that created it. Only device tasks are here; one is
-/// dropped once the task manager no longer knows it.
-fn task_owners() -> &'static Mutex<HashMap<String, String>> {
-    static O: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    O.get_or_init(Mutex::default)
+/// The longest possible hold plus an hour of result retention.
+const TASK_TTL_MS: u64 = (AWAIT_MAX_S + 3600) * 1000;
+/// The task manager keeps a task for its TTL and the result for one more; a
+/// minute on top, so that a record never goes before its task.
+const TASK_OWNER_KEPT: Duration = Duration::from_millis(2 * TASK_TTL_MS + 60_000);
+
+/// Task id -> the device that created it. Only device tasks are here. A record
+/// goes by its age: asking the task manager would make it walk all its tasks,
+/// once per record.
+#[derive(Default)]
+struct TaskOwners {
+    by_id: HashMap<String, String>,
+    by_age: VecDeque<(Instant, String)>,
 }
 
-fn set_task_owner(task_id: &str, device: &Device) {
-    let mut owners = task_owners().lock().unwrap();
-    owners.retain(|id, _| tasks().get_task(id).is_ok());
-    owners.insert(task_id.to_string(), device.name.clone());
+impl TaskOwners {
+    /// Returns how many older records it looked at: those it dropped, and one.
+    fn add(&mut self, task_id: &str, device: &str, now: Instant) -> usize {
+        let mut looked = 0;
+        while let Some((at, id)) = self.by_age.front() {
+            looked += 1;
+            if now.duration_since(*at) < TASK_OWNER_KEPT {
+                break;
+            }
+            self.by_id.remove(id);
+            self.by_age.pop_front();
+        }
+        self.by_id.insert(task_id.to_string(), device.to_string());
+        self.by_age.push_back((now, task_id.to_string()));
+        looked
+    }
+}
+
+fn task_owners() -> &'static Mutex<TaskOwners> {
+    static O: OnceLock<Mutex<TaskOwners>> = OnceLock::new();
+    O.get_or_init(Mutex::default)
 }
 
 pub struct RelayServer {
@@ -126,7 +152,7 @@ impl RelayServer {
         let Some(device) = self.device(ext).map_err(|_| unknown())? else {
             return Ok(());
         };
-        if task_owners().lock().unwrap().get(id) != Some(&device.name) {
+        if task_owners().lock().unwrap().by_id.get(id) != Some(&device.name) {
             return Err(unknown());
         }
         Ok(())
@@ -429,8 +455,7 @@ impl ServerHandler for RelayServer {
             "relay_await" => {
                 if as_task {
                     // SEP-2663 path: materialize the hold as a task and hand
-                    // back the handle immediately. TTL covers the longest
-                    // possible hold plus an hour of result retention.
+                    // back the handle immediately.
                     let status = args
                         .get("agent")
                         .and_then(|v| v.as_str())
@@ -438,7 +463,7 @@ impl ServerHandler for RelayServer {
                         .unwrap_or_else(|| "awaiting relay messages".to_owned());
                     let task = tasks().spawn(
                         TaskOptions::new()
-                            .with_ttl_ms((AWAIT_MAX_S + 3600) * 1000)
+                            .with_ttl_ms(TASK_TTL_MS)
                             .with_poll_interval_ms(2_000)
                             .with_status_message(status),
                         move |ctx| {
@@ -465,7 +490,8 @@ impl ServerHandler for RelayServer {
                         },
                     );
                     if let Some(device) = &device {
-                        set_task_owner(&task.task_id, device);
+                        let mut owners = task_owners().lock().unwrap();
+                        owners.add(&task.task_id, &device.name, Instant::now());
                     }
                     return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
                 }
@@ -663,6 +689,28 @@ mod tests {
         assert!(RelayServer::new()
             .device(&anonymous)
             .is_ok_and(|d| d.is_none()));
+    }
+
+    #[test]
+    fn a_new_task_costs_the_same_after_2000_others() {
+        let mut owners = TaskOwners::default();
+        let start = Instant::now();
+        for n in 0..=2000 {
+            let looked = owners.add(&format!("task-{n}"), "laptop", start);
+            assert!(looked <= 1, "task {n} looked at {looked} older ones");
+        }
+        // Until a record is old enough, its task may still be asked for.
+        owners.add(
+            "before",
+            "laptop",
+            start + 2 * Duration::from_millis(TASK_TTL_MS),
+        );
+        assert_eq!(owners.by_id.len(), 2002);
+        owners.add("after", "laptop", start + TASK_OWNER_KEPT);
+        let mut left: Vec<&String> = owners.by_id.keys().collect();
+        left.sort();
+        assert_eq!(left, ["after", "before"]);
+        assert_eq!(owners.by_age.len(), 2);
     }
 
     #[test]
