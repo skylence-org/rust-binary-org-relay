@@ -59,10 +59,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-    # Temporary (2026-12-22): macOS runs on our MacBook for pushes and this repo's
-    # own PRs, on an ephemeral runner brought online only for those runs. The repo
-    # is public: never have it online for a fork's PR (see release.yml).
-    runs-on: ${{ startsWith(matrix.os, 'macos') && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "org-relay-release"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
