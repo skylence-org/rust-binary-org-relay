@@ -117,7 +117,7 @@ fn build_router() -> axum::Router {
     let service: StreamableHttpService<server::RelayServer, LocalSessionManager> =
         StreamableHttpService::new(
             || Ok(server::RelayServer::new()),
-            session_manager(),
+            Arc::new(session_manager()),
             StreamableHttpServerConfig::default(),
         );
 
@@ -145,16 +145,14 @@ pub(crate) async fn send_message(
         let body = serde_json::json!({"error": error}).to_string();
         reply(StatusCode::BAD_REQUEST, body)
     };
-    let args: serde_json::Value = match serde_json::from_str(&body) {
+    let mut args: serde_json::Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => return refuse(format!("invalid JSON body: {e}")),
     };
-    let args = match device.map(|d| d.qualify("relay_send", &args)) {
-        None => args,
-        Some(Ok(qualified)) => qualified,
-        Some(Err(e)) => return refuse(e),
-    };
     if let Some(device) = device {
+        if let Err(e) = device.qualify("relay_send", &mut args) {
+            return refuse(e);
+        }
         return match devices::run(device, "relay_send", args).await {
             Ok(v) => reply(StatusCode::OK, v.to_string()),
             Err(e) => refuse(e),
@@ -174,7 +172,7 @@ pub(crate) fn body_limit() -> tower_http::limit::RequestBodyLimitLayer {
     tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024)
 }
 
-pub(crate) fn session_manager() -> Arc<LocalSessionManager> {
+pub(crate) fn session_manager() -> LocalSessionManager {
     // SESSION KEEP-ALIVE (field-measured 2026-08-05, todo-app org debrief):
     // rmcp's default kills a session after 300s of bus inactivity, which is
     // NORMAL for an org agent between beats — every kill forced a client
@@ -193,7 +191,7 @@ pub(crate) fn session_manager() -> Arc<LocalSessionManager> {
     } else {
         Some(std::time::Duration::from_secs(keep_alive_s))
     };
-    Arc::new(sm)
+    sm
 }
 
 pub(crate) async fn shutdown_signal() {

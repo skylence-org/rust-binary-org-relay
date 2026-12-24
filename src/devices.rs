@@ -14,11 +14,12 @@
 //! responses, running calls, tasks, and database files in use at one time.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -40,10 +41,10 @@ use rmcp::transport::streamable_http_server::{
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
-use crate::queue::{self, OpError};
+use crate::queue::{self, Bounds, OpError};
 use crate::server::RelayServer;
 
 /// The tools a device may use. The audit log, the statistics and the logging
@@ -75,14 +76,37 @@ pub const OPEN_PER_DEVICE: usize = 48;
 /// Database operations of all devices together at one time. Each one opens up to
 /// three files, and one message can wake every wait of a device at once.
 const DB_AT_ONCE: usize = 8;
-pub static DB_SLOTS: Semaphore = Semaphore::const_new(DB_AT_ONCE);
+/// Bytes of one answer with messages, on the wire. One message that is longer
+/// still goes, alone.
+const ANSWER_BYTES: usize = 1024 * 1024;
+pub static BOUNDS: Bounds = Bounds {
+    slots: Semaphore::const_new(DB_AT_ONCE),
+    // A short message takes about 1 KB here, most of it for its names.
+    messages: 100,
+    // What is around the messages takes less than 2 KiB.
+    bytes: ANSWER_BYTES - 2048,
+};
+/// Bytes in a message from a device.
+const MAX_BODY: usize = 128 * 1024;
+/// Bytes in a request that sends a message, and in any other. A body can be
+/// longer in JSON than it is.
+const SEND_REQUEST: usize = 256 * 1024;
+const OTHER_REQUEST: usize = 32 * 1024;
+/// Brackets and colons in the JSON of a request, and commas, both outside its
+/// strings. An object of 8 bytes takes some 700 here, and rmcp keeps what a
+/// client says of itself for the life of the session.
+const MAX_BRANCHES: usize = 256;
+const MAX_COMMAS: usize = 1200;
+/// Bytes in the headers that go on to rmcp, and in the path.
+const MAX_HEAD: usize = 4096;
+/// Bytes that may wait for a slow client when one more event comes.
+const WAITING_BYTES: usize = 64 * 1024;
 /// Sessions of one device. One more closes its oldest: a client that restarts
 /// often must not lock itself out.
 const SESSIONS_PER_DEVICE: usize = 32;
 /// Messages of one device that nobody has consumed yet.
 const UNCONSUMED_PER_DEVICE: usize = 500;
-/// Bytes this process holds for one device at a time: in the bodies of those
-/// messages, in one answer with consumed ones, and in its settled tasks.
+/// Bytes in the bodies of those messages, and in the device's settled tasks.
 pub const BYTES_PER_DEVICE: usize = 8 * 1024 * 1024;
 /// Bytes in a name or label from a device: they come back in relay_status and in
 /// every audit line.
@@ -118,12 +142,15 @@ impl Device {
     /// Refuse a tool that is not for devices, and make the caller's own name
     /// (`sender`, `agent`) name@device. `to` stays as it is: without a suffix it is
     /// a name on this machine. A missing name is left to the tool to report.
-    pub fn qualify(&self, tool: &str, args: &Value) -> Result<Value, String> {
+    pub fn qualify(&self, tool: &str, args: &mut Value) -> Result<(), String> {
         if !TOOLS.contains(&tool) {
             return Err(format!("{tool} is not available to a remote device"));
         }
-        let mut args = args.clone();
         if tool == "relay_send" {
+            let body = args.get("body").and_then(Value::as_str);
+            if body.is_some_and(|b| b.len() > MAX_BODY) {
+                return Err("a body from a device may have 128 KiB, and this one is longer".into());
+            }
             for key in ["to", "lane"] {
                 let value = args.get(key).and_then(Value::as_str);
                 if value.is_some_and(|v| v.len() > MAX_LABEL) {
@@ -147,13 +174,13 @@ impl Device {
         let key = match tool {
             "relay_send" => "sender",
             "relay_inbox" | "relay_consume" | "relay_await" => "agent",
-            _ => return Ok(args),
+            _ => return Ok(()),
         };
         let Some(given) = args.get(key).and_then(Value::as_str).map(str::trim) else {
-            return Ok(args);
+            return Ok(());
         };
         if given.is_empty() {
-            return Ok(args);
+            return Ok(());
         }
         let suffix = format!("@{}", self.name);
         let bare = given.strip_suffix(&suffix).unwrap_or(given);
@@ -167,8 +194,9 @@ impl Device {
                 "{key} {given:?} is not a name on this device: use name or name{suffix}"
             ));
         }
-        args[key] = json!(format!("{bare}{suffix}"));
-        Ok(args)
+        let name = format!("{bare}{suffix}");
+        args[key] = json!(name);
+        Ok(())
     }
 }
 
@@ -179,20 +207,19 @@ pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, Stri
     static SENDING: Mutex<()> = Mutex::new(());
     let tool = tool.to_string();
     let suffix = format!("@{}", device.name);
-    let slot = DB_SLOTS.acquire().await.expect("never closed");
+    let slot = BOUNDS.slots.acquire().await.expect("never closed");
     let work = move || -> Result<Value, OpError> {
         let _slot = slot;
-        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
-        let all = tool == "relay_inbox" && args.get("include_consumed") == Some(&json!(true));
-        if all && queue::history_bytes(text("agent"))? > BYTES_PER_DEVICE {
-            return Err("the consumed messages of this name are more than 8 MiB, too much for one answer: leave out include_consumed".into());
+        if tool == "relay_inbox" {
+            return queue::inbox_page(&args, &BOUNDS);
         }
         if tool != "relay_send" {
             return queue::op_sync(&tool, &args);
         }
+        let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
         let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         let (messages, bytes) = queue::unconsumed_from(&suffix)?;
-        if bytes + text("body").len() > BYTES_PER_DEVICE {
+        if bytes + body.len() > BYTES_PER_DEVICE {
             return Err("messages from this device that are not consumed yet may have 8 MiB together, and this one would pass that".into());
         }
         if messages >= UNCONSUMED_PER_DEVICE {
@@ -678,7 +705,7 @@ impl Remote {
 }
 
 /// In front of everything on the remote listener, unknown paths included.
-async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -> Response {
+async fn gate(State(remote): State<Arc<Remote>>, req: Request, next: Next) -> Response {
     let Some(device) = remote.login(req.headers()) else {
         remote.log_refusal();
         return StatusCode::UNAUTHORIZED.into_response();
@@ -699,6 +726,10 @@ async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -
     let Some(mut ticket) = remote.enter(Open::Response, &device) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let mut req = match slim(req).await {
+        Ok(req) => req,
+        Err((status, why)) => return (status, json!({"error": why}).to_string()).into_response(),
+    };
     let name = device.name.clone();
     req.extensions_mut().insert(device);
     let opens_one = session.is_none();
@@ -714,6 +745,11 @@ async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -
             }
         }
         response.map(|body| {
+            // Only a stream has no length.
+            let body = match body.size_hint().exact() {
+                Some(_) => body,
+                None => Body::new(Pumped::new(body)),
+            };
             Body::new(TicketBody {
                 body,
                 ticket,
@@ -725,6 +761,151 @@ async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -
         finish(answer).await
     } else {
         answer.await
+    }
+}
+
+/// What the rest of the process gets of a request: a copy without the token and
+/// without what nobody reads, and only if it is small, in memory too. A wait
+/// keeps its request for up to an hour, and a slice of what the connection
+/// read would keep all of that. Err is why not, with the status for it.
+async fn slim(req: Request) -> Result<Request, (StatusCode, &'static str)> {
+    let too_large = |why| Err((StatusCode::PAYLOAD_TOO_LARGE, why));
+    let (mut head, mut body) = req.into_parts();
+    let mut headers = HeaderMap::new();
+    let mut bytes = head.uri.path().len();
+    for name in [
+        "host",
+        "accept",
+        "content-type",
+        "last-event-id",
+        "mcp-session-id",
+        "mcp-protocol-version",
+        "mcp-method",
+        "mcp-name",
+    ] {
+        for value in head.headers.get_all(name) {
+            bytes += value.len();
+            if let Ok(copy) = HeaderValue::from_bytes(value.as_bytes()) {
+                headers.append(name, copy);
+            }
+        }
+    }
+    if bytes > MAX_HEAD {
+        let why = "the path and headers are too long";
+        return Err((StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, why));
+    }
+    let Ok(uri) = head.uri.path().parse() else {
+        return Err((StatusCode::BAD_REQUEST, "no such path"));
+    };
+    (head.uri, head.headers) = (uri, headers);
+
+    let long = "the request is longer than 256 KiB; a body from a device may have 128 KiB";
+    if body.size_hint().lower() > 4 * SEND_REQUEST as u64 {
+        return too_large(long);
+    }
+    // A client that is still writing does not see an answer, so what is too
+    // long is read and dropped, up to the size refused above.
+    let (mut text, mut read) = (Vec::new(), 0);
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let Ok(frame) = frame else {
+            return Err((StatusCode::BAD_REQUEST, "the request broke off"));
+        };
+        let part = frame.into_data().unwrap_or_default();
+        read += part.len();
+        if read > 4 * SEND_REQUEST {
+            break;
+        }
+        if read <= SEND_REQUEST {
+            text.extend_from_slice(&part);
+        }
+    }
+    if read > SEND_REQUEST {
+        return too_large(long);
+    }
+    let (branches, commas) = structure(&text);
+    if branches > MAX_BRANCHES || commas > MAX_COMMAS {
+        return too_large("the JSON of this request has too many parts");
+    }
+    if text.len() > OTHER_REQUEST && head.uri.path() != "/send" {
+        let call: Value = serde_json::from_slice(&text).unwrap_or_default();
+        if call["method"] != "tools/call" || call["params"]["name"] != "relay_send" {
+            return too_large("a request that sends no message may have 32 KiB");
+        }
+    }
+    text.shrink_to_fit();
+    Ok(Request::from_parts(head, Body::from(text)))
+}
+
+/// How many brackets and colons, and how many commas, this JSON has outside its
+/// strings.
+fn structure(json: &[u8]) -> (usize, usize) {
+    let (mut branches, mut commas) = (0, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in json {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' | b'[' | b':' => branches += 1,
+            b',' => commas += 1,
+            _ => {}
+        }
+    }
+    (branches, commas)
+}
+
+/// The stream of an answer, read as fast as it comes. A session of rmcp does
+/// nothing else while one of its streams is not read, and the answers of its
+/// other calls would wait there, where no limit counts them.
+struct Pumped {
+    events: mpsc::UnboundedReceiver<Result<Bytes, axum::Error>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Pumped {
+    fn new(mut body: Body) -> Self {
+        let (tx, events) = mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let sum = waiting.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)) => frame,
+                    _ = tx.closed() => return,
+                };
+                let event = match frame {
+                    None => return,
+                    Some(Ok(_)) if sum.load(Ordering::Relaxed) > WAITING_BYTES => {
+                        Err(axum::Error::new("the client reads too slowly"))
+                    }
+                    Some(Ok(frame)) => Ok(frame.into_data().unwrap_or_default()),
+                    Some(Err(e)) => Err(e),
+                };
+                sum.fetch_add(event.as_ref().map_or(0, Bytes::len), Ordering::Relaxed);
+                let last = event.is_err();
+                if tx.send(event).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Pumped { events, waiting }
+    }
+}
+
+impl HttpBody for Pumped {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let event = std::task::ready!(self.events.poll_recv(cx));
+        if let Some(Ok(bytes)) = &event {
+            self.waiting.fetch_sub(bytes.len(), Ordering::Relaxed);
+        }
+        Poll::Ready(event.map(|e| e.map(Frame::data)))
     }
 }
 
@@ -772,7 +953,13 @@ fn router(path: PathBuf, local_port: u16, host: String) -> axum::Router {
     }
 
     // Its own session manager: a session of the local listener is unknown here.
-    let sessions = crate::session_manager();
+    let mut sessions = crate::session_manager();
+    // rmcp keeps the answers of a session for a client that comes back for
+    // them: each for a time after it was read, and the last few that found no
+    // request to go to. Here a client that lost one reads its inbox again.
+    sessions.session_config.completed_cache_ttl = Duration::ZERO;
+    sessions.session_config.channel_capacity = 1;
+    let sessions = Arc::new(sessions);
     let remote = Arc::new(Remote::new(
         path,
         local_port,
@@ -846,7 +1033,7 @@ pub(crate) mod tests {
     /// Every wait of a device can wake at the same moment.
     #[tokio::test]
     async fn a_device_waits_for_one_of_the_few_database_slots() {
-        let all = DB_SLOTS.acquire_many(DB_AT_ONCE as u32).await.unwrap();
+        let all = BOUNDS.slots.acquire_many(DB_AT_ONCE as u32).await.unwrap();
         let short = Duration::from_millis(200);
         // The wait writes an audit line; not into the real stream.
         let dir = std::env::temp_dir().join(format!("org-relay-slots-{}", std::process::id()));
@@ -855,7 +1042,7 @@ pub(crate) mod tests {
         let laptop = device("laptop");
         let call = run(&laptop, "relay_inbox", args.clone());
         assert!(tokio::time::timeout(short, call).await.is_err());
-        let wait = queue::op_await(&args, true, Some(&DB_SLOTS));
+        let wait = queue::op_await(&args, true, Some(&BOUNDS));
         assert!(tokio::time::timeout(short, wait).await.is_err());
         drop(all);
         let _ = std::fs::remove_dir_all(dir);
@@ -876,8 +1063,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_structure_of_json_is_what_is_outside_its_strings() {
+        for (json, want) in [
+            (r#"{"a":[1,2,{}]}"#, (4, 2)),
+            (r#""{[:,""#, (0, 0)),
+            (r#"["\"{,","\\",{"#, (2, 2)),
+        ] {
+            assert_eq!(structure(json.as_bytes()), want, "{json}");
+        }
+    }
+
+    #[test]
     fn qualify_rewrites_the_callers_own_name_and_only_that() {
         let laptop = device("laptop");
+        let qualify = |tool: &str, mut args: Value| laptop.qualify(tool, &mut args).map(|()| args);
         for (tool, key) in [
             ("relay_send", "sender"),
             ("relay_inbox", "agent"),
@@ -885,12 +1084,12 @@ pub(crate) mod tests {
             ("relay_await", "agent"),
         ] {
             for given in ["orch-foo", " orch-foo ", "orch-foo@laptop"] {
-                let out = laptop.qualify(tool, &json!({key: given, "to": "orch-bar"}));
+                let out = qualify(tool, json!({key: given, "to": "orch-bar"}));
                 let want = json!({key: "orch-foo@laptop", "to": "orch-bar"});
                 assert_eq!(out, Ok(want), "{tool} {given:?}");
             }
             for given in ["orch-foo@phone", "orch-foo@phone@laptop", "@laptop", "a b"] {
-                let out = laptop.qualify(tool, &json!({key: given}));
+                let out = qualify(tool, json!({key: given}));
                 assert!(out.is_err(), "{tool} {given:?}");
             }
         }
@@ -901,9 +1100,9 @@ pub(crate) mod tests {
             json!({"agent": " "}),
             json!([]),
         ] {
-            assert_eq!(laptop.qualify("relay_inbox", &args), Ok(args));
+            assert_eq!(qualify("relay_inbox", args.clone()), Ok(args));
         }
-        assert!(laptop.qualify("relay_audit_tail", &json!({})).is_err());
+        assert!(qualify("relay_audit_tail", json!({})).is_err());
     }
 
     #[test]

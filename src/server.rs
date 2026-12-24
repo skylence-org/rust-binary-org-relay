@@ -274,7 +274,8 @@ fn tool_defs() -> Value {
         "agent": {"type": "string"}, "count": {"type": "integer"},
         "messages": {"type": "array", "items": msg_schema},
         "timed_out": {"type": "boolean"}, "note": {"type": "string"},
-        "after_id": {"type": "integer"}, "deferred": {"type": "integer"}}});
+        "after_id": {"type": "integer"}, "deferred": {"type": "integer"},
+        "remaining": {"type": "integer", "description": "only for another device: messages that did not fit in this answer"}}});
     json!([
         {"name": "relay_guide",
          "description": "The relay guide (same text as resource relay://guide). Reading it unlocks the messaging tools for this session: the guide is the wake-plane contract (task-backed awaiting, arm-as-last-call, inbox-first turn entry, consume-after-acting).",
@@ -448,7 +449,7 @@ impl ServerHandler for RelayServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let started = std::time::Instant::now();
         let name = request.name.to_string();
-        let args: Value = request
+        let mut args: Value = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
@@ -456,15 +457,12 @@ impl ServerHandler for RelayServer {
             Ok(device) => device,
             Err(e) => return Ok(err_result(e).into()),
         };
-        let args = match device.as_ref().map(|d| d.qualify(&name, &args)) {
-            None => args,
-            Some(Ok(qualified)) => qualified,
-            Some(Err(e)) => {
-                let refusal = err_result(e);
-                log_access(&name, &args, started, &refusal);
-                return Ok(refusal.into());
-            }
-        };
+        let qualified = device.as_ref().map(|d| d.qualify(&name, &mut args));
+        if let Some(Err(e)) = qualified {
+            let refusal = err_result(e);
+            log_access(&name, &args, started, &refusal);
+            return Ok(refusal.into());
+        }
         let error_text: fn(OpError) -> String = match device {
             Some(_) => devices::error_text,
             None => |e: OpError| e.to_string(),
@@ -499,7 +497,7 @@ impl ServerHandler for RelayServer {
                 return Ok(refusal.into());
             }
         }
-        let slots = device.as_ref().map(|_| &devices::DB_SLOTS);
+        let bounds = device.as_ref().map(|_| &devices::BOUNDS);
 
         match name.as_str() {
             "relay_guide" => {
@@ -544,7 +542,7 @@ impl ServerHandler for RelayServer {
                                     .and_then(|v| v.as_str())
                                     .map(|a| TaskCoverGuard::new(ctx.task_id(), a));
                                 tokio::select! {
-                                    out = queue::op_await(&args, false, slots) => match out {
+                                    out = queue::op_await(&args, false, bounds) => match out {
                                         Ok(v) => Ok(keep_result(ok_result(v), &owner, ctx.task_id())),
                                         Err(e) => Ok(err_result(error_text(e))),
                                     },
@@ -570,7 +568,7 @@ impl ServerHandler for RelayServer {
                     match context.meta.get_progress_token() {
                         Some(token) => {
                             let peer = context.peer.clone();
-                            let hold = queue::op_await(&args, true, slots);
+                            let hold = queue::op_await(&args, true, bounds);
                             tokio::pin!(hold);
                             // 20s cadence: resets the client's MCP idle timer well
                             // inside its 300s bound. NOT a liveness probe: rmcp's
@@ -600,7 +598,7 @@ impl ServerHandler for RelayServer {
                                 }
                             }
                         }
-                        None => queue::op_await(&args, true, slots).await,
+                        None => queue::op_await(&args, true, bounds).await,
                     }
                 };
                 let held = tokio::select! {

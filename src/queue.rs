@@ -12,6 +12,16 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+/// What the work for other devices may take of what this process shares with
+/// everybody on this machine.
+pub struct Bounds {
+    /// Looks at the database at one time.
+    pub slots: Semaphore,
+    /// Messages in one answer, and bytes of it.
+    pub messages: usize,
+    pub bytes: usize,
+}
+
 pub const AWAIT_MAX_S: u64 = 3600;
 /// Long by default: the await is armed as the LAST call of a turn. A client
 /// with the tasks extension gets a task handle back immediately; a client
@@ -420,16 +430,45 @@ pub fn inbox_read(
 ) -> rusqlite::Result<Vec<Value>> {
     let msgs = inbox(conn, agent, include_consumed)?;
     if !peek {
-        mark_seen(agent);
-        let fresh: Vec<i64> = msgs
-            .iter()
-            .filter(|m| m.get("consumed_at").is_some_and(|v| v.is_null()))
-            .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
-            .collect();
-        let _ = mark_delivered(conn, &fresh);
+        mark_read(conn, agent, &msgs);
     }
     Ok(msgs)
 }
+
+fn mark_read(conn: &Connection, agent: &str, msgs: &[Value]) {
+    mark_seen(agent);
+    let fresh: Vec<i64> = msgs
+        .iter()
+        .filter(|m| m.get("consumed_at").is_some_and(|v| v.is_null()))
+        .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
+        .collect();
+    let _ = mark_delivered(conn, &fresh);
+}
+
+/// relay_inbox for a device: the oldest messages that fit in one answer, and how
+/// many are left.
+pub fn inbox_page(args: &Value, bounds: &Bounds) -> Result<Value, OpError> {
+    let agent = req_str(args, "agent")?;
+    let is = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (all, peek) = (is("include_consumed"), is("peek"));
+    let conn = open_for_op()?;
+    let (msgs, left) = page(&conn, &agent, all, 0, bounds)?;
+    if !peek {
+        mark_read(&conn, &agent, &msgs);
+    }
+    let mut out = json!({"agent": agent, "count": msgs.len(), "messages": msgs,
+        "peek": peek, "remaining": left});
+    if left > 0 {
+        out["note"] = json!(if all {
+            "one answer holds only the oldest; without include_consumed it holds the oldest that are not consumed"
+        } else {
+            MORE_WAITING
+        });
+    }
+    Ok(out)
+}
+
+const MORE_WAITING: &str = "one answer holds only the oldest messages: act on these, relay_consume their ids, then read again for the next";
 
 /// relay_await's optional after_id: absent or null means 0 (any unconsumed
 /// message); anything that is not an integer is an error, never a silent 0.
@@ -592,6 +631,42 @@ pub fn inbox(
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([agent], row_json)?;
     rows.collect()
+}
+
+/// The oldest messages for `agent` with an id above `after_id`, as many as fit
+/// but at least one, and how many there are after those.
+fn page(
+    conn: &Connection,
+    agent: &str,
+    all: bool,
+    after_id: i64,
+    bounds: &Bounds,
+) -> rusqlite::Result<(Vec<Value>, usize)> {
+    // The ids come out of the index. Sorting whole rows would read every body.
+    let which = if all { "" } else { "AND consumed_at IS NULL" };
+    let ids: Vec<i64> = conn
+        .prepare(&format!(
+            "SELECT id FROM messages WHERE recipient = ?1 AND id > ?2 {which} ORDER BY id"
+        ))?
+        .query_map(rusqlite::params![agent, after_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut row = conn.prepare(
+        "SELECT id, ts, sender, recipient, lane, kind, body, consumed_at FROM messages
+         WHERE id = ?1",
+    )?;
+    let (mut msgs, mut bytes) = (Vec::new(), 0);
+    for id in ids.iter().take(bounds.messages) {
+        let msg = row.query_row([id], row_json)?;
+        // The answer holds it twice: as JSON, and as text with that JSON in it.
+        let json = msg.to_string();
+        bytes += json.len() + Value::from(json).to_string().len();
+        if bytes > bounds.bytes && !msgs.is_empty() {
+            break;
+        }
+        msgs.push(msg);
+    }
+    let left = ids.len() - msgs.len();
+    Ok((msgs, left))
 }
 
 pub fn req_str(args: &Value, key: &str) -> Result<String, String> {
@@ -783,14 +858,6 @@ pub fn unconsumed_from(suffix: &str) -> Result<(usize, usize), OpError> {
          WHERE consumed_at IS NULL AND substr(sender, -length(?1)) = ?1";
     let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
     Ok(open_for_op()?.query_row(sql, [suffix], row)?)
-}
-
-/// Bytes in the bodies of everything ever sent to this name, consumed or not,
-/// as far as the db still holds it.
-pub fn history_bytes(agent: &str) -> Result<usize, OpError> {
-    let sql = "SELECT COALESCE(SUM(length(CAST(body AS BLOB))), 0) FROM messages
-         WHERE recipient = ?1";
-    Ok(open_for_op()?.query_row(sql, [agent], |r| r.get(0))?)
 }
 
 fn open_for_op() -> Result<Connection, OpError> {
@@ -996,11 +1063,12 @@ pub fn filter_after(msgs: Vec<Value>, after_id: i64) -> (Vec<Value>, usize) {
 /// (`direct_cover: false` — the caller holds a TaskCoverGuard keyed by task
 /// id, so coverage tracks tasks/get poll liveness instead of this future's
 /// mere existence). Only ids above `after_id` (default 0: all) wake it. With
-/// `slots`, each look at the database takes one of them.
+/// `bounds`, each look at the database takes one of the slots, and the answer is
+/// one page.
 pub async fn op_await(
     args: &Value,
     direct_cover: bool,
-    slots: Option<&'static Semaphore>,
+    bounds: Option<&'static Bounds>,
 ) -> Result<Value, OpError> {
     let agent = req_str(args, "agent")?;
     let timeout_s = args
@@ -1024,26 +1092,37 @@ pub async fn op_await(
         // and the select cannot be missed (notified() buffers one permit).
         let notified = notify.notified();
         let a = agent.clone();
-        let slot = match slots {
-            Some(slots) => Some(slots.acquire().await.expect("never closed")),
+        let slot = match bounds {
+            Some(bounds) => Some(bounds.slots.acquire().await.expect("never closed")),
             None => None,
         };
-        let polled =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize), OpError> {
-                let _slot = slot;
-                let c = open_for_op()?;
-                let all = inbox(&c, &a, false)?;
-                let (kept, deferred) = filter_after(all, after_id);
-                let ids: Vec<i64> = kept
-                    .iter()
-                    .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
-                    .collect();
-                let _ = mark_delivered(&c, &ids);
-                Ok((kept, deferred))
-            })
-            .await
-            .map_err(|e| OpError::Internal(format!("await poll task failed: {e}")))??;
-        let (msgs, deferred) = polled;
+        type Polled = (Vec<Value>, usize, Option<usize>);
+        let polled = tokio::task::spawn_blocking(move || -> Result<Polled, OpError> {
+            let _slot = slot;
+            let c = open_for_op()?;
+            let (kept, deferred, left) = match bounds {
+                Some(bounds) => {
+                    let (kept, left) = page(&c, &a, false, after_id, bounds)?;
+                    let sql = "SELECT COUNT(*) FROM messages
+                             WHERE recipient = ?1 AND consumed_at IS NULL AND id <= ?2";
+                    let seen = (&a, after_id);
+                    (kept, c.query_row(sql, seen, |r| r.get(0))?, Some(left))
+                }
+                None => {
+                    let (kept, deferred) = filter_after(inbox(&c, &a, false)?, after_id);
+                    (kept, deferred, None)
+                }
+            };
+            let ids: Vec<i64> = kept
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            let _ = mark_delivered(&c, &ids);
+            Ok((kept, deferred, left))
+        })
+        .await
+        .map_err(|e| OpError::Internal(format!("await poll task failed: {e}")))??;
+        let (msgs, deferred, left) = polled;
         if !msgs.is_empty() {
             // Wake LATENCY: how long this agent was covered, and how old the
             // oldest delivered message was.
@@ -1060,11 +1139,18 @@ pub async fn op_await(
                 "ids": msgs.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
                 "oldest_msg_age_ms": oldest_age, "after_id": after_id, "deferred": deferred}),
             );
-            return Ok(json!({
+            let mut out = json!({
                 "agent": agent, "count": msgs.len(), "messages": msgs,
                 "after_id": after_id, "deferred": deferred,
                 "note": "messages are NOT auto-consumed; act, then relay_consume the ids"
-            }));
+            });
+            if let Some(left) = left {
+                out["remaining"] = json!(left);
+                if left > 0 {
+                    out["note"] = json!(MORE_WAITING);
+                }
+            }
+            return Ok(out);
         }
         let now = Instant::now();
         if now >= deadline {
