@@ -737,6 +737,10 @@ rollback_failed() {
 pre pending someone-else; kn=$(nboard 'CLAIM-KEPT')
 PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get-late HERDR_STUB_AGENT_FAIL=1 HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 if [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'herdr unreadable at release.*board get lane-a failed too' && ! printf '%s' "$ERR" | grep -q 'no longer shows' && [ "$(nboard 'CLAIM-KEPT')" = "$kn" ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' ]; then ok "L1 board get fails at release: stderr names the failed read, nothing filed or written"; else bad "L1 failed read" "rc=$RC board=$(bstate) err=$ERR"; fi
+# L1 (review M1): the same when herdr says no agent holds the name, so the claim would be given back.
+pre blocked someone-else
+PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get-late HERDR_STUB_START=bad dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+if [ $RC -eq 1 ] && [ "$(printf '%s\n' "$ERR" | grep -c "board get lane-a failed at release.*status 'blocked', owner 'someone-else'")" = 1 ] && [ "$(bstate)" = '{"status":"in_progress","owner":"lane-a"}' ]; then ok "L1 board get fails when the claim would be restored: one line names the todo and its status and owner before the dispatch"; else bad "L1 unread restore" "rc=$RC board=$(bstate) err=$ERR"; fi
 # L2: the guarded command tells an unreadable todo from a changed one.
 rollback_failed pending someone-else
 outu=$(PATH="$WBIN:$PATH" BOARD_STUB_FAIL=get sh -c "$RBC" 2>/dev/null); rcu=$?

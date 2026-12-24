@@ -112,7 +112,8 @@
 # start, so every outcome below that ends started keeps the claim: exit 0, exit 3,
 # and exit 1 when herdr cannot be asked (STARTED=1: a worker may be running
 # there). Every other exit restores the todo's prior status and owner, unless the
-# board no longer shows this dispatch's claim or herdr lists a live agent of this
+# board no longer shows this dispatch's claim, or cannot be read (one stderr line
+# then gives the prior status and owner), or herdr lists a live agent of this
 # name in a pane other than this dispatch's split. Never a blind claim: a todo
 # whose `board get` fails twice (and whose file exists, or whose `board path` is
 # empty or fails) is not claimed at all, one warning names it, and the dispatch
@@ -902,7 +903,9 @@ release_claim() {
     return 0
   fi
 
-  claim_is_ours || return 0
+  rc_ours=0; claim_is_ours || rc_ours=$?
+  [ "$rc_ours" -ne 2 ] || echo "dispatch-worker: board get $TODO failed at release, so the claim on $TODO was NOT given back and may still stand; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'. Restore it by hand." >&2
+  [ "$rc_ours" -eq 0 ] || return 0
   "$BOARD" set-status "$TODO" "$SNAP_STATUS" >/dev/null 2>&1 || true
   "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
 }
