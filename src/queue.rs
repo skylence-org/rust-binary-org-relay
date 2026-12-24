@@ -106,11 +106,23 @@ fn seen() -> &'static Mutex<HashMap<String, Instant>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Names on other devices in this registry, and names somebody waits for or
+/// waited for in the next one. A device can make up as many as it likes.
+const MADE_UP_NAMES: usize = 1000;
+
 pub fn mark_seen(agent: &str) {
-    seen()
-        .lock()
-        .unwrap()
-        .insert(agent.to_string(), Instant::now());
+    let mut seen = seen().lock().unwrap();
+    seen.insert(agent.to_string(), Instant::now());
+    if !agent.contains('@') {
+        return;
+    }
+    let elsewhere = || seen.iter().filter(|(name, _)| name.contains('@'));
+    if elsewhere().count() > MADE_UP_NAMES {
+        let oldest = elsewhere().min_by_key(|(_, at)| **at);
+        if let Some(name) = oldest.map(|(name, _)| name.clone()) {
+            seen.remove(&name);
+        }
+    }
 }
 
 /// Seconds since this daemon last heard from `agent`; None = not since start.
@@ -294,10 +306,12 @@ fn notifiers() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
 }
 
 pub fn notifier_for(agent: &str) -> Arc<tokio::sync::Notify> {
-    notifiers()
-        .lock()
-        .unwrap()
-        .entry(agent.to_string())
+    let mut all = notifiers().lock().unwrap();
+    if all.len() > MADE_UP_NAMES {
+        // Whoever waits holds the other one. Handing out takes this lock too.
+        all.retain(|_, n| Arc::strong_count(n) > 1);
+    }
+    all.entry(agent.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
         .clone()
 }
@@ -1449,6 +1463,24 @@ mod tests {
         );
         mark_seen("seen-probe");
         assert!(last_seen_s("seen-probe").is_some_and(|s| s <= 1));
+    }
+
+    #[test]
+    fn made_up_names_do_not_pile_up() {
+        mark_seen("cap-probe-here");
+        for n in 0..=MADE_UP_NAMES {
+            mark_seen(&format!("cap-probe-{n}@laptop"));
+        }
+        assert_eq!(last_seen_s("cap-probe-0@laptop"), None, "the oldest");
+        assert!(last_seen_s("cap-probe-1@laptop").is_some());
+        assert!(last_seen_s("cap-probe-here").is_some(), "a name here stays");
+
+        let waiting = notifier_for("cap-probe-waiting");
+        for n in 0..3 * MADE_UP_NAMES {
+            notifier_for(&format!("cap-probe-{n}"));
+        }
+        assert!(notifiers().lock().unwrap().len() <= MADE_UP_NAMES + 1);
+        assert!(Arc::ptr_eq(&waiting, &notifier_for("cap-probe-waiting")));
     }
 
     #[test]
