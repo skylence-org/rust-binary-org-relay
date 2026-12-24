@@ -142,20 +142,24 @@ for a device token on every request. Without the config file that port does not
 exist, and the local port works as before.
 
 1. Make a token per device: `openssl rand -hex 32`.
-2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory) and
-   `chmod 600` it. A device name matches `[a-z][a-z0-9_-]{0,31}`:
+2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory). With
+   `umask 077` no other user can read it, not even while it is being written. A
+   device name matches `[a-z][a-z0-9_-]{0,31}`:
 
-   ```json
+   ```sh
+   (umask 077; cat > remote.json) <<'EOF'
    {"port": 7432, "host": "relay.example.com", "devices": {"laptop": "<token>"}}
+   EOF
    ```
 3. Restart the daemon. One line on stderr says `remote access on`, or `remote
    access OFF` and why: a file others can read, a short or doubled token, a
    port in use. The local port runs either way.
-4. Point the tunnel at `http://127.0.0.1:7432`, **never at 7431**: that port
-   has no login. It refuses requests that carry Cloudflare's
-   `CF-Connecting-IP` header, which is a safety net and no lock. Put a
-   Cloudflare Access service token in front of the hostname.
-5. On the other device, next to its own local relay:
+4. Put a Cloudflare Access service token in front of the hostname, before the
+   tunnel leads anywhere.
+5. Then point the tunnel at `http://127.0.0.1:7432`, **never at 7431**: that
+   port has no login. It refuses requests that carry Cloudflare's
+   `CF-Connecting-IP` header, which is a safety net and no lock.
+6. On the other device, next to its own local relay:
 
    ```sh
    claude mcp add --transport http --scope user relay-mac https://relay.example.com/mcp \
@@ -163,11 +167,14 @@ exist, and the local port works as before.
      --header "CF-Access-Client-Id: <id>" --header "CF-Access-Client-Secret: <secret>"
    ```
 
-   Scripts post to `https://relay.example.com/send` with the same headers.
+   Scripts post to `https://relay.example.com/send` with the same headers. The
+   token is then in that machine's shell history and, as plain text, in its
+   Claude config: whoever reads those acts as the device.
 
 To revoke a device, take it out of `devices`: the file is read on every
-request, so its next request gets 401, and a wait that is still open returns an
-error instead of the mail. No restart. `port` and `host` do need one. While the
+request, so its next request gets 401. What it still has open ends within a
+minute: a wait returns an error instead of the mail, a stream stops. A new
+token for the same name does the same to the old one. No restart. `port` and `host` do need one. While the
 file is missing or invalid, every remote request gets 401.
 
 A device acts as `<name>@<device>` and nobody else: `orch-foo` with the
@@ -177,6 +184,18 @@ laptop's token is `orch-foo@laptop`, as sender and as reader. It has
 Nothing wakes an idle agent on another device: it awaits, or it reads its inbox
 at its next turn. Refused logins are in the audit stream (`remote_refused`), at
 most one line a minute.
+
+A new device gets a new name. A name that is used again, even with another
+token, inherits the sessions, tasks and mail of the old one.
+
+Limits: 96 connections for all devices together; per device 48 open responses
+(more get 503), 48 running calls, 48 open tasks, 32 sessions (one more closes
+the oldest) and 500 messages nobody has consumed; names, `lane` and `kind` up to
+128 bytes. A device cannot send kind `operator`.
+
+A client of the 2026-07-28 protocol that uses neither tasks nor a progress
+token gets no byte of a `relay_await` until it settles, so a proxy in between may
+cut a long one. Give it a short `timeout_s`.
 
 Layout: `src/queue.rs` (data plane + awaiter and last-seen registries + stats),
 `src/server.rs` (rmcp handler + guide gate + SEP-2663 tasks), `src/guide.rs`
