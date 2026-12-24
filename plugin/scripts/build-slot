@@ -29,10 +29,17 @@
 # the lock is held, review M4). Tests stay orchestrator-only.
 #
 # In a GitHub job (GITHUB_ACTIONS=true) a call that waits gives up its place
-# once the shell that started it is gone: the job was cancelled, and the runner
-# leaves build-slot behind at the head of the queue (marketplace #21). So keep
-# the step waiting for build-slot; one started detached there does not get to
-# run. Outside a job a parent that is gone means nothing, waiters are started
+# once its job is gone: a cancel stops the shell of the step and leaves
+# build-slot behind in the queue (marketplace #21). Watched is every process
+# from this shell up to the runner's job process (Runner.Worker), so build-slot
+# may be started by a script, make or a subshell of the step. When one of them
+# ends or gets another parent while the call waits, the call leaves. What
+# happens above Runner.Worker, to the service of the runner, does not count.
+# Not seen: without a Runner.Worker above it (a container job sees only its own
+# processes, another runner program has another name) only the parent is watched.
+# A ps without -o (Git Bash, busybox) never gives a verdict, and a parent that
+# is gone before build-slot starts leaves nothing to watch: such a call waits on.
+# Outside a job a parent that is gone means nothing, waiters are started
 # detached on purpose. A build that already holds the slot is never stopped.
 #
 # Exit codes: the command's own, or 2 usage or a refused command, 3 the lane's
@@ -40,10 +47,26 @@
 # waiting call is gone, 130 and 143 INT and TERM while waiting. Where build-slot
 # itself exits, the command never ran.
 set -u
-# The shell to watch, read before anything else can take time. Already 1: it was
-# gone before this line, or never there, and nothing can be told from it.
-STEP=""
-[ "${GITHUB_ACTIONS:-}" != true ] || [ "$PPID" = 1 ] || STEP=$PPID
+# What to watch in a GitHub job, as child:parent links from this shell up to the
+# nearest Runner.Worker, or only the link to the parent when there is none. Read
+# before anything else can take time. Parent already 1: it was gone before this
+# line, or never there, and nothing can be told from it.
+# comm is a full path on macOS and is cut at 15 characters on Linux.
+job_table() { ps -A -ww -o pid=,ppid=,comm= 2>/dev/null; }
+JOB_LINKS=""
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$PPID" != 1 ]; then
+  JOB_LINKS="$$:$PPID"
+  jtable=$(job_table) && JOB_LINKS=$(printf '%s\n' "$jtable" | awk -v own="$JOB_LINKS" -v parent="$PPID" '
+    { pid = $1; up[pid] = $2; sub(/.*[ \/]/, ""); if ($0 == "Runner.Worker") worker[pid] = 1 }
+    END {
+      links = own
+      for (p = parent; p > 1 && (p in up); p = up[p]) {
+        if (p in worker) { print links; exit }
+        links = links " " p ":" up[p]
+      }
+      print own
+    }')
+fi
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
 WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0; PRIO=""; REASON=""
@@ -55,7 +78,7 @@ while [ "$#" -gt 0 ]; do
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
     --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
-    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call whose step is gone leaves the queue: exit 5, nothing ran."; exit 0 ;;   # it used to queue for the slot as a command
+    -h|--help) echo "$USAGE"; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched."; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
 done
@@ -231,16 +254,26 @@ reclaim() {
   echo "build-slot: reclaim race (#23): a LIVE lock (pid ${apid:-none}) was moved aside from $LOCK and could not be put back because the slot was taken again; NOT running. Inspect $aside (or $LOCK/$(basename "$aside")) and $LOCK by hand." >&2
   exit 4
 }
-# Ends this call when its GitHub job is gone; the EXIT trap removes the ticket
-# and the claim. $PPID never changes in a running shell, so ps has to say who the
-# parent is now. A ps that fails or does not print one pid is no verdict.
+# Ends this call when its GitHub job is gone: one of the JOB_LINKS does not hold
+# any more. The EXIT trap removes the ticket and the claim. $PPID never changes in
+# a running shell, so ps has to say who the parents are now. A ps that fails or
+# does not show this shell with its parent is no verdict.
 leave_if_job_gone() {
-  [ -n "$STEP" ] || return 0
-  parent=$(ps -o ppid= -p $$ 2>/dev/null) || return 0
-  set -- $parent
-  [ "$#" -eq 1 ] || return 0
-  case "$1" in "$STEP"|*[!0-9]*) return 0 ;; esac
-  echo "build-slot: the GitHub job that started this call is gone (parent was $STEP, is $1); leaving the queue, NOT running" >&2
+  [ -n "$JOB_LINKS" ] || return 0
+  jtable=$(job_table) || return 0
+  broken=$(printf '%s\n' "$jtable" | awk -v links="$JOB_LINKS" -v self=$$ '
+    $2 ~ /^[0-9]+$/ { up[$1] = $2 }
+    END {
+      if (!(self in up)) exit
+      n = split(links, link, " ")
+      for (i = 1; i <= n; i++) {
+        split(link[i], l, ":")
+        if (!(l[1] in up)) { print "process " l[1] " ended"; exit }
+        if (up[l[1]] != l[2]) { print "the parent of process " l[1] " was " l[2] ", is " up[l[1]]; exit }
+      }
+    }')
+  [ -n "$broken" ] || return 0
+  echo "build-slot: the GitHub job that started this call is gone ($broken); leaving the queue, NOT running" >&2
   exit 5
 }
 # The slot is held only once THIS shell created the pid file with O_EXCL
