@@ -136,12 +136,56 @@ relay_observability_status` over the audit / access / nudge JSONL streams.
   daemon on the same db is unaffected), stamped when relay_inbox or a waking
   relay_await first hands a row over.
 
+**A second device (1.11.0):** another machine can use this queue through a
+Cloudflare tunnel. The daemon then listens on a second loopback port that asks
+for a device token on every request. Without the config file that port does not
+exist, and the local port works as before.
+
+1. Make a token per device: `openssl rand -hex 32`.
+2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory) and
+   `chmod 600` it. A device name matches `[a-z][a-z0-9_-]{0,31}`:
+
+   ```json
+   {"port": 7432, "host": "relay.example.com", "devices": {"laptop": "<token>"}}
+   ```
+3. Restart the daemon. One line on stderr says `remote access on`, or `remote
+   access OFF` and why: a file others can read, a short or doubled token, a
+   port in use. The local port runs either way.
+4. Point the tunnel at `http://127.0.0.1:7432`, **never at 7431**: that port
+   has no login. It refuses requests that carry Cloudflare's
+   `CF-Connecting-IP` header, which is a safety net and no lock. Put a
+   Cloudflare Access service token in front of the hostname.
+5. On the other device, next to its own local relay:
+
+   ```sh
+   claude mcp add --transport http --scope user relay-mac https://relay.example.com/mcp \
+     --header "Authorization: Bearer <token>" \
+     --header "CF-Access-Client-Id: <id>" --header "CF-Access-Client-Secret: <secret>"
+   ```
+
+   Scripts post to `https://relay.example.com/send` with the same headers.
+
+To revoke a device, take it out of `devices`: the file is read on every
+request, so its next request gets 401, and a wait that is still open returns an
+error instead of the mail. No restart. `port` and `host` do need one. While the
+file is missing or invalid, every remote request gets 401.
+
+A device acts as `<name>@<device>` and nobody else: `orch-foo` with the
+laptop's token is `orch-foo@laptop`, as sender and as reader. It has
+`relay_guide`, `relay_send`, `relay_inbox`, `relay_consume`, `relay_await` and
+`relay_status`; the last one shows the queue names and counts of the whole box.
+Nothing wakes an idle agent on another device: it awaits, or it reads its inbox
+at its next turn. Refused logins are in the audit stream (`remote_refused`), at
+most one line a minute.
+
 Layout: `src/queue.rs` (data plane + awaiter and last-seen registries + stats),
 `src/server.rs` (rmcp handler + guide gate + SEP-2663 tasks), `src/guide.rs`
-(guide text + pinned refusal), `src/nudge.rs` (watchdog), `src/main.rs`
+(guide text + pinned refusal), `src/nudge.rs` (watchdog), `src/devices.rs`
+(the listener for other devices: config, login, names), `src/main.rs`
 (axum serve + /health + /status + /send), `relay-ctl` (daemon control,
-`send`, `purge`), `test/` (concurrency smoke, nudge classify, relay-ctl
-send and purge suites).
+`send`, `purge`), `test/` (concurrency and remote smokes, nudge classify,
+relay-ctl send and purge suites), `tests/remote.rs` (the remote listener, black
+box).
 
 Status: 1.5.0 — gate: `cargo test` and the concurrency smoke in the
 org-relay CI job, plus the relay-ctl send and purge suites. History,

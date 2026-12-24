@@ -130,6 +130,24 @@ queue, never instead of it:
   "[ref]", and a non-Claude producer cannot deliver one. Everything the queue
   guarantees, a ping does not.
 
+## Names on another device (1.11.0)
+
+A name with `@` is on another device: `orch-foo@laptop` reaches this queue
+from the laptop, through a tunnel. The daemon puts the suffix on a device's
+own names itself, so `orch-foo` and `orch-foo@laptop` are two agents with two
+inboxes. A name without a suffix is on the machine that runs the daemon: from
+there you write to `orch-foo@laptop`, from the laptop to `orch-foo`.
+
+- SEND THE CONTENT. Boards and files stay on their own device, so a message
+  to another device carries its content or a GitHub link, never a board
+  pointer.
+- NOTHING RINGS ACROSS DEVICES. No nudge and no native ping reaches the other
+  side, and `agent_live` is null there. Await while you expect an answer, and
+  read relay_inbox at the start of every turn. When `live_await` is false the
+  other side sees your message at its next turn.
+- A device has relay_guide, relay_send, relay_inbox, relay_consume,
+  relay_await and relay_status, and reads only its own mail.
+
 ## Tools
 
 - relay_send(sender, to, kind, body, lane?) — durable enqueue + in-process
@@ -167,7 +185,8 @@ ORG_RELAY_DB (db path; on macOS the launchd plist pins the box-wide default,
 on Windows the daemon is started by hand with it set: herdr-setup S2),
 ORG_RELAY_PORT (7431), ORG_RELAY_NUDGE=0 (disable watchdog),
 ORG_RELAY_NUDGE_HELPER (nudge-deliver override), ORG_RELAY_AUDIT/ACCESS/NUDGE
-(stream overrides). Client side: raise CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT in
+(stream overrides). A `remote.json` next to the db opens the listener for other
+devices (README). Client side: raise CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT in
 org pane shells so a held await is never idle-aborted before the harness
 backgrounds it.
 "#;
@@ -218,6 +237,8 @@ mod tests {
             "relay-ctl send",
             "relay_stats",
             "relay-ctl purge",
+            "orch-foo@laptop",
+            "NOTHING RINGS ACROSS DEVICES",
         ] {
             assert!(
                 GUIDE_RESOURCE.contains(phrase),
