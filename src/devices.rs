@@ -87,6 +87,8 @@ pub const BYTES_PER_DEVICE: usize = 8 * 1024 * 1024;
 /// Bytes in a name or label from a device: they come back in relay_status and in
 /// every audit line.
 const MAX_LABEL: usize = 128;
+/// Ids in one relay_consume from a device: each is an UPDATE of its own.
+const MAX_IDS: usize = 1000;
 /// How often the open responses are held against the devices in the file.
 const CHECK_S: u64 = 20;
 /// From ending a device's waits to ending its responses, which carry the error.
@@ -135,6 +137,12 @@ impl Device {
                     KINDS.join(", ")
                 ));
             }
+        }
+        let ids = args.get("ids").and_then(Value::as_array);
+        if tool == "relay_consume" && ids.is_some_and(|ids| ids.len() > MAX_IDS) {
+            return Err(format!(
+                "a device consumes at most {MAX_IDS} ids in one call"
+            ));
         }
         let key = match tool {
             "relay_send" => "sender",

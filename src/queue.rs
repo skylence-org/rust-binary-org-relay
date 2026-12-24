@@ -867,9 +867,12 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, OpError> {
                         rusqlite::params![now_iso(), id, agent],
                     )?;
             }
+            // Of a name on another device only the first ids: with 1000 in a line
+            // its calls would soon push everybody's history out of the log.
+            let listed = if agent.contains('@') { 20 } else { ids.len() };
             log_event(
                 "audit",
-                json!({"event":"consume","agent":agent,"ids":ids,
+                json!({"event":"consume","agent":agent,"ids":ids.iter().take(listed).collect::<Vec<_>>(),
                 "consumed":n,"requested":ids.len()}),
             );
             Ok(json!({"consumed": n, "of": ids.len()}))
