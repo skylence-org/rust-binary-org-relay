@@ -51,6 +51,7 @@
 # registry are under one lock, so simultaneous calls keep both right (#35).
 # HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
 # HERDR_STUB_LIST_LIVE=1 takes the agents of closed panes out of `agent list`.
+# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -117,7 +118,7 @@ case "$1 $2" in
     esac
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { echo 'idle prompt'; exit 0; }
@@ -1279,6 +1280,12 @@ dw --resume $T --session $IB; not_back "Q3 --session, and nothing gives the name
 printf '{"text":"hello"}\n' >"$TR/$UZ.jsonl"; dw --resume $T --session $UZ --name lane-u; not_back "Q3 --session that neither the todo nor a pointer ties to it: refused" "nothing ties session $UZ"
 dw --resume $T --session $IB --name lane-u
 [ $RC -eq 0 ] && start1 | grep -q "^agent start lane-u .* --resume $IB " && ok "Q3 --session with --name: back" || bad "Q3 --session --name" "rc=$RC err=$ERR start=$(start1)"
+# Q5: the agent goes to work between the check and the close.
+lane lane-k
+for late in "$(lst agents "$(ag '"lane-k"' w1:p5 working "$I")")" 'not json'; do
+  HERDR_STUB_AGENTS=$AL HERDR_STUB_AGENTS_LATE=$late dw --park lane-k
+  [ $RC -eq 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = live ] && sh "$PLUGIN/scripts/board" get lane-k | tail -3 | grep -q 'PARK-FAILED: w1:p5.*nothing was closed' && ok "Q5 no longer known to be idle right before the close (${late%% *}): not closed, said, state live" || bad "Q5 late" "rc=$RC err=$ERR state=$(tsv "$I" 7) log=$(cat "$HERDR_STUB_LOG")"
+done
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"

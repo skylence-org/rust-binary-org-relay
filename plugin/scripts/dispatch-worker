@@ -223,7 +223,8 @@
 # blocked, a list that cannot be read, a verified or complete todo (reap it), the
 # caller's own pane, and a pane not labelled 'NAME: <todo>' in this workspace. A
 # pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
-# todo, state park-failed.
+# todo, state park-failed. The status is read once more right before the close: an
+# agent that went to work meanwhile keeps its pane (exit 1, [PARK-FAILED], live).
 #
 # RESUME (1.10.22, marketplace#20): --resume SLUG brings the agent of that todo back
 # with its context: `claude --resume <uuid>` in the lane tree, in a split of the
@@ -701,12 +702,15 @@ if [ -n "$PARK" ]; then
   [ -n "${HERDR_ORG_ROOT:-}" ] || refuse "HERDR_ORG_ROOT is not set"
   [ -z "$CWD$RELAUNCH$EXTRA_ARGS" ] || refuse "takes only --todo, --why and --session"
   lane_pane
-  # One read for state and session, the last thing before the filing.
-  row=$($HERDR agent list 2>/dev/null | jq -r --arg p "$OLD_PANE" --arg n "$NAME" '
-    if (.result.agents | type) != "array" then "unreadable"
-    else ([.result.agents[] | select(.pane_id == $p and .name == $n)] | .[0]
-          | if . == null then "unlisted" else "\(.agent_status // "unknown") \(.agent_session.value // "")" end)
-    end' 2>/dev/null) || row=""
+  # One read for state and session: "STATUS UUID", "unlisted" or "unreadable".
+  park_row() {
+    $HERDR agent list 2>/dev/null | jq -r --arg p "$OLD_PANE" --arg n "$NAME" '
+      if (.result.agents | type) != "array" then "unreadable"
+      else ([.result.agents[] | select(.pane_id == $p and .name == $n)] | .[0]
+            | if . == null then "unlisted" else "\(.agent_status // "unknown") \(.agent_session.value // "")" end)
+      end' 2>/dev/null
+  }
+  row=$(park_row) || row=""
   herdr_id=${row#* }; [ "$herdr_id" != "$row" ] || herdr_id=""
   case "${row%% *}" in
     idle|done|blocked) ;;
@@ -725,12 +729,18 @@ if [ -n "$PARK" ]; then
   fi
   "$BOARD" comment "$TODO" "[PARKED-SESSION: uuid=$SESSION name=$NAME cwd=$CWD] $(printf '%s' "${PARK_WHY:-idle, waiting on something outside the lane}" | tr '\n' ' ')" >/dev/null || refuse "[PARKED-SESSION] could not be filed on todo $TODO"
   sess_set "$SESSION" parked "$OLD_PANE"
-  park_failed() {
-    sess_set "$SESSION" park-failed
+  park_failed() {   # WHY [STATE]
+    sess_set "$SESSION" "${2:-park-failed}"
     "$BOARD" comment "$TODO" "**[PARK-FAILED: $OLD_PANE]** $1" >/dev/null 2>&1 || true
     echo "dispatch-worker: --park $NAME: $1" >&2
     exit 1
   }
+  # The filing took time (sess_lock can wait 5 s): is it still idle?
+  row=$(park_row) || row=""
+  case "${row%% *}" in
+    idle|done|blocked) ;;
+    *) row=${row%% *}; park_failed "herdr now says '${row:-unreadable}': nothing was closed, $NAME is NOT parked" live ;;
+  esac
   [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
   $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || park_failed "herdr pane close $OLD_PANE failed: $NAME is NOT parked, close the pane by hand"
   # herdr drops the name a beat after its pane closes.
