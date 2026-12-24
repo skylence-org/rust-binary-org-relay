@@ -24,6 +24,7 @@ MAINPID=$$
 cleanup() { [ "$(sh -c 'echo $PPID')" = "$MAINPID" ] || return 0; for p in $PIDS; do kill "$p" 2>/dev/null; done; rm -rf "$TMP"; }
 trap cleanup EXIT
 export BUILD_SLOT_LOCK="$TMP/lock"
+unset GITHUB_ACTIONS   # CI sets it; the cases about a GitHub job (37 on) set it themselves
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/cargo" <<'EOF'
 #!/bin/sh
@@ -716,6 +717,152 @@ if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ -s "$Q/pse.
   ok "a ps -e that is cut off halfway does not make a live holder dead (#50)"
 else
   bad "ps -e cut off" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
+fi
+echo "--- build-slot whose GitHub job is gone (marketplace #21) ----------------"
+# The shell of a workflow step. It runs from a file, as the Actions runner does
+# it: `bash -c` would exec its last command and be build-slot itself.
+cat >"$TMP/step.sh" <<'EOF'
+$BS_SH "$BS" "$@"
+echo $? >"$Q/$ME.rc"
+EOF
+# Wait for an event, at most $1 seconds.
+within() { end=$((SECONDS + $1)); shift; until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep 0.2; done; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
+passes() { [ "$(grep -c "^$1$" "$Q/pass.log")" -ge "$2" ]; }   # polls of build-slot $1
+arrived() { # build-slot of step $SPID has a ticket or holds the slot
+  CPID=$(pgrep -P "$SPID" | head -1)
+  [ -n "$CPID" ] && { ls "$Q/lock.queue"/*."$CPID" >/dev/null 2>&1 || [ "$(cat "$Q/lock/pid" 2>/dev/null)" = "$CPID" ]; }
+}
+# A step that calls build-slot. Its shell lands in SPID, build-slot in CPID.
+step() { # NAME PATH build-slot arguments
+  me=$1 path=$2; shift 2
+  Q="$Q" ME="$me" BS="$BS" BS_SH="$BS_SH" PATH="$path" BUILD_SLOT_LOCK="$Q/lock" bash "$TMP/step.sh" "$@" >/dev/null 2>"$Q/$me.err" & SPID=$!
+  PIDS="$PIDS $SPID"
+  within 10 arrived; PIDS="$PIDS $CPID"
+}
+# What a cancel leaves behind: the shell is gone, build-slot is not.
+drop() { kill -9 "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; }
+holder() { sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"; }
+free() { rm -rf "$Q/lock"; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null; }
+
+# 37. The job is cancelled while its build-slot is first in the queue: that one
+#     leaves within two polls and the caller behind it gets the slot.
+holder; scene orphan "$LIVE"
+GITHUB_ACTIONS=true step gone "$ABLE" sh -c "$NOTE"; P1=$CPID
+call next "$ABLE"; P2=$CPID
+drop
+within 15 gone "$P1"; c=$?
+tickets=$(ls "$Q/lock.queue" | grep -c "\.$P1$"); held=$(cat "$Q/lock/pid" 2>/dev/null)
+kill "$P1" 2>/dev/null
+free; wait "$P2"; r2=$?
+if [ "$c" = 0 ] && [ "$tickets" = 0 ] && [ "$held" = "$LIVE" ] && [ "$r2" = 0 ] && [ "$(ran)" = "next " ] && [ -z "$(left)" ] && [ "$(grep -c 'GitHub job' "$Q/gone.err")" = 1 ]; then
+  ok "a waiter whose GitHub job is gone leaves the queue, runs nothing, and the next caller gets the slot"
+else
+  bad "orphaned waiter" "left_in_time=$c tickets=$tickets held=$held want=$LIVE rc=$r2 ran=$(ran) left=$(left) err=$(cat "$Q/gone.err")"
+fi
+
+# 38. Its exit code is 5 and the lane's one --worker-check is not spent. Nobody
+#     can wait for a real orphan, so here ps says that the parent changed.
+mkdir -p "$TMP/goneps"
+printf '#!/bin/sh\ncase "$*" in *ppid=*) [ ! -e "$Q/jobgone" ] || { echo "    1"; exit 0; } ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/goneps/ps"
+chmod +x "$TMP/goneps/ps"
+holder; scene orphanrc "$LIVE"; : >"$CARGO_LOG"
+Q="$Q" GITHUB_ACTIONS=true BUILD_SLOT_MARKERS="$Q" PATH="$TMP/goneps:$ABLE" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" --worker-check --lane l21 cargo check >/dev/null 2>"$Q/w.err" & W=$!
+PIDS="$PIDS $W"
+within 10 passes "$W" 1
+: >"$Q/jobgone"
+within 15 gone "$W" || kill "$W" 2>/dev/null
+wait "$W"; r1=$?
+held=$(cat "$Q/lock/pid" 2>/dev/null)
+free
+if [ "$r1" = 5 ] && [ "$(runs)" = 0 ] && [ "$held" = "$LIVE" ] && ! ls "$Q"/skylence-build-worker-* >/dev/null 2>&1 && [ -z "$(left)" ]; then
+  ok "it exits 5, leaves the holder's lock alone and spends no --worker-check"
+else
+  bad "orphan exit code" "rc=$r1 runs=$(runs) held=$held want=$LIVE markers=$(ls "$Q" | grep -c skylence-build-worker) left=$(left) err=$(cat "$Q/w.err")"
+fi
+
+# 39. Outside a job a parent that is gone means nothing: waiters are started
+#     detached on purpose. It keeps its ticket, waits, and runs.
+holder; scene detached "$LIVE"
+step free "$ABLE" sh -c "$NOTE"; P1=$CPID
+drop
+n=$(grep -c "^$P1$" "$Q/pass.log")
+within 25 passes "$P1" $((n + 2)); c=$?
+tickets=$(ls "$Q/lock.queue" | grep -c "\.$P1$"); early=$(ran)
+free
+within 25 gone "$P1"; d=$?
+if [ "$c$d" = 00 ] && [ "$tickets" = 1 ] && [ -z "$early" ] && [ "$(ran)" = "free " ] && [ -z "$(left)" ]; then
+  ok "outside a GitHub job a waiter without its parent keeps its place and runs"
+else
+  bad "detached waiter" "polled=$c ended=$d tickets=$tickets early=$early ran=$(ran) left=$(left) err=$(cat "$Q/free.err")"
+fi
+
+# 40. In a job that is still there: waits and runs as always.
+holder; scene injob "$LIVE"
+GITHUB_ACTIONS=true step job "$ABLE" sh -c "$NOTE"; P1=$CPID
+within 25 passes "$P1" 3; c=$?
+early=$(ran)
+free; wait "$SPID"
+if [ "$c" = 0 ] && [ -z "$early" ] && [ "$(cat "$Q/job.rc" 2>/dev/null)" = 0 ] && [ "$(ran)" = "job " ] && [ -z "$(left)" ]; then
+  ok "in a GitHub job that is still there a waiter waits and runs"
+else
+  bad "live job" "polled=$c early=$early rc=$(cat "$Q/job.rc" 2>/dev/null) ran=$(ran) left=$(left) err=$(cat "$Q/job.err")"
+fi
+
+# 41. No usable answer to "who is my parent" is no verdict: a ps that fails
+#     (also one that prints a pid first), prints nothing, or prints no pid.
+mkdir -p "$TMP/oddps"
+cat >"$TMP/oddps/ps" <<EOF
+#!/bin/sh
+case "\$*" in *ppid=*) ;; *) exec $(command -v ps) "\$@" ;; esac
+echo asked >>"\$Q/asked.log"
+case \$((\$(grep -c . "\$Q/asked.log") % 6)) in
+  0) echo 1; exit 1 ;;
+  1) exit 1 ;;
+  2) ;;
+  3) echo rubbish ;;
+  4) echo "1 2" ;;
+  5) echo -1 ;;
+esac
+EOF
+chmod +x "$TMP/oddps/ps"
+asked() { [ "$(grep -c . "$Q/asked.log")" -ge "$1" ]; }
+holder; scene oddps "$LIVE"; : >"$Q/asked.log"
+GITHUB_ACTIONS=true call x "$TMP/oddps:$ABLE"; P1=$CPID
+within 40 asked 6; c=$?
+early=$(ran)
+free; wait "$P1"; r1=$?
+if [ "$c$r1" = 00 ] && [ -z "$early" ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+  ok "a ps without a usable answer about the parent: the waiter waits on and runs"
+else
+  bad "odd ps" "asked=$(grep -c . "$Q/asked.log") early=$early rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
+fi
+
+# 42. The job goes away after the last poll, right before the lock is taken.
+scene lastmoment; rm -rf "$Q/lock"
+GITHUB_ACTIONS=true BUILD_SLOT_TEST_PAUSE_BEFORE_LOCK=4 step late "$ABLE" sh -c "$NOTE"; P1=$CPID
+within 10 passes "$P1" 1
+drop
+within 20 gone "$P1"; c=$?
+if [ "$c" = 0 ] && [ -z "$(ran)" ] && [ -z "$(left)" ] && [ "$(grep -c 'GitHub job' "$Q/late.err")" = 1 ]; then
+  ok "a job that goes away right before the lock is taken: nothing runs, no lock is left"
+else
+  bad "gone before the lock" "ended=$c ran=$(ran) left=$(left) err=$(cat "$Q/late.err")"
+fi
+
+# 43. A build that holds the slot is not touched when its job goes away.
+scene building; rm -rf "$Q/lock"
+# "started" is written under the lock, a ticket alone is not yet a build.
+GITHUB_ACTIONS=true step b "$ABLE" sh -c 'echo started >>"$Q/ran.log"; until [ -e "$Q/go" ]; do sleep 0.2; done; echo built >>"$Q/ran.log"'; P1=$CPID
+within 10 grep -q started "$Q/ran.log"
+drop
+[ "$(cat "$Q/lock/pid" 2>/dev/null)" = "$P1" ]; h=$?
+: >"$Q/go"
+within 20 gone "$P1"; c=$?
+if [ "$c$h" = 00 ] && [ "$(ran)" = "started built " ] && [ -z "$(left)" ]; then
+  ok "a build that holds the slot runs to its end when its job goes away"
+else
+  bad "running build" "ended=$c holds=$h ran=$(ran) left=$(left) err=$(cat "$Q/b.err")"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
