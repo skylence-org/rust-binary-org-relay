@@ -292,6 +292,7 @@ LAUNCH_MAX="${DISPATCH_LAUNCH_MAX:-900}"
 NO_ADVISOR=0
 REVIEWER=0
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
 BOARD=""
 if command -v board >/dev/null 2>&1; then
   BOARD="board"
@@ -967,19 +968,6 @@ frame_seen() {
     }'
 }
 
-# herdr's own view of a pane (#21), from `herdr agent list`: prints
-# "<agent_status>|<name>" when an agent is listed there (name empty when herdr
-# left it unnamed), "none" when the list was read and holds no agent for the
-# pane, "unknown" when it could not be read. Only "none" lets a pane be closed.
-pane_agent() {
-  pa_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
-  pa_out=$(printf '%s' "$pa_json" | jq -r --arg p "$1" '
-    if (.result.agents | type) != "array" then "unknown"
-    else ([.result.agents[] | select(.pane_id == $p)] | .[0]
-          | if . == null then "none" else "\(.agent_status // "unknown")|\(.name // "")" end)
-    end' 2>/dev/null) || pa_out=""
-  echo "${pa_out:-unknown}"
-}
 # After a start failure the agent may not be registered yet: poll for up to
 # $SETTLE_SECS before reading "none" as final.
 # A start failure that herdr's own words mark as a usage error is deterministic:
@@ -1224,78 +1212,16 @@ fi
 SUBMIT="launch-arg"
 TRUST="none"
 read_frame() { $HERDR agent read "$NAME" --source visible --lines 40 --format text 2>/dev/null || true; }
-# Which trust option the frame shows as selected: yes | no | none.
-trust_sel() {
-  if printf '%s\n' "$1" | grep -q '❯.*Yes, I trust this folder'; then echo yes
-  elif printf '%s\n' "$1" | grep -q '❯.*No, exit'; then echo no
-  else echo none; fi
-}
-# The key that moves a selected No toward Yes: up when Yes is listed above No.
-trust_key() {
-  y=$(printf '%s\n' "$1" | grep -n 'Yes, I trust this folder' | head -1 | cut -d: -f1)
-  n=$(printf '%s\n' "$1" | grep -n 'No, exit' | head -1 | cut -d: -f1)
-  if [ -n "$y" ] && [ -n "$n" ] && [ "$y" -lt "$n" ]; then echo up; else echo down; fi
-}
-# A SETTLED frame: two identical consecutive reads 0.5 s apart (review M1: a
-# TUI stalled over 3 s queues both moves, and a read between them can show a
-# transient ❯ Yes whose enter would land on No). Never settled within ~3 s
-# prints nothing, which reads as no selection.
-settled_frame() {
-  sf_a=$(read_frame); sf_k=0
-  while [ "$sf_k" -lt 6 ]; do
-    sleep 0.5; sf_b=$(read_frame)
-    [ "$sf_a" = "$sf_b" ] && { printf '%s\n' "$sf_b"; return 0; }
-    sf_a=$sf_b; sf_k=$((sf_k + 1))
-  done
-}
+send_key() { $HERDR agent send-keys "$NAME" "$1" >/dev/null 2>&1 || true; }
 if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
   SUBMIT="launch-arg-unconfirmed"
-  frame=$(read_frame)
-  case "$frame" in
-    *"trust this folder"*|*"one you trust"*)
-      TRUST="prompt"
-      if [ "$ACCEPT_TRUST" -eq 1 ]; then
-        # The key comes from a settled frame (mark 589: the option order and
-        # the preselected row are not stable; i1171-doctor-sky 2026-11-30 was
-        # left on `No, exit`): enter only on a selected Yes, a move only from
-        # a selected No, at most two moves, never a key while nothing shows,
-        # and never enter after the second (flipped) move (review M1-r2).
-        moves=0; waits=0; FLIP_YES=0
-        while :; do
-          frame=$(settled_frame); sel=$(trust_sel "$frame")
-          case "$sel" in
-            yes)
-              # Review M1-r2: after the flipped second key, a settled Yes can
-              # still be the first key's repaint with the flipped key queued
-              # behind it, so that enter would land on No. Enter is sent only
-              # in a pass with at most one key sent.
-              [ "$moves" -lt 2 ] || { TRUST="unconfirmed"; FLIP_YES=1; break; }
-              $HERDR agent send-keys "$NAME" enter >/dev/null 2>&1 || true
-              TRUST="accepted"
-              $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1 && SUBMIT="launch-arg"
-              break
-              ;;
-            no)
-              [ "$moves" -lt 2 ] || { TRUST="unconfirmed"; break; }
-              key=$(trust_key "$frame")
-              # The retry flips the key: a lost or unsupported key, or a list
-              # that wraps, still reaches Yes, and enter still needs ❯ Yes.
-              if [ "$moves" -eq 1 ]; then case "$key" in up) key=down ;; *) key=up ;; esac; fi
-              $HERDR agent send-keys "$NAME" "$key" >/dev/null 2>&1 || true
-              moves=$((moves + 1))
-              # Give the repaint up to 3 settled reads to leave No.
-              i=0
-              while [ "$i" -lt 3 ]; do [ "$(trust_sel "$(settled_frame)")" = no ] || break; i=$((i + 1)); done
-              ;;
-            *)
-              waits=$((waits + 1))
-              [ "$waits" -lt 4 ] || { TRUST="unconfirmed"; break; }
-              ;;
-          esac
-        done
-      fi
-      ;;
-  esac
+  if trust_dialog_up "$(read_frame)"; then
+    TRUST="prompt"
+    if [ "$ACCEPT_TRUST" -eq 1 ]; then
+      answer_trust
+      if [ "$TRUST" = accepted ] && $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then SUBMIT="launch-arg"; fi
+    fi
+  fi
 fi
 
 # Report the state the caller should sanity-check instead of assuming the
