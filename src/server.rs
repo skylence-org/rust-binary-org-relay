@@ -39,7 +39,7 @@ use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 
-use crate::devices::{self, Device, Open, Remote, NO_ACCESS};
+use crate::devices::{self, Device, Open, Remote};
 use crate::guide::{
     guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
 };
@@ -554,8 +554,8 @@ impl ServerHandler for RelayServer {
                                         Err(e) => Ok(err_result(error_text(e))),
                                     },
                                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
-                                    _ = devices::ended(&mut ticket) => {
-                                        Ok(err_result(NO_ACCESS.to_string()))
+                                    why = devices::ended(&mut ticket) => {
+                                        Ok(err_result(why.to_string()))
                                     }
                                 }
                             })
@@ -610,7 +610,7 @@ impl ServerHandler for RelayServer {
                 };
                 let held = tokio::select! {
                     out = hold => out.map_err(error_text),
-                    _ = devices::ended(&mut ticket) => Err(NO_ACCESS.to_string()),
+                    why = devices::ended(&mut ticket) => Err(why.to_string()),
                     // Nobody reads the answer any more, so a device gets its
                     // place back. On the local listener the wait runs on.
                     _ = context.ct.cancelled(), if device.is_some() => {
@@ -618,9 +618,13 @@ impl ServerHandler for RelayServer {
                     }
                 };
                 // The wait may have outlived the device's token.
-                let held = match (&self.remote, &device) {
-                    (Some(remote), Some(d)) if !remote.still_knows(d) => Err(NO_ACCESS.to_string()),
-                    _ => held,
+                let out = match (&self.remote, &device) {
+                    (Some(remote), Some(d)) => remote.locked_out(d),
+                    _ => None,
+                };
+                let held = match out {
+                    Some(why) => Err(why.to_string()),
+                    None => held,
                 };
                 let out = match held {
                     Ok(v) => ok_result(v),

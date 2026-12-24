@@ -25,12 +25,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::IncomingStream;
 use axum::Extension;
 use http_body::{Frame, SizeHint};
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
@@ -120,7 +122,11 @@ const MAX_IDS: usize = 1000;
 const CHECK_S: u64 = 20;
 /// From ending a device's waits to ending its responses, which carry the error.
 const LAST_WORDS: Duration = Duration::from_secs(2);
-pub const NO_ACCESS: &str = "this device no longer has access";
+/// Why something of a device ends: it is not in the file any more, or the file
+/// cannot be read, which says nothing about the device.
+const NO_ACCESS: &str = "this device no longer has access";
+const UNREADABLE: &str =
+    "the relay cannot read its list of devices now, so nobody has access; the messages are kept";
 
 /// A time a test can shorten through the environment. Only a debug build looks.
 fn seconds(var: &str, default: u64) -> Duration {
@@ -366,9 +372,13 @@ fn host_matches(headers: &HeaderMap, host: &str) -> bool {
         .is_some_and(|a| a.host().eq_ignore_ascii_case(host))
 }
 
-/// What a device can have open, each with a limit of its own.
+/// What is open here. What a device has of each has a limit of its own, but for
+/// the connections, which have one for everybody.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Open {
+    /// Of the device that last logged in on it. The tunnel sends the requests
+    /// of all devices over the same few connections.
+    Connection,
     /// From the login until the last byte of the answer.
     Response,
     /// A tool call at work. In a session it goes on when its response is gone.
@@ -379,9 +389,10 @@ pub enum Open {
 
 struct OpenEntry {
     kind: Open,
-    device: Device,
-    /// Dropped with the entry, which is what the ticket waits for.
-    _end: oneshot::Sender<()>,
+    /// None on a connection where nobody has logged in.
+    device: Option<Device>,
+    /// Tells the ticket why it ends.
+    end: oneshot::Sender<&'static str>,
 }
 
 #[derive(Default)]
@@ -396,7 +407,7 @@ struct OpenEntries {
 pub struct Ticket {
     remote: Arc<Remote>,
     id: u64,
-    ended: oneshot::Receiver<()>,
+    ended: oneshot::Receiver<&'static str>,
 }
 
 impl Drop for Ticket {
@@ -405,23 +416,19 @@ impl Drop for Ticket {
     }
 }
 
-/// Resolves, once, when the device behind the ticket has lost its access. Never
-/// without a ticket: that is the local listener.
-pub async fn ended(ticket: &mut Option<Ticket>) {
+/// Resolves, once, with the reason when the device behind the ticket has lost
+/// its access. Never without a ticket: that is the local listener.
+pub async fn ended(ticket: &mut Option<Ticket>) -> &'static str {
     match ticket {
-        Some(ticket) => {
-            let _ = (&mut ticket.ended).await;
-        }
+        Some(ticket) => (&mut ticket.ended).await.unwrap_or(NO_ACCESS),
         None => std::future::pending().await,
     }
 }
 
-/// A response body that holds its device's place, and stops when the device
-/// has lost its access.
+/// A response body that holds its device's place.
 struct TicketBody {
     body: Body,
-    ticket: Ticket,
-    ended: bool,
+    _ticket: Ticket,
 }
 
 impl HttpBody for TicketBody {
@@ -432,15 +439,11 @@ impl HttpBody for TicketBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        if self.ended || Pin::new(&mut self.ticket.ended).poll(cx).is_ready() {
-            self.ended = true;
-            return Poll::Ready(None);
-        }
         Pin::new(&mut self.body).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.ended || self.body.is_end_stream()
+        self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -453,6 +456,7 @@ impl HttpBody for TicketBody {
 struct Limited {
     listener: TcpListener,
     places: Arc<Semaphore>,
+    remote: Arc<Remote>,
 }
 
 impl axum::serve::Listener for Limited {
@@ -463,7 +467,13 @@ impl axum::serve::Listener for Limited {
         let place = self.places.clone().acquire_owned().await;
         let _place = place.expect("never closed");
         let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
-        (Connection { stream, _place }, addr)
+        let connection = Connection {
+            stream,
+            ticket: self.remote.connected(),
+            ended: false,
+            _place,
+        };
+        (connection, addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -471,9 +481,35 @@ impl axum::serve::Listener for Limited {
     }
 }
 
+/// A connection that breaks when its device has lost its access, whatever it
+/// was doing: idle, halfway a request, or with an answer nobody reads.
 struct Connection {
     stream: TcpStream,
+    ticket: Ticket,
+    ended: bool,
     _place: OwnedSemaphorePermit,
+}
+
+impl Connection {
+    /// The stream while the connection may go on. One task reads and writes, so
+    /// it does not matter which of the two asked last.
+    fn poll_stream(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut TcpStream>> {
+        self.ended = self.ended || Pin::new(&mut self.ticket.ended).poll(cx).is_ready();
+        if self.ended {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(Pin::new(&mut self.stream))
+    }
+}
+
+/// The ticket of the connection that a request came in on.
+#[derive(Clone, Copy)]
+struct Line(u64);
+
+impl Connected<IncomingStream<'_, Limited>> for Line {
+    fn connect_info(stream: IncomingStream<'_, Limited>) -> Self {
+        Line(stream.io().ticket.id)
+    }
 }
 
 impl AsyncRead for Connection {
@@ -482,7 +518,7 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        self.poll_stream(cx)?.poll_read(cx, buf)
     }
 }
 
@@ -492,7 +528,7 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        self.poll_stream(cx)?.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -508,7 +544,7 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        self.poll_stream(cx)?.poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -555,34 +591,47 @@ impl Remote {
 
     /// A place for one more of this kind, None when the device has them all.
     pub fn enter(self: &Arc<Self>, kind: Open, device: &Device) -> Option<Ticket> {
-        let (end, ended) = oneshot::channel();
         let mut open = self.open.lock().unwrap();
-        let same = |e: &&OpenEntry| e.kind == kind && e.device.name == device.name;
-        if open.by_id.values().filter(same).count() >= OPEN_PER_DEVICE {
-            return None;
-        }
+        let same = |e: &&OpenEntry| {
+            e.kind == kind && e.device.as_ref().is_some_and(|d| d.name == device.name)
+        };
+        let fits = open.by_id.values().filter(same).count() < OPEN_PER_DEVICE;
+        fits.then(|| self.add(&mut open, kind, Some(device.clone())))
+    }
+
+    /// The place of a connection; Limited sees to how many there are.
+    fn connected(self: &Arc<Self>) -> Ticket {
+        self.add(&mut self.open.lock().unwrap(), Open::Connection, None)
+    }
+
+    fn add(self: &Arc<Self>, open: &mut OpenEntries, kind: Open, device: Option<Device>) -> Ticket {
+        let (end, ended) = oneshot::channel();
         let id = open.next;
         open.next += 1;
-        let entry = OpenEntry {
-            kind,
-            device: device.clone(),
-            _end: end,
-        };
-        open.by_id.insert(id, entry);
+        open.by_id.insert(id, OpenEntry { kind, device, end });
         if !std::mem::replace(&mut open.watched, true) {
             tokio::spawn(self.clone().watch());
         }
-        Some(Ticket {
+        Ticket {
             remote: self.clone(),
             id,
             ended,
-        })
+        }
+    }
+
+    fn logged_in(&self, line: Line, device: &Device) {
+        if let Some(entry) = self.open.lock().unwrap().by_id.get_mut(&line.0) {
+            entry.device = Some(device.clone());
+        }
     }
 
     /// The one timer of the listener, there only while something is open: end
     /// what belongs to a device that is no longer in the file with that token.
+    /// A file that cannot be read may be one somebody is writing, so that ends
+    /// everybody only the second time in a row.
     async fn watch(self: Arc<Self>) {
         let interval = seconds("ORG_RELAY_TEST_CHECK_S", CHECK_S);
+        let mut unreadable = false;
         loop {
             tokio::time::sleep(interval).await;
             {
@@ -592,33 +641,61 @@ impl Remote {
                     return;
                 }
             }
-            // A wait first, while its response can still carry the error.
-            self.end_strangers(&[Open::Call, Open::Task]);
+            let (strangers, why) = {
+                // The lock first: who logged in before this is in both.
+                let open = self.open.lock().unwrap();
+                let devices = self.devices();
+                let first = devices.is_err() && !unreadable;
+                unreadable = devices.is_err();
+                if first {
+                    continue;
+                }
+                let why = if unreadable { UNREADABLE } else { NO_ACCESS };
+                let known = devices.ok().flatten().unwrap_or_default();
+                let mut strangers: Vec<Device> = Vec::new();
+                for device in open.by_id.values().filter_map(|e| e.device.as_ref()) {
+                    if !known.iter().chain(&strangers).any(|d| d.is(device)) {
+                        strangers.push(device.clone());
+                    }
+                }
+                (strangers, why)
+            };
+            if strangers.is_empty() {
+                continue;
+            }
+            // A wait first, while its response can still carry the reason.
+            self.end(&[Open::Call, Open::Task], &strangers, why);
             tokio::time::sleep(LAST_WORDS).await;
-            self.end_strangers(&[Open::Response]);
+            self.end(&[Open::Connection], &strangers, why);
         }
     }
 
-    fn end_strangers(&self, kinds: &[Open]) {
-        let known = self.devices().unwrap_or_default();
+    fn end(&self, kinds: &[Open], devices: &[Device], why: &'static str) {
         let mut open = self.open.lock().unwrap();
-        open.by_id
-            .retain(|_, e| !kinds.contains(&e.kind) || known.iter().any(|d| d.is(&e.device)));
+        let theirs = |e: &OpenEntry| {
+            let device = e.device.as_ref();
+            kinds.contains(&e.kind) && device.is_some_and(|d| devices.iter().any(|x| x.is(d)))
+        };
+        let of = open.by_id.iter().filter(|(_, e)| theirs(e));
+        let ids: Vec<u64> = of.map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(entry) = open.by_id.remove(&id) {
+                let _ = entry.end.send(why);
+            }
+        }
     }
 
-    /// The devices right now. Any problem with the file means nobody.
-    fn devices(&self) -> Result<Vec<Device>, String> {
-        match load(&self.path, self.local_port) {
-            Ok(Some(config)) => Ok(config.devices),
-            Ok(None) => Err("the file is gone".into()),
-            Err(e) => Err(e),
-        }
+    /// The devices right now, None without a file. Nobody gets in while there
+    /// is anything wrong with it.
+    fn devices(&self) -> Result<Option<Vec<Device>>, String> {
+        let config = load(&self.path, self.local_port)?;
+        Ok(config.map(|c| c.devices))
     }
 
     fn login(&self, headers: &HeaderMap) -> Option<Device> {
         let presented = bearer(headers)?;
         let mut found = None;
-        for device in self.devices().ok()? {
+        for device in self.devices().ok()?? {
             if same_token(presented, device.token.as_bytes()) {
                 found = Some(device);
             }
@@ -626,11 +703,15 @@ impl Remote {
         found
     }
 
-    /// Whether this token still opens the door. For an answer that was a long
-    /// time coming: a wait can outlive the device's place in the file.
-    pub fn still_knows(&self, device: &Device) -> bool {
-        self.devices()
-            .is_ok_and(|all| all.iter().any(|d| d.is(device)))
+    /// Why this token no longer opens the door, None when it does. For an answer
+    /// that was a long time coming: a wait can outlive the device's place in the
+    /// file.
+    pub fn locked_out(&self, device: &Device) -> Option<&'static str> {
+        match self.devices() {
+            Err(_) => Some(UNREADABLE),
+            Ok(Some(all)) if all.iter().any(|d| d.is(device)) => None,
+            Ok(_) => Some(NO_ACCESS),
+        }
     }
 
     /// Drop the owners of sessions that ended or expired, then run `f` on the
@@ -703,19 +784,30 @@ impl Remote {
     }
 
     fn audit_refusals(&self, count: u64) {
+        let config_error = match self.devices() {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("the file is gone".to_string()),
+            Err(e) => Some(e),
+        };
         queue::log_event(
             "audit",
-            json!({"event": "remote_refused", "count": count, "config_error": self.devices().err()}),
+            json!({"event": "remote_refused", "count": count, "config_error": config_error}),
         );
     }
 }
 
 /// In front of everything on the remote listener, unknown paths included.
-async fn gate(State(remote): State<Arc<Remote>>, req: Request, next: Next) -> Response {
+async fn gate(
+    State(remote): State<Arc<Remote>>,
+    ConnectInfo(line): ConnectInfo<Line>,
+    req: Request,
+    next: Next,
+) -> Response {
     let Some(device) = remote.login(req.headers()) else {
         remote.log_refusal();
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    remote.logged_in(line, &device);
     if !host_matches(req.headers(), &remote.host) || req.headers().contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -729,7 +821,7 @@ async fn gate(State(remote): State<Arc<Remote>>, req: Request, next: Next) -> Re
             return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
         }
     }
-    let Some(mut ticket) = remote.enter(Open::Response, &device) else {
+    let Some(ticket) = remote.enter(Open::Response, &device) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut req = match slim(req).await {
@@ -740,10 +832,7 @@ async fn gate(State(remote): State<Arc<Remote>>, req: Request, next: Next) -> Re
     req.extensions_mut().insert(device);
     let opens_one = session.is_none();
     let answer = async move {
-        let response = tokio::select! {
-            response = next.run(req) => response,
-            _ = &mut ticket.ended => return StatusCode::UNAUTHORIZED.into_response(),
-        };
+        let response = next.run(req).await;
         if opens_one {
             let opened = response.headers().get(HEADER_SESSION_ID);
             if let Some(id) = opened.and_then(|v| v.to_str().ok()) {
@@ -758,8 +847,7 @@ async fn gate(State(remote): State<Arc<Remote>>, req: Request, next: Next) -> Re
             };
             Body::new(TicketBody {
                 body,
-                ticket,
-                ended: false,
+                _ticket: ticket,
             })
         })
     };
@@ -947,7 +1035,7 @@ pub fn trim_status(status: &mut Value) {
     }
 }
 
-fn router(path: PathBuf, local_port: u16, host: String) -> axum::Router {
+fn router(path: PathBuf, local_port: u16, host: String) -> (axum::Router, Arc<Remote>) {
     async fn health() -> impl IntoResponse {
         (
             [(header::CONTENT_TYPE, "application/json")],
@@ -980,12 +1068,29 @@ fn router(path: PathBuf, local_port: u16, host: String) -> axum::Router {
             .with_allowed_hosts([host])
             .enforce_origin_validation(),
     );
-    axum::Router::new()
+    let router = axum::Router::new()
         .nest_service("/mcp", service)
         .route("/health", get(health))
         .route("/send", post(send))
-        .layer(crate::body_limit())
-        .layer(from_fn_with_state(remote, gate))
+        .layer(from_fn_with_state(remote.clone(), gate));
+    (router, remote)
+}
+
+async fn serve(
+    listener: TcpListener,
+    (router, remote): (axum::Router, Arc<Remote>),
+) -> io::Result<()> {
+    let listener = Limited {
+        listener,
+        places: Arc::new(Semaphore::new(CONNECTIONS)),
+        remote,
+    };
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<Line>(),
+    )
+    .with_graceful_shutdown(crate::shutdown_signal())
+    .await
 }
 
 /// Open the remote listener if remote.json asks for one. Whatever goes wrong
@@ -1000,10 +1105,7 @@ pub async fn start(local_port: u16) {
     };
     let addr = format!("127.0.0.1:{}", config.port);
     let listener = match TcpListener::bind(&addr).await {
-        Ok(listener) => Limited {
-            listener,
-            places: Arc::new(Semaphore::new(CONNECTIONS)),
-        },
+        Ok(listener) => listener,
         Err(e) => return off(format!("bind {addr} failed: {e}")),
     };
     eprintln!(
@@ -1012,10 +1114,7 @@ pub async fn start(local_port: u16) {
     );
     let router = router(path, local_port, config.host);
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(crate::shutdown_signal())
-            .await
-        {
+        if let Err(e) = serve(listener, router).await {
             eprintln!("org-relay: remote listener error: {e}");
         }
     });
