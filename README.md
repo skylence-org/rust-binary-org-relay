@@ -60,7 +60,9 @@ idle role arms nothing and is woken by a native ping or the nudge net:
   background task: the turn ends, the operator's composer answers instantly,
   and the settled task starts the recipient's next turn.
 - Either hold registers the recipient in the **awaiter registry**, which is
-  what `relay_status.awaiting` reports and what suppresses the nudge.
+  what `relay_status.awaiting` reports and what suppresses the nudge. A hold
+  stops counting only when herdr listed that name earlier and no longer does
+  (`agent_live: false`); a name herdr never listed is unknown, not dead.
 
 Default `timeout_s` 1800 (max 3600); a timeout returns cleanly with
 `retry: true` — one re-arm per wake while a message is still expected, never
@@ -122,8 +124,10 @@ relay_observability_status` over the audit / access / nudge JSONL streams.
   the await returning at once. Chosen over a `relay_defer(ids, reason)` tool:
   stateless, no deadlines to expire, nothing for the nudge net to reconcile.
 - `relay_status` per queue: `oldest_ts`, `oldest_age_s`, `awaiting`,
-  `agent_live`, `last_seen_s` (in-memory, resets on restart), plus the
-  daemon's `build`. Orphans are removed by the operator only:
+  `agent_live` (null = unknown: no fresh herdr snapshot, or a name herdr never
+  listed), `last_seen_s` (in-memory, resets on restart), plus the daemon's
+  `build`. An orphan queue (`agent_live` not true, nobody awaiting, no recent
+  `last_seen_s`) is removed by the operator only:
   `relay-ctl purge --recipient <name> --older-than <N>s|m|h|d` lists, and
   deletes only with `--delete` (exactly the listed ids; audited).
 - `relay_stats(agent?, since?)`: counts by kind, delivered vs consumed,

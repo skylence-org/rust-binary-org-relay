@@ -5,26 +5,39 @@
 # deleting its board files only when provably empty).
 #
 # Usage:
-#   fleet-ctl spawn --repo ABS_PATH --org NAME [--label TEXT]
-#   fleet-ctl board-empty --org NAME
-#   fleet-ctl retire --org NAME --workspace WID
+#   fleet-ctl spawn --repo ABS_PATH --org ORG [--name NAME] [--label TEXT]
+#   fleet-ctl board-empty --org ORG
+#   fleet-ctl retire --org ORG --workspace WID
 #
 # spawn is idempotent: if a live agent's cwd already matches --repo AND its
 # name starts with "orch", nothing new is created; the existing pane/agent is
-# reported instead (F1 — one orchestrator per repo, never a duplicate).
+# reported instead (F1: one orchestrator per repo, never a duplicate).
+#
+# The agent is named orch-ORG, or NAME with --name. herdr takes a lowercase
+# letter and then at most 31 lowercase letters, digits, - or _. A name that does
+# not fit is refused (exit 2) before anything is created, never shortened: it is
+# also the orchestrator's relay address. NAME must start with "orch" too: that
+# prefix is how a later spawn finds a running conductor.
 #
 # spawn runs the full bootstrap sequence measured live 2026-08-01 across three
-# batches of 8 fresh orchestrators: workspace create, conduct launch, the
-# folder-trust dialog (confirmed automatically when Claude Code has not seen
-# this folder before), agent rename to orch-<org>, the orchestrator skill
-# invocation, and the slash-command-palette-parking recovery it needs (a send
-# starting with a slash command sits in the composer as typed text until a
-# second empty submit actually invokes it — this is NOT the L11 unsubmitted-
-# text hazard, it is Claude Code's own palette confirming the match). spawn
-# stops once the orchestrator reaches a settled state (idle/blocked/done) —
-# ORIENT complete, self-identified, standing by. It does NOT send a task: the
+# batches of 8 fresh orchestrators: workspace create, conduct launch (with
+# --orient, which hands claude the orchestrator pointer as its first prompt), the
+# folder-trust dialog when Claude Code has not seen this folder before (answered
+# by the rules of dispatch-worker --accept-trust, pane-lib.sh: enter only on a
+# selected "Yes, I trust this folder"), a wait of up to 60 s for herdr to list
+# the agent, agent rename. spawn stops once the
+# orchestrator reaches a settled state (idle, blocked or done): ORIENT complete,
+# self-identified, standing by. It does NOT send a task: the
 # plan-slice message is content the fleet-orchestrator skill composes itself,
 # handed off as a separate `herdr agent prompt` call after spawn returns.
+#
+# spawn exits 1, with one line on stderr that names the pane, when the launch
+# line could not be typed, when the trust dialog was not answered, when herdr
+# lists no agent in the pane, when its agent list cannot be read, and when the
+# rename fails. The pane then stays open. When the list cannot be read before the
+# start, spawn exits 1 and creates nothing: only a list that was read can say
+# that no orchestrator runs at --repo. It also exits 1 when herdr creates no
+# workspace or answers without a pane id.
 #
 # Prints one JSON object on stdout. Requires HERDR_ENV=1 and jq.
 set -eu
@@ -44,11 +57,24 @@ usage() {
 }
 command -v jq >/dev/null 2>&1 || { echo "fleet-ctl: jq is required" >&2; exit 2; }
 
-REPO=""; ORG=""; LABEL=""; WID=""
+# pane-lib.sh is next to this script, also when it is called through a symlink.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)/$link ;;
+  esac
+done
+HERE=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd)
+. "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
+
+REPO=""; ORG=""; LABEL=""; WID=""; NAME=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) REPO=$2; shift 2 ;;
     --org) ORG=$2; shift 2 ;;
+    --name) NAME=$2; shift 2 ;;
     --label) LABEL=$2; shift 2 ;;
     --workspace) WID=$2; shift 2 ;;
     -h|--help) usage ;;
@@ -81,6 +107,49 @@ board_is_empty() {
   return 1
 }
 
+# spawn's own view of its pane, for the functions of pane-lib.sh.
+read_frame() { $HERDR pane read "$PANE" --source visible --lines 40 --format text 2>/dev/null || true; }
+send_key() { $HERDR pane send-keys "$PANE" "$1" >/dev/null 2>&1 || true; }   # agent send-keys needs a detected agent
+
+# spawn_failed REASON: the workspace exists, so say where to look.
+spawn_failed() {
+  echo "fleet-ctl spawn: $1. Pane $PANE (workspace $WORKSPACE) stays open; read it: herdr pane read $PANE --source visible" >&2
+  exit 1
+}
+
+# require_agent SECS: returns once herdr lists an agent in the pane whose status
+# it knows, and answers the trust dialog when that is what the pane shows. herdr
+# lists a starting claude as unknown, and as blocked once the dialog is up.
+# "none" is an answer only from a list that was read (review M3 of #34).
+require_agent() {
+  tries=0
+  while :; do
+    st=$(pane_agent "$PANE")
+    case "$st" in working\|*) return 0 ;; esac
+    if [ "$TRUST" = none ] && trust_dialog_up "$(read_frame)"; then
+      answer_trust
+      [ "$TRUST" = accepted ] || spawn_failed "Claude Code's folder-trust dialog is up and \"Yes, I trust this folder\" never settled as the selected row after $moves move key(s), so enter was NOT sent"
+      $HERDR agent wait "$PANE" --until working --timeout 15000 >/dev/null 2>&1 || true
+      tries=0
+      continue
+    fi
+    case "$st" in
+      none|unknown|unknown\|*) ;;
+      blocked\|*)
+        if [ "$TRUST" = accepted ] && trust_dialog_up "$(read_frame)"; then spawn_failed "Claude Code's folder-trust dialog is still up after enter went to \"Yes, I trust this folder\""; fi
+        return 0 ;;
+      *) return 0 ;;
+    esac
+    tries=$((tries + 1))
+    [ "$tries" -lt "$1" ] || break
+    sleep 1
+  done
+  case "$st" in
+    none) spawn_failed "herdr lists no agent in pane $PANE after $1 s: claude did not start, or it has exited" ;;
+    unknown) spawn_failed "herdr agent list could not be read for $1 s, so it is not known whether an agent runs in pane $PANE" ;;
+  esac
+}
+
 case "$CMD" in
   board-empty)
     [ -n "$ORG" ] || { echo "fleet-ctl board-empty: --org required" >&2; exit 2; }
@@ -108,13 +177,27 @@ case "$CMD" in
     [ -n "$REPO" ] || { echo "fleet-ctl spawn: --repo required" >&2; exit 2; }
     [ -n "$ORG" ] || { echo "fleet-ctl spawn: --org required" >&2; exit 2; }
     [ -n "$LABEL" ] || LABEL="$ORG"
-    NAME="orch-$ORG"
+    NAME="${NAME:-orch-$ORG}"
+    printf '%s\n' "$NAME" | LC_ALL=C grep -qE '^[a-z][a-z0-9_-]{0,31}$' || {
+      echo "fleet-ctl spawn: herdr refuses the agent name '$NAME' (${#NAME} characters): it takes a lowercase letter and then at most 31 lowercase letters, digits, - or _. Nothing was created. Pass a name that fits: --name NAME" >&2
+      exit 2
+    }
+    case "$NAME" in orch*) ;; *)
+      echo "fleet-ctl spawn: the agent name '$NAME' does not start with orch, and that prefix is how a later spawn finds a running conductor. Nothing was created. Pass another one: --name orch-NAME" >&2
+      exit 2 ;;
+    esac
 
-    # F1 idempotency: a live agent already at this cwd, named orch-*, means
-    # do not spawn a second one (marketplace#89's binary-skyline duplicate).
-    existing=$($HERDR agent list 2>/dev/null | jq -r --arg cwd "$REPO" \
-      '.result.agents[]? | select(.cwd == $cwd) | select(.name // "" | test("^orch")) | "\(.name)\t\(.pane_id)\t\(.workspace_id)"' \
-      | head -1) || existing=""
+    # F1 idempotency: a live agent already at this cwd, named orch*, means do not
+    # spawn a second one (marketplace#89's binary-skyline duplicate).
+    # Only a list that was read can say that none runs, as in pane_agent.
+    agents=$($HERDR agent list 2>/dev/null) || agents=""
+    existing=$(printf '%s' "$agents" | jq -rn --arg cwd "$REPO" '
+      input | if (.result.agents | type) != "array" then error("no agent list") else .result.agents end
+      | map(select(.cwd == $cwd) | select(.name // "" | test("^orch"))) | .[0] // empty
+      | "\(.name)\t\(.pane_id)\t\(.workspace_id)"' 2>/dev/null) || {
+      echo "fleet-ctl spawn: herdr agent list could not be read, so it is not known whether an orchestrator already runs at $REPO. Nothing was created" >&2
+      exit 1
+    }
     if [ -n "$existing" ]; then
       e_name=$(printf '%s' "$existing" | cut -f1)
       e_pane=$(printf '%s' "$existing" | cut -f2)
@@ -124,35 +207,42 @@ case "$CMD" in
       exit 0
     fi
 
-    ws_json=$($HERDR workspace create --cwd "$REPO" --label "$LABEL" --no-focus)
-    PANE=$(printf '%s' "$ws_json" | jq -r '.result.root_pane.pane_id')
+    ws_json=$($HERDR workspace create --cwd "$REPO" --label "$LABEL" --no-focus) || {
+      echo "fleet-ctl spawn: herdr did not create a workspace for $REPO: $(printf '%s' "$ws_json" | tr '\n' ' ')" >&2
+      exit 1
+    }
+    PANE=$(printf '%s' "$ws_json" | jq -r '.result.root_pane.pane_id // empty' 2>/dev/null) || PANE=""
+    [ -n "$PANE" ] || {
+      echo "fleet-ctl spawn: herdr workspace create gave no pane id, so nothing was started; a new workspace may be open: $(printf '%s' "$ws_json" | tr '\n' ' ')" >&2
+      exit 1
+    }
     WORKSPACE=$(printf '%s' "$ws_json" | jq -r '.result.workspace.workspace_id')
 
-    # LAUNCH-ARG BOOT (2026-08-05): conduct execs `claude "$@"`, and a
-    # positional `claude "prompt"` auto-submits as the first message
-    # (documented CLI behavior) — so the role pointer rides the launch and
-    # never touches the composer. The old path typed a slash command into
-    # the palette and empty-submitted it; it parked live twice on 2026-08-05.
-    # SessionStart's ORG CONDUCT PRIME reinforces the skill-first order.
-    POINTER="You are this org's conductor. Invoke the herdr-agent-org:herdr-orchestrator skill FIRST, before any org action - it is your role contract - then run ORIENT."
-    $HERDR pane run "$PANE" "conduct $ORG \"$POINTER\"" >/dev/null 2>&1
+    # LAUNCH-ARG BOOT (2026-08-05): the role pointer is claude's positional
+    # first prompt, so it never touches the composer. conduct owns the text and
+    # adds it for --orient: `pane run` drops quotes, so a quoted prompt typed
+    # here arrived as the single word "You" (#34). Keep this line quote-free.
+    err=$($HERDR pane run "$PANE" "conduct $ORG --orient" 2>&1) \
+      || spawn_failed "herdr could not type the launch line into pane $PANE: $(printf '%s' "$err" | tr '\n' ' ')"
     sleep 2
 
-    # Folder-trust dialog: only shown the first time Claude Code sees this
-    # folder. Confirm the default (option 1, "Yes, I trust this folder").
-    tail=$($HERDR pane read "$PANE" --source visible --lines 15 --format text 2>/dev/null) || tail=""
-    if printf '%s' "$tail" | grep -q 'trust this folder'; then
-      $HERDR agent send-keys "$PANE" enter >/dev/null 2>&1 || true
-      sleep 1
-    fi
-
-    $HERDR agent rename "$PANE" "$NAME" >/dev/null 2>&1 || true
+    # Until herdr has detected the agent, rename and wait both answer
+    # agent_not_found at once and spawn would return early. Bounded, so a claude
+    # that never starts cannot hang it.
+    TRUST=none
+    require_agent 60
+    err=$($HERDR agent rename "$PANE" "$NAME" 2>&1) \
+      || spawn_failed "herdr did not rename the agent in pane $PANE to $NAME: $(printf '%s' "$err" | tr '\n' ' '). The agent runs without that name; give it one by hand (herdr agent rename $PANE NAME), or a second spawn does not find it"
 
     # Wait for ORIENT to settle. Target the name, fall back to the pane id
-    # when the earlier rename lost the race with agent detection.
-    $HERDR agent wait "$NAME" --until idle,blocked,done --timeout 600000 >/dev/null 2>&1 \
-      || $HERDR agent wait "$PANE" --until idle,blocked,done --timeout 600000 >/dev/null 2>&1 \
+    # when herdr does not answer to the name yet.
+    $HERDR agent wait "$NAME" --until idle --until blocked --until done --timeout 600000 >/dev/null 2>&1 \
+      || $HERDR agent wait "$PANE" --until idle --until blocked --until done --timeout 600000 >/dev/null 2>&1 \
       || true
+    # A claude that exited meanwhile is no conductor. The dialog is behind us by
+    # now, and the conductor's own text may name it.
+    TRUST=settled
+    require_agent 5
 
     jq -cn --arg org "$ORG" --arg name "$NAME" --arg pane "$PANE" --arg wid "$WORKSPACE" \
       '{org:$org, already_running:false, name:$name, pane_id:$pane, workspace_id:$wid}'

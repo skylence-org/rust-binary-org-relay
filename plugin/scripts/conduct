@@ -14,6 +14,8 @@
 #   conduct binary-skyline             conduct that org (injects the doctrinal defaults: --model opus --effort high --autocompact 1m, advisor off)
 #   conduct xve-be --model fable       an explicit --model/--effort/--autocompact/--advisor wins over the injected default
 #   conduct binary-skybox --resume     resume the last session instead of a new one
+#   conduct binary-skyline --orient    start a new session with the orchestrator pointer as its first prompt
+#                                      (what fleet-ctl spawn types; refused with --resume / --continue)
 #   CONDUCT_EFFORT= conduct x          an empty CONDUCT_MODEL / CONDUCT_EFFORT / CONDUCT_AUTOCOMPACT suppresses that injection;
 #                                      CONDUCT_ADVISOR=<m> turns an advisor on (ORGCLAUDE_MODEL / ORGCLAUDE_ADVISOR still honored as fallback)
 #
@@ -30,7 +32,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 if [ "$#" -lt 1 ]; then
-  echo "usage: conduct <org-name> [claude args ...]" >&2
+  echo "usage: conduct <org-name> [--orient] [claude args ...]" >&2
   echo "orgs: $(ls "$HOME/.herdr-org" 2>/dev/null | tr '\n' ' ')" >&2
   exit 2
 fi
@@ -52,6 +54,27 @@ case $org in
     exit 2
     ;;
 esac
+
+# --orient is conduct's own flag: taken out of the args here and turned into
+# claude's first prompt further down. The pointer lives in this script because
+# `herdr pane run` drops quotes, so fleet-ctl can only type plain words (#34).
+orient=0
+resumed=""
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  case $a in
+    --orient) orient=1; continue ;;
+    --resume|--resume=*|-r*|--continue|-c) resumed=$a ;;
+  esac
+  set -- "$@" "$a"
+done
+if [ "$orient" -eq 1 ] && [ -n "$resumed" ]; then
+  echo "conduct: --orient starts a new session and cannot be combined with $resumed" >&2
+  exit 2
+fi
 
 HERDR_ORG_ROOT="$HOME/.herdr-org/$org"
 export HERDR_ORG_ROOT
@@ -130,6 +153,11 @@ for a in "$@"; do
     --advisor|--advisor=*) want_advisor=""; has_advisor=1 ;;
   esac
 done
+# Added before the defaults below, so the prompt lands behind the injected flags
+# and ahead of the caller's args: a variadic one (--add-dir) would swallow it.
+if [ "$orient" -eq 1 ]; then
+  set -- "You are this org's conductor. Invoke the herdr-agent-org:herdr-orchestrator skill FIRST, before any org action - it is your role contract - then run ORIENT." "$@"
+fi
 if [ -n "$want_model" ]; then set -- --model "$want_model" "$@"; fi
 if [ -n "$want_effort" ]; then set -- --effort "$want_effort" "$@"; fi
 # The env var carries the same window because a mod (the status-bar HUD) can

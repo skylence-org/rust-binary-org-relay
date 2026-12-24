@@ -147,8 +147,9 @@ queue, never instead of it:
 - relay_status() — queues per recipient (count, oldest_age_s, awaiting,
   agent_live, last_seen_s) + `awaiting` (live coverage) + nudge state +
   the daemon's build. Non-empty queues with empty awaiting = deaf org, right
-  now; an old queue nobody awaits, herdr does not list and the daemon has
-  not seen is an orphan: the OPERATOR purges it with `relay-ctl purge`
+  now. agent_live null = unknown (no fresh snapshot, or herdr never listed
+  the name); an old queue nobody awaits, agent_live not true and no recent
+  last_seen_s is an orphan: the OPERATOR purges it with `relay-ctl purge`
   (lists first, deletes only with --delete), never a role, never on a timer.
 - relay_stats(agent?, since?) — retrospective numbers, never gated: counts
   by kind, delivered vs consumed, send-to-deliver and send-to-consume
