@@ -220,6 +220,12 @@ mod tests {
     }
 
     #[test]
+    fn guide_explains_names_on_another_device() {
+        assert!(GUIDE_RESOURCE.contains("orch-foo@laptop"));
+        assert!(GUIDE_RESOURCE.contains("NOTHING RINGS ACROSS DEVICES"));
+    }
+
+    #[test]
     fn guide_names_the_load_bearing_clauses() {
         for phrase in [
             "LAST tool call",
@@ -237,8 +243,6 @@ mod tests {
             "relay-ctl send",
             "relay_stats",
             "relay-ctl purge",
-            "orch-foo@laptop",
-            "NOTHING RINGS ACROSS DEVICES",
         ] {
             assert!(
                 GUIDE_RESOURCE.contains(phrase),
