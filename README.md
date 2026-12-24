@@ -142,14 +142,17 @@ for a device token on every request. Without the config file that port does not
 exist, and the local port works as before.
 
 1. Make a token per device: `openssl rand -hex 32`.
-2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory). With
-   `umask 077` no other user can read it, not even while it is being written. A
-   device name matches `[a-z][a-z0-9_-]{0,31}`:
+2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory), the
+   first time and at every change as a new file that takes the place of the old
+   one. With `umask 077` no other user can read it, not even while it is being
+   written, and the daemon never sees half of it. A device name matches
+   `[a-z][a-z0-9_-]{0,31}`:
 
    ```sh
-   (umask 077; cat > remote.json) <<'EOF'
+   (umask 077; cat > remote.json.new) <<'EOF'
    {"port": 7432, "host": "relay.example.com", "devices": {"laptop": "<token>"}}
    EOF
+   mv remote.json.new remote.json
    ```
 3. Restart the daemon. One line on stderr says `remote access on`, or `remote
    access OFF` and why: a file others can read, a short or doubled token, a
@@ -171,12 +174,17 @@ exist, and the local port works as before.
    token is then in that machine's shell history and, as plain text, in its
    Claude config: whoever reads those acts as the device.
 
-To revoke a device, take it out of `devices`: the file is read on every
-request, so its next request gets 401. What it still has open ends within a
-minute: a wait returns an error instead of the mail, a stream stops. A new
-token for the same name does the same to the old one. No restart. `port` and
-`host` do need one. While the file is missing or invalid, every remote request
-gets 401.
+To revoke a device, write the file again without it (step 2). The file is read on
+every request, so the device's next request gets 401. What it still has open
+ends within a minute: a wait returns an error instead of the mail, and then the
+connections it was the last to log in on are closed, also one with an answer that
+nobody reads. A new token for the same name does the same to the old one. No
+restart. `port` and `host` do need one.
+
+While the file is missing or cannot be read, every remote request gets 401.
+Without the file everything open ends as above. With one that cannot be read or
+is not valid, that happens only when it is still so at the next check, 20 s
+later; the error of a wait says that this was the reason.
 
 A device acts as `<name>@<device>` and nobody else: `orch-foo` with the
 laptop's token is `orch-foo@laptop`, as sender and as reader. It has
@@ -189,11 +197,30 @@ most one line a minute.
 A new device gets a new name. A name that is used again, even with another
 token, inherits the sessions, tasks and mail of the old one.
 
-Limits: 96 connections for all devices together; per device 48 open responses
-(more get 503), 48 running calls, 48 open tasks, 32 sessions (one more closes
-the oldest) and 500 messages or 8 MiB that nobody has consumed; names, `lane` and
-`kind` up to 128 bytes. Settled tasks keep up to 8 MiB per device: a bigger
-result says to read the inbox instead. A device cannot send kind `operator`.
+Limits, so that a device cannot stop the relay for everybody else:
+
+| what | limit |
+| --- | --- |
+| connections, all devices together | 96 |
+| open responses (more get 503), running calls, open tasks | 48 of each per device |
+| sessions | 32 per device, one more closes the oldest |
+| a message | body 128 KiB; names and `lane` 128 bytes; every `kind` but `operator` |
+| a request | 256 KiB with a message, else 32 KiB; 256 brackets and colons and 1200 commas outside strings (more get 413) |
+| an answer with messages | the oldest that fit in 1 MiB, at most 100, at least one |
+| messages nobody has consumed | 500 or 8 MiB per device |
+| messages in the database, consumed or not | 64 MiB per device, each counted with 4 KiB on top |
+| ids in one `relay_consume` | 1000 |
+| results of settled tasks | 8 MiB per device |
+
+`remaining` in an answer says how many messages did not fit: `relay_consume`
+those you have, then read again. Consumed messages count until their retention
+time is over (`ORG_RELAY_RETAIN_DAYS`, 7 days). A task result that no longer
+fits says to read the inbox, and a device whose results are full gets a call that
+waits instead of a task.
+
+The daemon refuses the label `operator` from a device, and that is all it can do:
+a device can write anything in a body. The guide tells every reader that a message
+from `name@device` is never the operator's word.
 
 A client of the 2026-07-28 protocol that uses neither tasks nor a progress
 token gets no byte of a `relay_await` until it settles, so a proxy in between may
