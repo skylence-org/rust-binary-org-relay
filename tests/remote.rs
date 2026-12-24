@@ -3,7 +3,7 @@
 //! HTTP/1.0 so that a header can be missing, doubled or wrong, and so that the
 //! end of an answer is the end of the connection.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -259,14 +259,23 @@ fn first_event(stream: &mut TcpStream) -> String {
         .to_string()
 }
 
+/// How long a read of this stream may take. False when the other side has reset
+/// it: then macOS takes no timeout any more, and a read does not wait.
+fn read_within(stream: &TcpStream, time: Duration) -> bool {
+    match stream.set_read_timeout(Some(time)) {
+        Ok(()) => true,
+        Err(e) if cfg!(target_os = "macos") && e.kind() == ErrorKind::InvalidInput => false,
+        Err(e) => panic!("no timeout: {e}"),
+    }
+}
+
 /// Whether the other side ends this stream within the time.
 fn ends(stream: &mut TcpStream, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     let mut some = [0; 1024];
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let left = left.max(Duration::from_millis(1));
-        stream.set_read_timeout(Some(left)).unwrap();
-        if matches!(stream.read(&mut some), Ok(0)) {
+        if !read_within(stream, left) || matches!(stream.read(&mut some), Ok(0)) {
             return true;
         }
     }
@@ -1499,10 +1508,9 @@ fn a_device_that_lost_its_token_loses_its_connections() {
     assert!(ends(&mut idle, Duration::from_secs(15)), "the idle one");
     assert!(ends(&mut half, Duration::from_secs(15)), "half a request");
     let mut all = Vec::new();
-    let wait = Some(Duration::from_secs(15));
-    unread.set_read_timeout(wait).unwrap();
+    read_within(&unread, Duration::from_secs(15));
     let end = unread.read_to_end(&mut all).map_err(|e| e.kind());
-    let closed = matches!(end, Ok(_) | Err(std::io::ErrorKind::ConnectionReset));
+    let closed = matches!(end, Ok(_) | Err(ErrorKind::ConnectionReset));
     assert!(closed, "the unread one: {end:?}");
     let answers = String::from_utf8_lossy(&all);
     let answers = answers.matches("HTTP/1.1 200").count();
