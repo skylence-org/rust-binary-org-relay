@@ -368,8 +368,9 @@ scene() {
   for f in over ran nomv okmv pass; do : >"$Q/$f.log"; done
 }
 # TTL above the 5 s poll: below it a waiting caller's own ticket goes stale.
-call() { # NAME PATH; the pid lands in CPID
-  Q="$Q" ME="$1" PATH="$2" BUILD_SLOT_TICKET_TTL="${TTL:-8}" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$NOTE" >/dev/null 2>"$Q/$1.err" & CPID=$!
+call() { # NAME PATH [build-slot options]; the pid lands in CPID
+  me=$1 path=$2; shift 2
+  Q="$Q" ME="$me" PATH="$path" BUILD_SLOT_TICKET_TTL="${TTL:-8}" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" "$@" sh -c "$NOTE" >/dev/null 2>"$Q/$me.err" & CPID=$!
   PIDS="$PIDS $CPID"
   sleep 1.1   # tickets are named by the second
 }
@@ -554,7 +555,40 @@ else
   bad "lost claim, TERM" "owner=$owner want=$P1 rc=$r1 kept=$kept ran=$(ran)"
 fi
 
-# 29. A ps that fails once, on each caller's first call, says nothing about the
+echo "--- build-slot --priority (marketplace #21) ------------------------------"
+# 29/30. A priority caller takes the slot before every normal caller that
+#     waits; priority callers keep their own arrival order. Its ticket holds
+#     the reason while it waits, a normal ticket is empty.
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene prio "$LIVE"
+call a "$ABLE"; P1=$CPID; call b "$ABLE"; P2=$CPID; call c "$ABLE" --priority release-0.7.1; P3=$CPID
+held=$(cat "$Q/lock.queue"/0*."$P3" 2>/dev/null); normal=$(ls "$Q/lock.queue"/[1-9]*."$P1" "$Q/lock.queue"/[1-9]*."$P2" 2>/dev/null | grep -c .); filled=$(for f in "$Q/lock.queue"/[1-9]*; do [ ! -s "$f" ] || echo "$f"; done)
+said=$(cat "$Q/c.err")
+rm -rf "$Q/lock"; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(ran)" = "c a b " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "a priority caller runs before the normal callers that arrived first; no overlap, no ticket left"
+else
+  bad "priority order" "rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left) err=$(cat "$Q/c.err")"
+fi
+if [ "$held" = release-0.7.1 ] && [ "$normal" = 2 ] && [ -z "$filled" ] && printf '%s' "$said" | grep -q 'priority.*release-0\.7\.1'; then
+  ok "a priority ticket holds its reason and the call says it; normal tickets are empty"
+else
+  bad "priority ticket" "held=$held normal=$normal filled=$filled said=$said"
+fi
+
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene prio2 "$LIVE"
+call a "$ABLE"; P1=$CPID; call c1 "$ABLE" --priority first; P2=$CPID; call c2 "$ABLE" --priority second; P3=$CPID
+rm -rf "$Q/lock"; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(ran)" = "c1 c2 a " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "two priority callers run in their own arrival order, then the normal one"
+else
+  bad "two priority callers" "rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
+fi
+
+# 31. A ps that fails once, on each caller's first call, says nothing about the
 #     holder either: callers keep off a live lock (#50).
 sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
 scene psfail1 "$LIVE"
@@ -573,7 +607,7 @@ else
   bad "ps fails once" "held=$held want=$LIVE moves=$moves early=$early failed=$failed rc=$r1$r2 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log")"
 fi
 
-# 30. The lock is replaced between the two stat calls that read its age. On
+# 32. The lock is replaced between the two stat calls that read its age. On
 #     Linux the second one then prints a filesystem report and exits 1. That
 #     report is no age: dash died on it with exit 2 and the command never ran
 #     (case 26 on CI, 2026-12-23; #50).
@@ -594,7 +628,7 @@ else
   bad "lock replaced during stat" "held=$held want=$LIVE early=$early rc=$r1 ran=$(ran) err=$(cat "$Q/x.err")"
 fi
 
-# 31. Cygwin's ps, the one of Git Bash, has no -o. Its `ps -e` can put a status
+# 33. Cygwin's ps, the one of Git Bash, has no -o. Its `ps -e` can put a status
 #     letter before the PID, and every line here names the holder's pid in the
 #     columns after it: only the PID column counts. A dead lock is cleared (#50).
 mkdir -p "$TMP/cygps"
@@ -617,7 +651,7 @@ else
   bad "ps without -o, dead holder" "cleared=$c rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
 fi
 
-# 32. The same ps, live holder: it keeps its lock (#50).
+# 34. The same ps, live holder: it keeps its lock (#50).
 sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
 scene cyglive "$LIVE"
 call x "$TMP/cygps:$ABLE"; P1=$CPID
@@ -632,7 +666,7 @@ else
   bad "ps without -o, live holder" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
 fi
 
-# 33. Case 30 for the lock that reclaim moved aside: the age of a stale one is
+# 35. Case 32 for the lock that reclaim moved aside: the age of a stale one is
 #     read again there. A report instead of an age means "not stale": the lock
 #     goes back, and the next pass clears it (3 moves in all) (#50).
 sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
