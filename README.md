@@ -197,7 +197,7 @@ most one line a minute.
 A new device gets a new name. A name that is used again, even with another
 token, inherits the sessions, tasks and mail of the old one.
 
-Limits, so that a device cannot stop the relay for everybody else:
+Limits on what a device can take up:
 
 | what | limit |
 | --- | --- |
@@ -206,6 +206,8 @@ Limits, so that a device cannot stop the relay for everybody else:
 | sessions | 32 per device, one more closes the oldest |
 | a message | body 128 KiB; names and `lane` 128 bytes; every `kind` but `operator` |
 | a request | 256 KiB with a message, else 32 KiB; 256 brackets and colons and 1200 commas outside strings (more get 413); path and headers 4 KiB, counting those the daemon reads (more get 431) |
+| a JSON-RPC id, a progress token | 128 bytes (more get 400) |
+| requests with one id in a session | one at a time (a second one gets 400); a call whose client hung up has its id until it is over |
 | an answer with messages | the oldest that fit in 1 MiB, at most 100, at least one |
 | messages nobody has consumed | 500 or 8 MiB per device |
 | messages in the database, consumed or not | 64 MiB per device, each counted with 4 KiB on top |
@@ -214,13 +216,20 @@ Limits, so that a device cannot stop the relay for everybody else:
 
 `remaining` in an answer says how many messages did not fit: `relay_consume`
 those you have, then read again. Consumed messages count until their retention
-time is over (`ORG_RELAY_RETAIN_DAYS`, 7 days). A task result that no longer
+time is over (`ORG_RELAY_RETAIN_DAYS`, 7 days). A send that is refused for one of
+these three limits names the recipient with the most: often a name that nobody
+reads. Consume its messages, or purge them on this machine. A task result that no longer
 fits says to read the inbox, and a device whose results are full gets a call that
 waits instead of a task.
 
 The daemon refuses the label `operator` from a device, and that is all it can do:
 a device can write anything in a body. The guide tells every reader that a message
 from `name@device` is never the operator's word.
+
+An answer that finds no client is not kept. A client that comes back for one (GET
+with `Last-Event-ID`) gets a tool error that says to read `relay_inbox`; the mail
+is still there. The relay remembers the last 48 such calls of a device. A client
+that is back before the answer comes gets the answer.
 
 A client of the 2026-07-28 protocol that uses neither tasks nor a progress
 token gets no byte of a `relay_await` until it settles, so a proxy in between may
