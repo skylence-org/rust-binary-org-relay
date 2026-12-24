@@ -10,7 +10,7 @@
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
 #   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
-#   dispatch-worker --resume SLUG [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
+#   dispatch-worker --resume SLUG [--name NAME] [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
 #   --relaunch carries only what is passed again: the old lane's other agent
 #   args (--effort, --advisor, ...) and its waker registration are dropped
 #   unless repeated on the relaunch.
@@ -217,8 +217,8 @@
 # `[PARKED-SESSION: uuid=<id> name=<agent> cwd=<tree>] <why>`, puts the session in
 # state parked, closes the pane, and waits until herdr no longer lists the name.
 # The id has to be proven: herdr's .agent_session.value of that pane equals the
-# last `session:` line of the todo, else --session UUID says which of the two it
-# is. Never the newest file of a folder: a reviewer shares the lane tree. Refused
+# last `session:` line of NAME on the todo, else --session UUID says which of the
+# two it is. Never the newest file of a folder: a reviewer shares the lane tree. Refused
 # (exit 2) with nothing changed: an agent herdr does not list as idle, done or
 # blocked, a list that cannot be read, a verified or complete todo (reap it), the
 # caller's own pane, and a pane not labelled 'NAME: <todo>' in this workspace. A
@@ -231,6 +231,10 @@
 # first start (from sessions.tsv; without a line there, the last model and effort
 # in the transcript). The session is the last one the todo's comments name, as
 # [PARKED-SESSION] or as `session:` line, leaving out the ids whose start failed.
+# It comes back only when the todo leaves one candidate: with sessions of more than
+# one agent on it (a worker and its reviewer) --name NAME has to say which one. The
+# owner of the todo stays who it is; only a todo without an owner gets the agent
+# that comes back, and never a reviewer.
 # It files [RESUMED: <pane>] and sets state live. Default prompt: read the
 # comments since you were parked, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
@@ -516,16 +520,24 @@ refuse_resume() {
   exit 2
 }
 if [ -n "$RESUME" ]; then
-  { [ -z "$NAME$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$SESSION_ARG" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "name, lane tree, model, effort and session are the lane's own; drop those flags"
+  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$SESSION_ARG" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model, effort and session are the lane's own; drop those flags"
   { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
   TODO=$RESUME
-  last=$(todo_sessions | tail -1)
-  SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
   st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
   case "$st" in
     verified|complete) refuse_resume "the todo is $st, a finished lane does not come back" ;;
     "") refuse_resume "no such todo on the board (HERDR_ORG_ROOT=$HERDR_ORG_ROOT)" ;;
   esac
+  rows=$(todo_sessions)
+  # The agents these sessions are of, each with its last one: "NAME (id, state), ...".
+  agents=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" { if (!($3 in id)) order[++n] = $3; id[$3] = $2 } END { for (i = 1; i <= n; i++) print order[i], id[order[i]] }' \
+    | { sep=""; while read -r who id; do state=$(sess_get "$id" 7); printf '%s%s (%s, %s)' "$sep" "$who" "$id" "${state:-state not known}"; sep=", "; done; })
+  if [ -z "$NAME" ]; then
+    case "$agents" in *"), "*) refuse_resume "its comments name sessions of more than one agent: $agents. Say which one comes back with --name NAME" ;; esac
+  fi
+  last=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" 'n == "" || $3 == n { l = $0 } END { print l }')
+  [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents"
+  SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
   { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
   [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
   transcript=""
@@ -658,8 +670,8 @@ if [ -n "$PARK" ]; then
     unlisted) refuse "herdr's agent list has no $NAME in pane $OLD_PANE" ;;
     *) refuse "herdr lists it as ${row%% *}; only an idle agent is parked" ;;
   esac
-  todo_id=$(todo_sessions | awk -F'\t' '$1 == "session" { u = $2 } END { print u }')
-  says="herdr says '${herdr_id:-none}', the last session: line of todo $TODO says '${todo_id:-none}'"
+  todo_id=$(todo_sessions | awk -F'\t' -v n="$NAME" '$1 == "session" && $3 == n { u = $2 } END { print u }')
+  says="herdr says '${herdr_id:-none}', the last session: line of $NAME on todo $TODO says '${todo_id:-none}'"
   if [ -n "$SESSION_ARG" ]; then
     { is_uuid "$SESSION_ARG" && { [ "$SESSION_ARG" = "$herdr_id" ] || [ "$SESSION_ARG" = "$todo_id" ]; }; } || refuse "--session $SESSION_ARG is neither of the two: $says"
     SESSION=$SESSION_ARG
@@ -1111,6 +1123,10 @@ claim_todo() {
   fi
   SNAP_STATUS=$(printf '%s' "$cl_json" | jq -r '.status // empty' 2>/dev/null) || SNAP_STATUS=""
   SNAP_OWNER=$(printf '%s' "$cl_json" | jq -r '.owner // empty' 2>/dev/null) || SNAP_OWNER=""
+  # A resume takes the todo from nobody, and a reviewer never owns it.
+  if [ -n "$RESUME" ] && [ "$SNAP_OWNER" != "$NAME" ]; then
+    { [ -z "$SNAP_OWNER" ] && [ "$REVIEWER" -eq 0 ] && [ -n "$SNAP_STATUS" ]; } || return 0
+  fi
   # Silenced: stdout is the JSON summary contract, board chatter must not join it.
   if [ -z "$SNAP_STATUS" ]; then
     # No readable snapshot (todo not on the board): claim as before, restore nothing.

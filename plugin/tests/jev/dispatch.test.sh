@@ -1209,6 +1209,46 @@ dw --name lane-v --todo lane-v --cwd "$RLANE" --replacer --no-gauge -- --permiss
 transcript "$N" lane-v "you are the REPLACER for todo"
 dw --resume lane-v
 [ $RC -eq 0 ] && start1 | grep -q -- "--resume $N " && ok "R6 the replacer that came after the park is the one that comes back" || bad "R6 replacer" "rc=$RC N=$N err=$ERR start=$(start1)"
+echo "--- one candidate or none (marketplace#20, bounce 1) ---------------------"
+# T is the todo that now_is reads. pn PANE LABEL, ag NAME(as JSON) PANE STATUS UUID, lst panes|agents ITEM...
+now_is() { sh "$PLUGIN/scripts/board" get "$T"; cat "$SESS"; }
+pn() { printf '{"pane_id":"%s","label":"%s"}' "$1" "$2"; }
+ag() { printf '{"name":%s,"pane_id":"%s","agent_status":"%s","agent_session":{"value":"%s"}}' "$1" "$2" "$3" "$4"; }
+lst() { (IFS=,; printf '{"result":{"%s":[%s]}}' "$1" "${*:2}"); }
+# lane NAME: a fresh todo NAME with its agent, started here. The id lands in I, its pane and list entry in PL and AL.
+lane() {
+  T=$1; bd create "$T" --title t --body-file "$TMP/brief.md"
+  dw --name "$T" --todo "$T" --cwd "$RLANE" --no-gauge -- --permission-mode bypassPermissions
+  I=$(started); transcript "$I" "$T"
+  PL=$(lst panes "$(pn w1:p5 "$T: $T")"); AL=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$I")")
+  export HERDR_STUB_PANES=$PL
+}
+# Q1: a worker and a reviewer on ONE todo, both orders.
+for T in two-a two-b; do
+  bd create "$T" --title t --body-file "$TMP/brief.md"
+  who="$T rev-$T"; [ "$T" = two-a ] || who="rev-$T $T"
+  for n in $who; do
+    dw --name "$n" --todo "$T" --cwd "$RLANE" --no-gauge -- --permission-mode bypassPermissions
+    I=$(started); transcript "$I" "$T"
+    if [ "$n" = "$T" ]; then IW=$I; else IR=$I; fi
+  done
+  bd set-owner "$T" "$T"; m0=$(meta "$T")
+  HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")" "$(pn w1:p6 "rev-$T: $T")")
+  BOTH=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$IW")" "$(ag "\"rev-$T\"" w1:p6 idle "$IR")")
+  BEFORE=$(now_is)
+  HERDR_STUB_AGENTS=$BOTH dw --resume "$T"; not_back "Q1 $who on one todo, both live: refused" "more than one agent"
+  HERDR_STUB_AGENTS=$BOTH dw --park "$T"; r1=$RC
+  HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$BOTH dw --park "rev-$T"; r2=$RC
+  [ "$r1$r2 $(tsv "$IW" 7) $(tsv "$IR" 7)" = "00 parked parked" ] && ok "Q1 $who: each is parked with its own last session: line" || bad "Q1 park $who" "rc=$r1$r2 err=$ERR"
+  BEFORE=$(now_is)
+  dw --resume "$T"; not_back "Q1 $who, both parked: refused, the worker listed" "$T ($IW, parked)"
+  printf '%s' "$ERR" | grep -qF "rev-$T ($IR, parked)" && ok "Q1 $who: the reviewer listed too" || bad "Q1 list $who" "err=$ERR"
+  dw --resume "$T" --name nobody; not_back "Q1 $who, --name of nobody on the todo: refused" "no session of nobody"
+  dw --resume "$T" --name "$T"
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start $T .* --resume $IW " && [ "$(meta "$T")" = "$m0" ] && ok "Q1 $who: --name brings back the worker" || bad "Q1 worker $who" "rc=$RC err=$ERR start=$(start1) meta=$(meta "$T")"
+  dw --resume "$T" --name "rev-$T"
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start rev-$T .* --resume $IR " && [ "$(meta "$T")" = "$m0" ] && ok "Q1 $who: --name brings back the reviewer, the owner of the todo stays" || bad "Q1 reviewer $who" "rc=$RC err=$ERR start=$(start1) meta=$(meta "$T")"
+done
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
