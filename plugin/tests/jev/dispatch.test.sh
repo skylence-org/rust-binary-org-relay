@@ -73,6 +73,8 @@ unset TYPESAFE_API_KEY JEV_DISABLE CLAUDE_CODE_SESSION_ID HERDR_WORKSPACE_ID HER
 export JEV_AUDIT_FILE="$TMP/audit.jsonl"
 # No settle polling and frame files inside the temp dir (#21).
 export DISPATCH_SETTLE_SECS=0 DISPATCH_FRAME_DIR="$TMP"
+# --park asks the relay daemon: never the live one of this box.
+export ORG_RELAY_PORT=1
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
@@ -1175,7 +1177,7 @@ bd set-status lane-w in_progress
 # The good case. lane-w has a line in sessions.tsv from --park only, so no args:
 # the last model and effort come from the transcript.
 dw --resume lane-w; S=$(start1)
-if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and your relay_inbox(agent="lane-w"), and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
 if grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE --env HERDR_ORG_ROOT=$HERDR_ORG_ROOT --env PATH=.* --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1" && grep -q '^pane rename w1:p9 lane-w: lane-w$' "$HERDR_STUB_LOG" && wtodo | grep -q '^\[RESUMED: w1:p9\]' && [ "$(tsv $UW 7) $(tsv $UW 5)" = "live w1:p9" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.session == $u and .pane_id == "w1:p9"' >/dev/null; then ok "R3 same tree, env and label, [RESUMED: w1:p9] filed, state live in the new pane"; else bad "R3 bookkeeping" "out=$OUT row=$(awk -v u=$UW '$3 == u' "$SESS") log=$(cat "$HERDR_STUB_LOG")"; fi
 dw --resume lane-w --prompt "the review is in"
 [ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW the review is in$" && ok "R3 --prompt replaces the default prompt" || bad "R3 prompt" "rc=$RC err=$ERR start=$(start1)"
@@ -1286,6 +1288,22 @@ for late in "$(lst agents "$(ag '"lane-k"' w1:p5 working "$I")")" 'not json'; do
   HERDR_STUB_AGENTS=$AL HERDR_STUB_AGENTS_LATE=$late dw --park lane-k
   [ $RC -eq 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = live ] && sh "$PLUGIN/scripts/board" get lane-k | tail -3 | grep -q 'PARK-FAILED: w1:p5.*nothing was closed' && ok "Q5 no longer known to be idle right before the close (${late%% *}): not closed, said, state live" || bad "Q5 late" "rc=$RC err=$ERR state=$(tsv "$I" 7) log=$(cat "$HERDR_STUB_LOG")"
 done
+# Q6: an agent that waits for a relay message is not idle, whatever herdr says.
+mkdir -p "$TMP/curlbin"
+printf '#!/bin/sh\necho "$*" >>"$CURL_LOG"\n[ -n "${CURL_OUT:-}" ] || exit 7\necho "$CURL_OUT"\n' >"$TMP/curlbin/curl"; chmod +x "$TMP/curlbin/curl"
+export CURL_LOG="$TMP/curl.log"
+rpark() { : >"$CURL_LOG"; PATH="$TMP/curlbin:$PATH" ORG_RELAY_PORT=7999 CURL_OUT=$1 HERDR_STUB_AGENTS=$AL dw --park lane-k; }
+BEFORE=$(now_is)
+rpark '{"awaiting":["orch-x","lane-k"]}'; refused "Q6 the relay has it under awaiting: not parked" "relay_await"
+grep -q -- '-m 2 http://127.0.0.1:7999/status' "$CURL_LOG" && ok "Q6 asked at ORG_RELAY_PORT, 2 s at most" || bad "Q6 call" "$(cat "$CURL_LOG")"
+rpark '{"awaiting":["orch-x","lane-k2"]}'
+[ $RC -eq 0 ] && ! printf '%s' "$ERR" | grep -q relay && ok "Q6 others wait, it does not: parked" || bad "Q6 others" "rc=$RC err=$ERR"
+for out in "" "not json"; do
+  rpark "$out"
+  [ $RC -eq 0 ] && [ "$(printf '%s\n' "$ERR" | grep -c 'relay')" = 1 ] && ok "Q6 no answer from the relay ('$out'): parked, one line on stderr" || bad "Q6 no answer '$out'" "rc=$RC err=$ERR"
+done
+dw --resume lane-k
+[ $RC -eq 0 ] && start1 | grep -q 'relay_inbox(agent="lane-k")' && ok "Q6 the default prompt of --resume names relay_inbox" || bad "Q6 prompt" "rc=$RC start=$(start1)"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"

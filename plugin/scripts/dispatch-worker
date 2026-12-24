@@ -220,7 +220,9 @@
 # last `session:` line of NAME on the todo, else --session UUID says which of the
 # two it is. Never the newest file of a folder: a reviewer shares the lane tree. Refused
 # (exit 2) with nothing changed: an agent herdr does not list as idle, done or
-# blocked, a list that cannot be read, a verified or complete todo (reap it), the
+# blocked, one the relay daemon has under `awaiting` (it waits for a message, and
+# herdr shows it as idle; no answer from the daemon at ORG_RELAY_PORT within 2 s: one
+# line on stderr, and on), a list that cannot be read, a verified or complete todo (reap it), the
 # caller's own pane, and a pane not labelled 'NAME: <todo>' in this workspace. A
 # pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
 # todo, state park-failed. The status is read once more right before the close: an
@@ -242,7 +244,7 @@
 # it; that id has to be in the comments or its transcript has to start with this
 # todo's pointer.
 # It files [RESUMED: <pane>] and sets state live. Default prompt: read the
-# comments since you were parked, and go on. No --fork-session, so the id stays
+# comments since you were parked and your relay_inbox, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
 # Refused (exit 2, nothing split; the message has the --replacer command): the
 # name or the session is live, a pane of the workspace labelled '<anyone>: SLUG'
@@ -718,6 +720,14 @@ if [ -n "$PARK" ]; then
     unlisted) refuse "herdr's agent list has no $NAME in pane $OLD_PANE" ;;
     *) refuse "herdr lists it as ${row%% *}; only an idle agent is parked" ;;
   esac
+  # herdr shows an agent that waits for a relay message as idle; the relay knows.
+  awaits=$(curl -s -m 2 "http://127.0.0.1:${ORG_RELAY_PORT:-7431}/status" 2>/dev/null | jq -r --arg a "$NAME" '
+    .awaiting | if type != "array" then empty elif index($a) then "yes" else "no" end' 2>/dev/null) || awaits=""
+  case "$awaits" in
+    yes) refuse "it waits for a relay message (the relay has a live relay_await of $NAME)" ;;
+    no) ;;
+    *) echo "dispatch-worker: --park $NAME: no answer from the relay daemon, so nobody checked whether it waits for a message; going on." >&2 ;;
+  esac
   todo_id=$(todo_sessions | awk -F'\t' -v n="$NAME" '$1 == "session" && $3 == n { u = $2 } END { print u }')
   says="herdr says '${herdr_id:-none}', the last session: line of $NAME on todo $TODO says '${todo_id:-none}'"
   if [ -n "$SESSION_ARG" ]; then
@@ -976,7 +986,7 @@ BOARD_USE="(minus get, that is your board command in every shell, skyline-routed
 LEAD=""
 if [ -z "$PROMPT" ] && [ -n "$RESUME" ]; then
   LEAD="You were parked and are back on todo ${TODO}."
-  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and go on. ${RELAY_TXT}"
+  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. ${RELAY_TXT}"
 elif [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
   case "$BOUNCE_N" in
     "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;
