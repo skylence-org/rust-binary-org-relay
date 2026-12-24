@@ -216,16 +216,22 @@ impl Device {
     }
 }
 
+/// One send at a time, from the count to the insert.
+static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A tool that works on the database, for a device. The arguments come from
 /// qualify.
 pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, String> {
-    /// One send at a time, from the count to the insert.
-    static SENDING: Mutex<()> = Mutex::new(());
     let tool = tool.to_string();
     let suffix = format!("@{}", device.name);
+    // Before the slot: a send that waits for its turn must not hold one.
+    let sending = match tool.as_str() {
+        "relay_send" => Some(SENDING.lock().await),
+        _ => None,
+    };
     let slot = BOUNDS.slots.acquire().await.expect("never closed");
     let work = move || -> Result<Value, OpError> {
-        let _slot = slot;
+        let _held = (slot, sending);
         if tool == "relay_inbox" {
             return queue::inbox_page(&args, &BOUNDS);
         }
@@ -233,7 +239,6 @@ pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, Stri
             return queue::op_sync(&tool, &args);
         }
         let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
-        let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         let held = queue::held_from(&suffix)?;
         // Often it is one name that nobody reads.
         if held.unconsumed_bytes + body.len() > BYTES_PER_DEVICE {
@@ -1450,9 +1455,31 @@ pub(crate) mod tests {
         Remote::new(PathBuf::new(), 0, String::new(), sessions)
     }
 
+    /// For the tests that count the slots, which all of them share.
+    static COUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_send_that_waits_for_its_turn_holds_no_slot() {
+        let _one = COUNTING.lock().await;
+        let turn = SENDING.lock().await;
+        let laptop = device("laptop");
+        let args = json!({"sender": "a@laptop", "to": "b", "kind": "peer", "body": "x"});
+        let mut sends: Vec<_> = (0..40)
+            .map(|_| Box::pin(run(&laptop, "relay_send", args.clone())))
+            .collect();
+        for send in &mut sends {
+            let soon = Duration::from_millis(1);
+            assert!(tokio::time::timeout(soon, send).await.is_err());
+        }
+        assert_eq!(BOUNDS.slots.available_permits(), DB_AT_ONCE);
+        drop(sends);
+        drop(turn);
+    }
+
     /// Every wait of a device can wake at the same moment.
     #[tokio::test]
     async fn a_device_waits_for_one_of_the_few_database_slots() {
+        let _one = COUNTING.lock().await;
         let all = BOUNDS.slots.acquire_many(DB_AT_ONCE as u32).await.unwrap();
         let short = Duration::from_millis(200);
         // The wait writes an audit line; not into the real stream.
