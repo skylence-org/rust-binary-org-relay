@@ -2083,3 +2083,43 @@ fn a_device_that_is_back_in_time_keeps_its_connection() {
     idle.read_exact(&mut answer).unwrap();
     assert_eq!(&answer, b"HTTP/1.1 200");
 }
+
+/// Often it is one name that nobody reads. The refusal says which.
+#[test]
+fn a_refusal_names_the_recipient_that_holds_the_most() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    relay
+        .on_mac()
+        .post_send(mail("orch-tpyo", "not the laptop's"));
+    for n in 0..500 {
+        let to = ["orch-tpyo", "orch-mac"][usize::from(n % 5 == 0)];
+        assert_eq!(laptop.post_send(mail(to, "x")).0, 200);
+    }
+    let refused = laptop.post_send(mail("orch-mac", "x"));
+    assert_eq!(refused.0, 400);
+    assert!(
+        refused.1.contains("orch-tpyo has the most of them, 400"),
+        "{}",
+        refused.1
+    );
+
+    let phone = relay.device(PHONE);
+    let big = "x".repeat(100_000);
+    for n in 0..83 {
+        let to = ["orch-big", "orch-mac"][usize::from(n < 20)];
+        assert_eq!(phone.post_send(mail(to, &big)).0, 200);
+    }
+    for _ in 0..70 {
+        assert_eq!(phone.post_send(mail("orch-mac", "x")).0, 200);
+    }
+    let refused = phone.post_send(mail("orch-mac", &big));
+    assert_eq!(refused.0, 400);
+    assert!(
+        refused
+            .1
+            .contains("orch-big has the most of it, 6300000 bytes"),
+        "{}",
+        refused.1
+    );
+}

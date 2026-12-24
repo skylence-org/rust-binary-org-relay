@@ -876,14 +876,17 @@ pub struct Held {
     pub bytes: usize,
 }
 
+/// What messages take in the database. octet_length does not read the text.
+const HELD_BYTES: &str = "COALESCE(SUM(4096 + octet_length(body) + octet_length(sender)
+    + octet_length(recipient) + octet_length(kind) + COALESCE(octet_length(lane), 0)), 0)";
+
 pub fn held_from(suffix: &str) -> Result<Held, OpError> {
-    // octet_length does not read the text.
-    let sql = "SELECT COUNT(*) FILTER (WHERE consumed_at IS NULL),
+    let sql = format!(
+        "SELECT COUNT(*) FILTER (WHERE consumed_at IS NULL),
             COALESCE(SUM(octet_length(body)) FILTER (WHERE consumed_at IS NULL), 0),
-            COALESCE(SUM(4096 + octet_length(body) + octet_length(sender)
-                + octet_length(recipient) + octet_length(kind)
-                + COALESCE(octet_length(lane), 0)), 0)
-         FROM messages WHERE substr(sender, -length(?1)) = ?1";
+            {HELD_BYTES}
+         FROM messages WHERE substr(sender, -length(?1)) = ?1"
+    );
     let row = |r: &rusqlite::Row| {
         Ok(Held {
             unconsumed: r.get(0)?,
@@ -891,7 +894,31 @@ pub fn held_from(suffix: &str) -> Result<Held, OpError> {
             bytes: r.get(2)?,
         })
     };
-    Ok(open_for_op()?.query_row(sql, [suffix], row)?)
+    Ok(open_for_op()?.query_row(&sql, [suffix], row)?)
+}
+
+/// Who has the most of what held_from counts for these senders, and how much:
+/// of the unconsumed messages their number, or the bytes of their bodies, and
+/// of all messages what they take.
+pub enum Most {
+    Unconsumed,
+    UnconsumedBytes,
+    Bytes,
+}
+
+pub fn most_from(suffix: &str, most: Most) -> Result<(String, usize), OpError> {
+    let (sum, which) = match most {
+        Most::Unconsumed => ("COUNT(*)", "AND consumed_at IS NULL"),
+        Most::UnconsumedBytes => ("SUM(octet_length(body))", "AND consumed_at IS NULL"),
+        Most::Bytes => (HELD_BYTES, ""),
+    };
+    let sql = format!(
+        "SELECT recipient, {sum} FROM messages
+         WHERE substr(sender, -length(?1)) = ?1 {which}
+         GROUP BY recipient ORDER BY 2 DESC LIMIT 1"
+    );
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    Ok(open_for_op()?.query_row(&sql, [suffix], row)?)
 }
 
 fn open_for_op() -> Result<Connection, OpError> {

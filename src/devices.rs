@@ -49,7 +49,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
-use crate::queue::{self, Bounds, OpError};
+use crate::queue::{self, Bounds, Most, OpError};
 use crate::server::RelayServer;
 
 /// The tools a device may use. The audit log, the statistics and the logging
@@ -235,15 +235,23 @@ pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, Stri
         let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
         let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         let held = queue::held_from(&suffix)?;
+        // Often it is one name that nobody reads.
         if held.unconsumed_bytes + body.len() > BYTES_PER_DEVICE {
-            return Err("messages from this device that are not consumed yet may have 8 MiB together, and this one would pass that".into());
+            let (who, bytes) = queue::most_from(&suffix, Most::UnconsumedBytes)?;
+            return Err(OpError::Refused(format!(
+                "messages from this device that are not consumed yet may have 8 MiB together, and this one would pass that; {who} has the most of it, {bytes} bytes"
+            )));
         }
         if held.bytes + body.len() > HELD_PER_DEVICE {
-            return Err("the relay holds 64 MiB of messages from this device, consumed ones included, the most it may have; a consumed message goes when its retention time is over (7 days unless the relay is set otherwise)".into());
+            let (who, bytes) = queue::most_from(&suffix, Most::Bytes)?;
+            return Err(OpError::Refused(format!(
+                "the relay holds 64 MiB of messages from this device, consumed ones included, the most it may have; {who} has the most of it, {bytes} bytes; a consumed message goes when its retention time is over (7 days unless the relay is set otherwise)"
+            )));
         }
         if held.unconsumed >= UNCONSUMED_PER_DEVICE {
+            let (who, count) = queue::most_from(&suffix, Most::Unconsumed)?;
             return Err(OpError::Refused(format!(
-                "{UNCONSUMED_PER_DEVICE} messages from this device are not consumed yet, the most it may have"
+                "{UNCONSUMED_PER_DEVICE} messages from this device are not consumed yet, the most it may have; {who} has the most of them, {count}"
             )));
         }
         queue::op_sync(&tool, &args)
