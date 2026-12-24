@@ -19,7 +19,8 @@ LOG="$TMP/log"
 # `agent list` fail, STUB_EXITS drops the agent once it was waited for, and
 # STUB_RENAME_FAIL refuses the rename as herdr does. STUB_FIRST_LIST spoils only
 # the first `agent list`: fail exits 1, error answers without a list, empty prints
-# nothing.
+# nothing. STUB_CREATE makes `workspace create` fail, or answer without a pane id
+# (nopane); STUB_RUN_FAIL makes `pane run` fail.
 # STUB_TRUST puts the folder-trust dialog up, in the real frame of
 # frame-trust-no.txt, which draws only the selected row: no / yes is the
 # preselected row, never redraws on every read, deaf ignores enter. Any move key
@@ -68,7 +69,13 @@ case "$1 $2" in
       started) [ -z "${STUB_TALK:-}" ] || echo 'todo i19: spawn presses enter on "Yes, I trust this folder"' ;;
     esac
     [ "${STUB_TRUST:-}" != never ] || grep -c . "$STUB_LOG" ;;
-  "workspace create") echo '{"result":{"root_pane":{"pane_id":"w9:p1"},"workspace":{"workspace_id":"w9"}}}' ;;
+  "workspace create")
+    case ${STUB_CREATE:-} in
+      fail) echo '{"error":{"code":"internal","message":"no workspace today"}}'; exit 1 ;;
+      nopane) echo '{"result":{"workspace":{"workspace_id":"w9"}}}' ;;
+      *) echo '{"result":{"root_pane":{"pane_id":"w9:p1"},"workspace":{"workspace_id":"w9"}}}' ;;
+    esac ;;
+  "pane run") [ -z "${STUB_RUN_FAIL:-}" ] || { echo '{"error":{"code":"pane_not_found","message":"pane is gone"}}'; exit 1; } ;;
   "agent wait")
     listed || not_found
     target=$3
@@ -188,6 +195,15 @@ ARGS=""
 spawn STUB_RENAME_FAIL=1
 failed 'agent name is already in use' && ! grep -q '^settled' "$LOG" \
   && ok "a rename that fails: exit 1 with herdr's reason" || bad "rename fails" "rc=$RC out=$OUT"
+spawn STUB_CREATE=fail
+[ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'did not create a workspace.*no workspace today' && ! grep -q '^\[pane\]' "$LOG" \
+  && ok "a workspace create that fails: exit 1 with herdr's reason, nothing is typed" || bad "create fails" "rc=$RC out=$OUT"
+spawn STUB_CREATE=nopane
+[ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'no pane id.*"workspace_id":"w9"' && ! grep -q '^\[pane\]' "$LOG" \
+  && ok "a workspace create without a pane id: exit 1, shows the answer, nothing is typed" || bad "create without pane" "rc=$RC out=$OUT"
+spawn STUB_RUN_FAIL=1
+failed 'pane is gone' && ! grep -qF '[agent][rename]' "$LOG" \
+  && ok "a pane run that fails: exit 1 with herdr's reason" || bad "pane run fails" "rc=$RC out=$OUT"
 
 printf '{"result":{"agents":[{"cwd":"%s","name":"orch-old","pane_id":"w1:p1","workspace_id":"w1"}]}}\n' "$TMP/repo" >"$TMP/agents"
 spawn

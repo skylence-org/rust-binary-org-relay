@@ -31,11 +31,13 @@
 # plan-slice message is content the fleet-orchestrator skill composes itself,
 # handed off as a separate `herdr agent prompt` call after spawn returns.
 #
-# spawn exits 1, with one line on stderr that names the pane, when the trust
-# dialog was not answered, when herdr lists no agent in the pane, when its agent
-# list cannot be read, and when the rename fails. The pane then stays open. When
-# the list cannot be read before the start, spawn exits 1 and creates nothing:
-# only a list that was read can say that no orchestrator runs at --repo.
+# spawn exits 1, with one line on stderr that names the pane, when the launch
+# line could not be typed, when the trust dialog was not answered, when herdr
+# lists no agent in the pane, when its agent list cannot be read, and when the
+# rename fails. The pane then stays open. When the list cannot be read before the
+# start, spawn exits 1 and creates nothing: only a list that was read can say
+# that no orchestrator runs at --repo. It also exits 1 when herdr creates no
+# workspace or answers without a pane id.
 #
 # Prints one JSON object on stdout. Requires HERDR_ENV=1 and jq.
 set -eu
@@ -192,15 +194,23 @@ case "$CMD" in
       exit 0
     fi
 
-    ws_json=$($HERDR workspace create --cwd "$REPO" --label "$LABEL" --no-focus)
-    PANE=$(printf '%s' "$ws_json" | jq -r '.result.root_pane.pane_id')
+    ws_json=$($HERDR workspace create --cwd "$REPO" --label "$LABEL" --no-focus) || {
+      echo "fleet-ctl spawn: herdr did not create a workspace for $REPO: $(printf '%s' "$ws_json" | tr '\n' ' ')" >&2
+      exit 1
+    }
+    PANE=$(printf '%s' "$ws_json" | jq -r '.result.root_pane.pane_id // empty' 2>/dev/null) || PANE=""
+    [ -n "$PANE" ] || {
+      echo "fleet-ctl spawn: herdr workspace create gave no pane id, so nothing was started; a new workspace may be open: $(printf '%s' "$ws_json" | tr '\n' ' ')" >&2
+      exit 1
+    }
     WORKSPACE=$(printf '%s' "$ws_json" | jq -r '.result.workspace.workspace_id')
 
     # LAUNCH-ARG BOOT (2026-08-05): the role pointer is claude's positional
     # first prompt, so it never touches the composer. conduct owns the text and
     # adds it for --orient: `pane run` drops quotes, so a quoted prompt typed
     # here arrived as the single word "You" (#34). Keep this line quote-free.
-    $HERDR pane run "$PANE" "conduct $ORG --orient" >/dev/null 2>&1
+    err=$($HERDR pane run "$PANE" "conduct $ORG --orient" 2>&1) \
+      || spawn_failed "herdr could not type the launch line into pane $PANE: $(printf '%s' "$err" | tr '\n' ' ')"
     sleep 2
 
     # Until herdr has detected the agent, rename and wait both answer
