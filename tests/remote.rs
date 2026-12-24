@@ -246,6 +246,19 @@ fn begin(
     (status.unwrap_or(0), stream)
 }
 
+/// The id of the first event on this stream: "0/" and the number of the stream.
+fn first_event(stream: &mut TcpStream) -> String {
+    let mut event = Vec::new();
+    let mut byte = [0];
+    while !event.ends_with(b"\n\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+        event.push(byte[0]);
+    }
+    let event = String::from_utf8(event).unwrap();
+    let id = event.lines().find_map(|l| l.strip_prefix("id: "));
+    id.unwrap_or_else(|| panic!("no id in {event:?}"))
+        .to_string()
+}
+
 /// Whether the other side ends this stream within the time.
 fn ends(stream: &mut TcpStream, within: Duration) -> bool {
     let deadline = Instant::now() + within;
@@ -1761,4 +1774,165 @@ fn refused_logins_after_the_first_are_counted_in_one_line() {
     assert_eq!(counts(), [1]);
     until("a second line", || counts().len() > 1);
     assert_eq!(counts(), [1, 5]);
+}
+
+/// A tool call as a client writes it.
+fn call(id: Value, tool: &str, args: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": tool, "arguments": args}})
+}
+
+/// rmcp finds the stream of an answer by the id alone.
+#[test]
+fn an_id_in_use_is_refused_and_its_holder_goes_on() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let wait = json!({"agent": "orch-wait", "timeout_s": 60});
+    let (status, mut held) = laptop.begin(
+        "POST",
+        &call(json!("one"), "relay_await", wait.clone()).to_string(),
+    );
+    assert_eq!(status, 200);
+    wait_for(&relay, "orch-wait@laptop");
+    for tool in ["relay_status", "relay_await"] {
+        let refused = laptop.post(&call(json!("one"), tool, wait.clone()));
+        assert_eq!(refused.status, 400, "{tool}: {}", refused.body);
+        let error: Value = serde_json::from_str(&refused.body).unwrap();
+        assert_eq!(error["id"], "one");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("in use"));
+    }
+    // The same id in another session, or as a number, is another id.
+    let other = relay.device(LAPTOP).open();
+    for (client, id) in [(&other, json!("one")), (&laptop, json!(1))] {
+        assert_eq!(
+            client.post(&call(id, "relay_status", json!({}))).status,
+            200
+        );
+    }
+    relay
+        .on_mac()
+        .send("orch-mac", "orch-wait@laptop", "for the holder")
+        .unwrap();
+    let mut answer = String::new();
+    held.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("for the holder"), "{answer}");
+}
+
+#[test]
+fn an_id_is_free_again_after_an_answer_a_cancel_and_a_hang_up() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let ask = |id: i64| {
+        let status = call(json!(id), "relay_status", json!({}));
+        laptop.post(&status).status
+    };
+    let wait = |id: i64, agent: &str, timeout_s: u64| {
+        let args = json!({"agent": agent, "timeout_s": timeout_s});
+        let begun = laptop.begin("POST", &call(json!(id), "relay_await", args).to_string());
+        assert_eq!(begun.0, 200);
+        wait_for(&relay, &format!("{agent}@laptop"));
+        begun.1
+    };
+    // At once after an answer.
+    for _ in 0..50 {
+        assert_eq!(ask(50), 200);
+    }
+    let held = wait(51, "orch-cancel", 60);
+    assert_eq!(ask(51), 400);
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 51}});
+    assert_eq!(laptop.post(&cancel).status, 202);
+    until("free after a cancel", || ask(51) == 200);
+    drop(held);
+    // The wait goes on without its client, so its id stays in use.
+    drop(wait(52, "orch-hang-up", 4));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(ask(52), 400);
+    until("free when the wait is over", || ask(52) == 200);
+    // A client that comes back takes the stream over, and the id with it.
+    let mut lost = wait(53, "orch-back", 60);
+    let last = first_event(&mut lost);
+    drop(lost);
+    let session = laptop.session.as_deref().unwrap();
+    std::thread::scope(|scope| {
+        let back = scope.spawn(|| {
+            let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", &last)];
+            laptop.http("GET", "/mcp", &headers, "").body
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(ask(53), 400);
+        assert!(!back.is_finished());
+        let mail = relay.on_mac().send("orch-mac", "orch-back@laptop", "late");
+        mail.unwrap();
+        let answer = back.join().unwrap();
+        assert!(answer.contains("late"), "{answer}");
+    });
+    until("free after that", || ask(53) == 200);
+}
+
+#[test]
+fn a_long_id_and_a_long_progress_token_are_refused() {
+    let relay = Relay::start(Some(GOOD));
+    let (fits, long) = ("i".repeat(128), "i".repeat(129));
+    let old = relay.device(LAPTOP).open();
+    let send = |id: &Value, token: &Value| {
+        let mut message = call(id.clone(), "relay_send", mail("orch-mac", "x"));
+        message["params"]["_meta"] = json!({"progressToken": token});
+        let in_session = old.post(&message).status;
+        let meta = &mut message["params"]["_meta"];
+        meta["io.modelcontextprotocol/protocolVersion"] = json!("2026-07-28");
+        meta["io.modelcontextprotocol/clientInfo"] = json!({"name": "test", "version": "1"});
+        meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        let headers = [
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "relay_send"),
+        ];
+        let text = message.to_string();
+        let alone = relay.device(LAPTOP).http("POST", "/mcp", &headers, &text);
+        (in_session, alone.status)
+    };
+    assert_eq!(send(&json!(fits), &json!(fits)), (200, 200));
+    assert_eq!(send(&json!(7), &json!(7)), (200, 200));
+    for bad in [json!(long), json!(1.5), json!([1])] {
+        assert_eq!(send(&bad, &json!(7)), (400, 400), "id {bad}");
+        assert_eq!(send(&json!(7), &bad), (400, 400), "token {bad}");
+    }
+    assert_eq!(relay.on_mac().inbox("orch-mac").len(), 4);
+    // The key twice: what the gate looks at is what rmcp gets.
+    let status = call(json!("short"), "relay_status", json!({})).to_string();
+    let twice = status.replacen('{', &format!(r#"{{"id":"{long}","#), 1);
+    let session = [("Mcp-Session-Id", old.session.as_deref().unwrap())];
+    let answer = old.http("POST", "/mcp", &session, &twice);
+    assert!(!answer.body.contains(&long), "{}", answer.body);
+    // No batch gets past rmcp, so no request hides in one.
+    let batch = format!("[{status}]");
+    assert_eq!(old.http("POST", "/mcp", &session, &batch).status, 400);
+}
+
+/// Before there was a limit, 600 pairs with one long id each kept 150 MB for the
+/// life of the session.
+#[test]
+#[cfg(target_os = "linux")]
+fn pairs_of_requests_with_one_id_leave_nothing_behind() {
+    let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    for (what, long) in [("ids of 100 bytes", 100), ("ids of 240 kB", 240_000)] {
+        let before = relay.peak_mb();
+        for n in 0..600 {
+            let id = format!("{n}-{}", "i".repeat(long));
+            let send = call(json!(id), "relay_send", mail("a@laptop", "x")).to_string();
+            let pair = [laptop.begin("POST", &send), laptop.begin("POST", &send)];
+            drop(pair);
+        }
+        let after = relay.peak_mb();
+        say(&format!(
+            "600 pairs, {what}: peak {before} MB before, {after} MB after"
+        ));
+        assert!(after < before + 25, "{what}: {before} MB, then {after} MB");
+    }
 }

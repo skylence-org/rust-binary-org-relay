@@ -13,9 +13,10 @@
 //! a device or a stranger can pile up here has a limit: connections, open
 //! responses, running calls, tasks, sessions, database files in use at one time,
 //! and the bytes of requests, answers and stored messages. The constants below
-//! are all of them.
+//! are all of them. rmcp keeps the stream of a request in a session until its
+//! answer went out, so no two requests there may have the same id (Asked).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
@@ -103,6 +104,8 @@ const MAX_BRANCHES: usize = 256;
 const MAX_COMMAS: usize = 1200;
 /// Bytes in the headers that go on to rmcp, and in the path.
 const MAX_HEAD: usize = 4096;
+/// Bytes in a JSON-RPC id and in a progress token.
+const MAX_ID: usize = 128;
 /// Bytes that may wait for a slow client when one more event comes.
 const WAITING_BYTES: usize = 64 * 1024;
 /// Sessions of one device. One more closes its oldest: a client that restarts
@@ -554,6 +557,70 @@ impl AsyncWrite for Connection {
     }
 }
 
+/// A request in a session. Its id is in use until rmcp's stream for it has
+/// ended: rmcp finds the stream of an answer by the id alone, so a second
+/// request with the same id would leave the stream of the first one there for
+/// the life of the session.
+struct Asked {
+    session: String,
+    id: Value,
+    /// rmcp's number for the stream. Its first event tells it.
+    stream: Option<u64>,
+    /// How many read the stream. A client that comes back for it is one more,
+    /// before rmcp ends the stream of the connection it lost.
+    readers: usize,
+}
+
+/// One that reads the stream of a request. The last one to go frees the id.
+struct Reader {
+    remote: Arc<Remote>,
+    key: u64,
+    /// Whether the number of the stream is known. A request of the 2026-07-28
+    /// protocol has none, also when it names a session: it stands alone, and
+    /// ends when its client hangs up.
+    numbered: bool,
+}
+
+impl Reader {
+    fn note_number(&mut self, event: &[u8]) {
+        if self.numbered {
+            return;
+        }
+        let event = String::from_utf8_lossy(event);
+        let id = event.lines().find_map(|l| l.strip_prefix("id: "));
+        if let Some(number) = id.and_then(stream_number) {
+            self.numbered = true;
+            if let Some(asked) = self.remote.asked.lock().unwrap().get_mut(&self.key) {
+                asked.stream = Some(number);
+            }
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let mut all = self.remote.asked.lock().unwrap();
+        if let Some(asked) = all.get_mut(&self.key) {
+            asked.readers -= 1;
+            if asked.readers == 0 {
+                all.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The stream in an event id of rmcp, which is "index/stream". The standing
+/// stream of a session has no number.
+fn stream_number(event_id: &str) -> Option<u64> {
+    event_id.split_once('/')?.1.parse().ok()
+}
+
+/// Whether this event is the answer to the request of its stream, the last one
+/// there. This server asks its clients nothing, so what else comes has no id.
+fn is_answer(event: &[u8]) -> bool {
+    event.starts_with(br#"data: {"jsonrpc":"2.0","id":"#)
+}
+
 /// What the remote listener knows while it runs. `port` and `host` are those of
 /// the start; the devices are read from the file on every request, so taking
 /// one out works at once and without a restart.
@@ -570,6 +637,8 @@ pub struct Remote {
     /// minute.
     refused: Mutex<Option<u64>>,
     open: Mutex<OpenEntries>,
+    /// The requests in sessions whose id is in use.
+    asked: Mutex<BTreeMap<u64, Asked>>,
 }
 
 impl Remote {
@@ -588,6 +657,7 @@ impl Remote {
             by_age: Mutex::default(),
             refused: Mutex::default(),
             open: Mutex::default(),
+            asked: Mutex::default(),
         }
     }
 
@@ -754,6 +824,43 @@ impl Remote {
             .await
     }
 
+    /// The first reader for a new request, None when the session has its id in
+    /// use.
+    fn ask(self: &Arc<Self>, session: &str, id: &Value) -> Option<Reader> {
+        let mut all = self.asked.lock().unwrap();
+        if all.values().any(|a| a.session == session && a.id == *id) {
+            return None;
+        }
+        let key = all.last_key_value().map_or(0, |(key, _)| key + 1);
+        let asked = Asked {
+            session: session.to_string(),
+            id: id.clone(),
+            stream: None,
+            readers: 1,
+        };
+        all.insert(key, asked);
+        Some(Reader {
+            remote: self.clone(),
+            key,
+            numbered: false,
+        })
+    }
+
+    /// One more reader for a stream that a client comes back for, None when it
+    /// has ended.
+    fn resume(self: &Arc<Self>, session: &str, last_event: &str) -> Option<Reader> {
+        let number = Some(stream_number(last_event)?);
+        let mut all = self.asked.lock().unwrap();
+        let mut all = all.iter_mut();
+        let (key, asked) = all.find(|(_, a)| a.session == session && a.stream == number)?;
+        asked.readers += 1;
+        Some(Reader {
+            remote: self.clone(),
+            key: *key,
+            numbered: true,
+        })
+    }
+
     /// One audit line at once, then at most one a minute with the count since,
     /// until a minute passes without a refusal.
     fn log_refusal(self: &Arc<Self>) {
@@ -826,16 +933,30 @@ async fn gate(
     let Some(ticket) = remote.enter(Open::Response, &device) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut req = match slim(req).await {
-        Ok(req) => req,
+    let (mut req, id) = match slim(req).await {
+        Ok(slim) => slim,
         Err((status, why)) => return (status, json!({"error": why}).to_string()).into_response(),
     };
+    let mut reader = None;
+    if let Some(session) = session.as_ref().and_then(|v| v.to_str().ok()) {
+        if let Some(id) = id {
+            reader = remote.ask(session, &id);
+            if reader.is_none() {
+                let why = "this id is in use: an earlier request of the session has it";
+                let error = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32600, "message": why}});
+                let json = [(header::CONTENT_TYPE, "application/json")];
+                return (StatusCode::BAD_REQUEST, json, error.to_string()).into_response();
+            }
+        } else if let Some(last) = req.headers().get("last-event-id") {
+            reader = last.to_str().ok().and_then(|l| remote.resume(session, l));
+        }
+    }
     let name = device.name.clone();
     req.extensions_mut().insert(device);
-    let opens_one = session.is_none();
     let answer = async move {
         let response = next.run(req).await;
-        if opens_one {
+        if session.is_none() {
             let opened = response.headers().get(HEADER_SESSION_ID);
             if let Some(id) = opened.and_then(|v| v.to_str().ok()) {
                 remote.opened(id, name).await;
@@ -845,7 +966,7 @@ async fn gate(
             // Only a stream has no length.
             let body = match body.size_hint().exact() {
                 Some(_) => body,
-                None => Body::new(Pumped::new(body)),
+                None => Body::new(Pumped::new(body, reader)),
             };
             Body::new(TicketBody {
                 body,
@@ -853,18 +974,15 @@ async fn gate(
             })
         })
     };
-    if opens_one {
-        finish(answer).await
-    } else {
-        answer.await
-    }
+    finish(answer).await
 }
 
 /// What the rest of the process gets of a request: a copy without the token and
 /// without what nobody reads, and only if it is small, in memory too. A wait
 /// keeps its request for up to an hour, and a slice of what the connection
-/// read would keep all of that. Err is why not, with the status for it.
-async fn slim(req: Request) -> Result<Request, (StatusCode, &'static str)> {
+/// read would keep all of that. With it comes the id, if it is a request of
+/// JSON-RPC. Err is why not, with the status for it.
+async fn slim(req: Request) -> Result<(Request, Option<Value>), (StatusCode, &'static str)> {
     let too_large = |why| Err((StatusCode::PAYLOAD_TOO_LARGE, why));
     let (mut head, mut body) = req.into_parts();
     let mut headers = HeaderMap::new();
@@ -922,14 +1040,33 @@ async fn slim(req: Request) -> Result<Request, (StatusCode, &'static str)> {
     if branches > MAX_BRANCHES || commas > MAX_COMMAS {
         return too_large("the JSON of this request has too many parts");
     }
-    if text.len() > OTHER_REQUEST && head.uri.path() != "/send" {
+    let mut id = None;
+    if head.uri.path() != "/send" {
         let call: Value = serde_json::from_slice(&text).unwrap_or_default();
-        if call["method"] != "tools/call" || call["params"]["name"] != "relay_send" {
+        let sends = call["method"] == "tools/call" && call["params"]["name"] == "relay_send";
+        if text.len() > OTHER_REQUEST && !sends {
             return too_large("a request that sends no message may have 32 KiB");
+        }
+        if call.get("method").is_some() {
+            id = call.get("id").cloned();
+        }
+        let token = call.pointer("/params/_meta/progressToken");
+        if !id.iter().chain(token).all(short_id) {
+            let why = "an id or a progress token is a whole number or a text of at most 128 bytes";
+            return Err((StatusCode::BAD_REQUEST, why));
+        }
+        // rmcp gets what was looked at here, not the text it came from: a key
+        // that is in there twice must not mean something else to it.
+        if !call.is_null() {
+            text = call.to_string().into_bytes();
         }
     }
     text.shrink_to_fit();
-    Ok(Request::from_parts(head, Body::from(text)))
+    Ok((Request::from_parts(head, Body::from(text)), id))
+}
+
+fn short_id(id: &Value) -> bool {
+    id.is_i64() || id.as_str().is_some_and(|id| id.len() <= MAX_ID)
 }
 
 /// How many brackets and colons, and how many commas, this JSON has outside its
@@ -954,35 +1091,60 @@ fn structure(json: &[u8]) -> (usize, usize) {
 /// The stream of an answer, read as fast as it comes. A session of rmcp does
 /// nothing else while one of its streams is not read, and the answers of its
 /// other calls would wait there, where no limit counts them.
+///
+/// The stream of a request in a session is read to its end, also when the client
+/// is gone: that is how the gate knows when the id is free. What comes is then
+/// dropped. It ends with the call it belongs to, which has a place in Open and a
+/// timeout, and with the session.
 struct Pumped {
     events: mpsc::UnboundedReceiver<Result<Bytes, axum::Error>>,
     waiting: Arc<AtomicUsize>,
 }
 
 impl Pumped {
-    fn new(mut body: Body) -> Self {
+    fn new(mut body: Body, mut reader: Option<Reader>) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
         let sum = waiting.clone();
         tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)) => frame,
-                    _ = tx.closed() => return,
-                };
-                let event = match frame {
-                    None => return,
-                    Some(Ok(_)) if sum.load(Ordering::Relaxed) > WAITING_BYTES => {
-                        Err(axum::Error::new("the client reads too slowly"))
-                    }
-                    Some(Ok(frame)) => Ok(frame.into_data().unwrap_or_default()),
-                    Some(Err(e)) => Err(e),
+            // False when the client gets no more.
+            let give = |event: Bytes| {
+                let slow = sum.load(Ordering::Relaxed) > WAITING_BYTES;
+                let event = match slow {
+                    true => Err(axum::Error::new("the client reads too slowly")),
+                    false => Ok(event),
                 };
                 sum.fetch_add(event.as_ref().map_or(0, Bytes::len), Ordering::Relaxed);
-                let last = event.is_err();
-                if tx.send(event).is_err() || last {
+                tx.send(event).is_ok() && !slow
+            };
+            let mut answer = None;
+            loop {
+                let to_its_end = reader.as_ref().is_some_and(|r| r.numbered);
+                let frame = tokio::select! {
+                    // What is there first: the first event has the number.
+                    biased;
+                    frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)) => frame,
+                    _ = tx.closed(), if !to_its_end => return,
+                };
+                let event = match frame {
+                    Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
+                    Some(Err(_)) | None => break,
+                };
+                if let Some(reader) = &mut reader {
+                    reader.note_number(&event);
+                    if is_answer(&event) {
+                        answer = Some(event);
+                        continue;
+                    }
+                }
+                if !give(event) && !reader.as_ref().is_some_and(|r| r.numbered) {
                     return;
                 }
+            }
+            // The id is free before the client has the answer: it may ask on.
+            drop(reader);
+            if let Some(answer) = answer {
+                give(answer);
             }
         });
         Pumped { events, waiting }
@@ -1007,8 +1169,9 @@ impl HttpBody for Pumped {
 
 /// Run this to its end even when the client hangs up. rmcp makes the session
 /// before it answers, so a client gone in between would leave one that belongs
-/// to nobody. A request that opens no session gets the same few seconds, and is
-/// then dropped as it would have been at once.
+/// to nobody. In a session it makes the stream before it takes the request in, and
+/// a stream without a request never ends. Any other request gets the same few
+/// seconds, and is then dropped as it would have been at once.
 async fn finish(answer: impl Future<Output = Response> + Send + 'static) -> Response {
     struct Abandon(AbortHandle);
     impl Drop for Abandon {
