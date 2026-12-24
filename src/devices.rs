@@ -58,7 +58,7 @@ pub const TOOLS: &[&str] = &[
 ];
 
 const MIN_TOKEN_LEN: usize = 32;
-const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const REFUSAL_LOG_S: u64 = 60;
 
 /// Connections on this listener, of everybody together, logged in or not. The
 /// local listener shares the process's files, 256 of them under launchd.
@@ -623,10 +623,11 @@ impl Remote {
             *refused = Some(0);
         }
         self.audit_refusals(1);
+        let interval = seconds("ORG_RELAY_TEST_REFUSAL_LOG_S", REFUSAL_LOG_S);
         let remote = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(REFUSAL_LOG_INTERVAL).await;
+                tokio::time::sleep(interval).await;
                 let n = {
                     let mut refused = remote.refused.lock().unwrap();
                     let n = refused.unwrap_or(0);
