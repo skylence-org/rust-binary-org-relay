@@ -776,6 +776,14 @@ impl From<rusqlite::Error> for OpError {
     }
 }
 
+/// How many messages of the senders whose name ends in `suffix` nobody has
+/// consumed yet.
+pub fn unconsumed_from(suffix: &str) -> Result<i64, OpError> {
+    let sql = "SELECT COUNT(*) FROM messages
+         WHERE consumed_at IS NULL AND substr(sender, -length(?1)) = ?1";
+    Ok(open_for_op()?.query_row(sql, [suffix], |r| r.get(0))?)
+}
+
 fn open_for_op() -> Result<Connection, OpError> {
     open_db().map_err(|e| OpError::Internal(format!("db open failed: {e}")))
 }

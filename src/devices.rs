@@ -68,6 +68,11 @@ pub const OPEN_PER_DEVICE: usize = 48;
 /// three files, and one message can wake every wait of a device at once.
 const DB_AT_ONCE: usize = 8;
 pub static DB_SLOTS: Semaphore = Semaphore::const_new(DB_AT_ONCE);
+/// Messages of one device that nobody has consumed yet.
+const UNCONSUMED_PER_DEVICE: i64 = 500;
+/// Bytes in a name or label from a device: they come back in relay_status and in
+/// every audit line.
+const MAX_LABEL: usize = 128;
 /// How often the open responses are held against the devices in the file.
 const CHECK_S: u64 = 20;
 /// From ending a device's waits to ending its responses, which carry the error.
@@ -102,6 +107,14 @@ impl Device {
             return Err(format!("{tool} is not available to a remote device"));
         }
         let mut args = args.clone();
+        if tool == "relay_send" {
+            for key in ["to", "lane", "kind"] {
+                let value = args.get(key).and_then(Value::as_str);
+                if value.is_some_and(|v| v.len() > MAX_LABEL) {
+                    return Err(format!("{key} is longer than {MAX_LABEL} bytes"));
+                }
+            }
+        }
         let key = match tool {
             "relay_send" => "sender",
             "relay_inbox" | "relay_consume" | "relay_await" => "agent",
@@ -115,6 +128,11 @@ impl Device {
         }
         let suffix = format!("@{}", self.name);
         let bare = given.strip_suffix(&suffix).unwrap_or(given);
+        if bare.len() + suffix.len() > MAX_LABEL {
+            return Err(format!(
+                "{key} is longer than {MAX_LABEL} bytes, {suffix} included"
+            ));
+        }
         if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_graphic() && b != b'@') {
             return Err(format!(
                 "{key} {given:?} is not a name on this device: use name or name{suffix}"
@@ -127,11 +145,23 @@ impl Device {
 
 /// A tool that works on the database, for a device. The arguments come from
 /// qualify.
-pub async fn run(_device: &Device, tool: &str, args: Value) -> Result<Value, String> {
+pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, String> {
+    /// One send at a time, from the count to the insert.
+    static SENDING: Mutex<()> = Mutex::new(());
     let tool = tool.to_string();
+    let suffix = format!("@{}", device.name);
     let slot = DB_SLOTS.acquire().await.expect("never closed");
     let work = move || {
         let _slot = slot;
+        if tool != "relay_send" {
+            return queue::op_sync(&tool, &args);
+        }
+        let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if queue::unconsumed_from(&suffix)? >= UNCONSUMED_PER_DEVICE {
+            return Err(OpError::Refused(format!(
+                "{UNCONSUMED_PER_DEVICE} messages from this device are not consumed yet, the most it may have"
+            )));
+        }
         queue::op_sync(&tool, &args)
     };
     tokio::task::spawn_blocking(work)
