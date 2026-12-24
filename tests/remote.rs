@@ -883,8 +883,10 @@ fn a_task_of_another_device_does_not_exist() {
 fn one_device_has_48_responses_open_and_the_others_do_not_notice() {
     let _one = MANY_SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
     let relay = Relay::start(Some(GOOD));
-    let laptop = relay.device(LAPTOP).open();
-    let streams: Vec<(u16, TcpStream)> = (0..60).map(|_| laptop.stream()).collect();
+    // Two sessions, because rmcp ends the oldest of more than 33 in one.
+    let laptops = [relay.device(LAPTOP).open(), relay.device(LAPTOP).open()];
+    let streams: Vec<(u16, TcpStream)> = (0..60).map(|n| laptops[n % 2].stream()).collect();
+    let laptop = &laptops[0];
     let count = |status| streams.iter().filter(|(s, _)| *s == status).count();
     assert_eq!((count(200), count(503)), (48, 12));
     assert_eq!(laptop.health(), 503);

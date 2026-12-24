@@ -174,8 +174,9 @@ exist, and the local port works as before.
 To revoke a device, take it out of `devices`: the file is read on every
 request, so its next request gets 401. What it still has open ends within a
 minute: a wait returns an error instead of the mail, a stream stops. A new
-token for the same name does the same to the old one. No restart. `port` and `host` do need one. While the
-file is missing or invalid, every remote request gets 401.
+token for the same name does the same to the old one. No restart. `port` and
+`host` do need one. While the file is missing or invalid, every remote request
+gets 401.
 
 A device acts as `<name>@<device>` and nobody else: `orch-foo` with the
 laptop's token is `orch-foo@laptop`, as sender and as reader. It has
