@@ -593,6 +593,44 @@ if [ "$held" = "$LIVE" ] && [ -z "$early" ] && grep -q -- -f "$Q/stat.log" && [ 
 else
   bad "lock replaced during stat" "held=$held want=$LIVE early=$early rc=$r1 ran=$(ran) err=$(cat "$Q/x.err")"
 fi
+
+# 31. Cygwin's ps, the one of Git Bash, has no -o. Its `ps -e` can put a status
+#     letter before the PID, and every line here names the holder's pid in the
+#     columns after it: only the PID column counts. A dead lock is cleared (#50).
+mkdir -p "$TMP/cygps"
+cat >"$TMP/cygps/ps" <<EOF
+#!/bin/sh
+[ "\$1" = -e ] || { echo "ps: unknown option -- o" >&2; exit 1; }
+echo asked >>"\$Q/pse.log"
+echo "      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND"
+$(command -v ps) -A -o pid= | awk -v h="\$(cat "\$Q/lock/pid" 2>/dev/null)" '{ printf "S %7d %7d %7d %10d  ?  197609 12:00:00 /usr/bin/sh\n", \$1, h, h, h }'
+EOF
+chmod +x "$TMP/cygps/ps"
+scene cygdead
+call x "$TMP/cygps:$ABLE"; P1=$CPID
+cleared 8; c=$?
+[ $c -eq 0 ] || rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$c$r1" = 00 ] && [ -s "$Q/pse.log" ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+  ok "a ps without -o: a dead lock is cleared (#50)"
+else
+  bad "ps without -o, dead holder" "cleared=$c rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
+fi
+
+# 32. The same ps, live holder: it keeps its lock (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene cyglive "$LIVE"
+call x "$TMP/cygps:$ABLE"; P1=$CPID
+sleep 2
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ -s "$Q/pse.log" ] && [ "$r1" = 0 ] && [ "$(ran)" = "x " ]; then
+  ok "a ps without -o: a live holder keeps its lock (#50)"
+else
+  bad "ps without -o, live holder" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
