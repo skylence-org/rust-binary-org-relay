@@ -234,6 +234,20 @@ spawn
 FLEET=$REAL
 [ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] \
   && ok "called through symlinks, relative ones included, spawn works" || bad "symlink" "rc=$RC out=$OUT"
+# A link target can go through a directory symlink and then "..", which the
+# kernel resolves from where that symlink points. "last": such a path is the
+# script itself. "loop": it is one more link, a relative one.
+mkdir -p "$TMP/deep/sub" "$TMP/deep/hop"
+ln -s "$(cd "$HERE/.." && pwd)" "$TMP/links/tests"; ln -s tests/../scripts/fleet-ctl "$TMP/links/last"
+ln -s "$TMP/links/abs" "$TMP/deep/hop/abs"; ln -s abs "$TMP/deep/hop/fleet-ctl"
+ln -s "$TMP/deep/sub" "$TMP/links/sub"; ln -s sub/../hop/fleet-ctl "$TMP/links/loop"
+for l in last loop; do
+  FLEET="$TMP/links/$l"
+  spawn
+  FLEET=$REAL
+  [ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] \
+    && ok "called through a directory symlink and .. ($l), spawn works" || bad "directory symlink, $l" "rc=$RC out=$OUT"
+done
 
 echo "fleet-ctl: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
