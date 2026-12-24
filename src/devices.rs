@@ -804,7 +804,7 @@ impl Remote {
                     return;
                 }
             }
-            let (strangers, why) = {
+            let (mut strangers, why) = {
                 // The lock first: who logged in before this is in both.
                 let open = self.open.lock().unwrap();
                 let devices = self.devices();
@@ -829,6 +829,9 @@ impl Remote {
             // A wait first, while its response can still carry the reason.
             self.end(&[Open::Call, Open::Task], &strangers, why);
             tokio::time::sleep(LAST_WORDS).await;
+            // Who is back in the file by now keeps the connection.
+            let known = self.devices().ok().flatten().unwrap_or_default();
+            strangers.retain(|s| !known.iter().any(|d| d.is(s)));
             self.end(&[Open::Connection], &strangers, why);
         }
     }

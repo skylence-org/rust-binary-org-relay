@@ -2054,3 +2054,32 @@ fn the_last_48_missed_answers_of_a_device_are_remembered() {
     assert!(!told(&missed[0]), "the oldest one makes room");
     assert!(missed[1..].iter().all(|last| told(last)));
 }
+
+/// The file is gone at one check and back before the connections are closed.
+#[test]
+fn a_device_that_is_back_in_time_keeps_its_connection() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_CHECK_S", "4");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    let mut idle = TcpStream::connect(("127.0.0.1", relay.remote)).unwrap();
+    let ask =
+        format!("GET /health HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {PHONE}\r\n\r\n");
+    idle.write_all(ask.as_bytes()).unwrap();
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| {
+            let args = json!({"agent": "orch-wait", "timeout_s": 60});
+            relay.device(PHONE).open().call("relay_await", args)
+        });
+        wait_for(&relay, "orch-wait@phone");
+        std::fs::remove_file(relay.dir.join("remote.json")).unwrap();
+        // Its end is the check that found nothing; the connections have 2 s more.
+        wait.join().unwrap().unwrap_err();
+        relay.configure(GOOD);
+    });
+    assert!(!ends(&mut idle, Duration::from_secs(4)));
+    idle.write_all(ask.as_bytes()).unwrap();
+    read_within(&idle, Duration::from_secs(10));
+    let mut answer = [0; 12];
+    idle.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+}
