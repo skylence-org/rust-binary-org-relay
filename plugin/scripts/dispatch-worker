@@ -300,7 +300,7 @@ while [ -L "$self" ]; do
     *) self=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)/$link ;;
   esac
 done
-HERE=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd)
+HERE=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)
 . "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
 BOARD=""
 if command -v board >/dev/null 2>&1; then
@@ -530,7 +530,7 @@ MARKERS=""
 # cheap tier on a non-mechanical brief; any other non-zero (no board, no jq)
 # leaves the lane ungauged and the dispatch proceeds as it always did.
 GAUGE=""
-TG="$(dirname "$0")/tier-gauge"
+TG="$HERE/tier-gauge"
 
 # Where jev looks for a key, in its order: env, key file, macOS Keychain.
 have_gauge_key() {
@@ -1208,7 +1208,7 @@ $HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
 # conductor. Soft dependency: skipped without a --wake-target or the plugin;
 # the fallback-wait doctrine covers that org.
 WAKER="skipped"
-WCTL="$(dirname "$0")/waker-ctl"
+WCTL="$HERE/waker-ctl"
 if [ -n "$WAKE_TARGET" ] && [ -x "$WCTL" ] && "$WCTL" present 2>/dev/null; then
   if "$WCTL" register --pane "$pane_id" --lane "$NAME" --target "$WAKE_TARGET" ${TODO:+--todo "$TODO"} ${BEAT_NOTE:+--beat-note "$BEAT_NOTE"} >/dev/null 2>&1; then
     WAKER="registered"
