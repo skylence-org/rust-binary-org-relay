@@ -300,7 +300,7 @@ while [ -L "$self" ]; do
     *) self=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)/$link ;;
   esac
 done
-HERE=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd)
+HERE=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)
 . "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
 BOARD=""
 if command -v board >/dev/null 2>&1; then

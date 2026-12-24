@@ -55,7 +55,7 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-PLUGIN=$(cd "$HERE/../.." && pwd)
+PLUGIN=$(cd -P "$HERE/../.." && pwd)   # -P: dispatch-worker names its own directory by the physical path
 DW="$PLUGIN/scripts/dispatch-worker"
 # The role skills are plugin skills, next to herdr-setup.
 SKILLS="${ORG_SKILLS_DIR:-$PLUGIN/skills}"
@@ -991,6 +991,17 @@ mkdir -p "$TMP/links" "$TMP/far"
 ln -s "$DW" "$TMP/links/abs"; ln -s abs "$TMP/links/same"; ln -s ../links/same "$TMP/far/dispatch-worker"
 DW="$TMP/far/dispatch-worker" dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
 [ $RC -eq 0 ] && grep -q '^agent start lane-a ' "$HERDR_STUB_LOG" && ok "called through symlinks, relative ones included, the dispatch works" || bad "symlink" "rc=$RC err=$ERR"
+# A link target can go through a directory symlink and then "..", which the
+# kernel resolves from where that symlink points. "last": such a path is the
+# script itself. "loop": it is one more link, a relative one.
+mkdir -p "$TMP/deep/sub" "$TMP/deep/hop"
+ln -s "$PLUGIN/tests" "$TMP/links/tests"; ln -s tests/../scripts/dispatch-worker "$TMP/links/last"
+ln -s "$DW" "$TMP/deep/hop/abs"; ln -s abs "$TMP/deep/hop/dispatch-worker"
+ln -s "$TMP/deep/sub" "$TMP/links/sub"; ln -s sub/../hop/dispatch-worker "$TMP/links/loop"
+for l in last loop; do
+  DW="$TMP/links/$l" dw --name lane-a --todo lane-a --no-gauge -- --permission-mode bypassPermissions
+  [ $RC -eq 0 ] && grep -q '^agent start lane-a ' "$HERDR_STUB_LOG" && ok "called through a directory symlink and .. ($l), the dispatch works" || bad "directory symlink, $l" "rc=$RC err=$ERR"
+done
 # Placement needs the caller's pane. A shell that is not the orchestrator's
 # pane (an MCP tool shell, a daemon) has HERDR_PANE_ID empty; the split then
 # went to whatever pane herdr picked, in another workspace.
