@@ -755,6 +755,15 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_of_a_device_are_those_of_the_description_without_operator() {
+        let tools = tool_defs();
+        let send = &tools[1]["inputSchema"]["properties"]["kind"]["description"];
+        let listed = send.as_str().unwrap().split(" | ");
+        let listed: Vec<&str> = listed.filter(|k| *k != "operator").collect();
+        assert_eq!(listed, devices::KINDS);
+    }
+
+    #[test]
     fn a_new_task_costs_the_same_after_2000_others() {
         let mut owners = TaskOwners::default();
         let start = Instant::now();

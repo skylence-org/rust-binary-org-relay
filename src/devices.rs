@@ -57,6 +57,13 @@ pub const TOOLS: &[&str] = &[
     "relay_status",
 ];
 
+/// The kinds of message a device may send: those the description of relay_send
+/// lists, without operator. The label is all this is about. A device can still
+/// write anything in a body; the guide tells the reader what to make of it.
+pub const KINDS: &[&str] = &[
+    "doorbell", "ring", "blocker", "incident", "peer", "question", "answer", "job", "other",
+];
+
 const MIN_TOKEN_LEN: usize = 32;
 const REFUSAL_LOG_S: u64 = 60;
 
@@ -115,18 +122,18 @@ impl Device {
         }
         let mut args = args.clone();
         if tool == "relay_send" {
-            for key in ["to", "lane", "kind"] {
+            for key in ["to", "lane"] {
                 let value = args.get(key).and_then(Value::as_str);
                 if value.is_some_and(|v| v.len() > MAX_LABEL) {
                     return Err(format!("{key} is longer than {MAX_LABEL} bytes"));
                 }
             }
-            // Only the letters count, so that no space, case or invisible
-            // character makes a second spelling.
-            let kind = args.get("kind").and_then(Value::as_str).unwrap_or_default();
-            let letters: String = kind.chars().filter(char::is_ascii_alphabetic).collect();
-            if letters.eq_ignore_ascii_case("operator") {
-                return Err("a device cannot send kind operator: it is not the operator".into());
+            let kind = args.get("kind").and_then(Value::as_str).map(str::trim);
+            if kind.is_some_and(|k| !k.is_empty() && !KINDS.contains(&k)) {
+                return Err(format!(
+                    "a device sends one of these kinds: {}",
+                    KINDS.join(", ")
+                ));
             }
         }
         let key = match tool {
