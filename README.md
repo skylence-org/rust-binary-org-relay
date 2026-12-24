@@ -205,7 +205,7 @@ Limits, so that a device cannot stop the relay for everybody else:
 | open responses (more get 503), running calls, open tasks | 48 of each per device |
 | sessions | 32 per device, one more closes the oldest |
 | a message | body 128 KiB; names and `lane` 128 bytes; every `kind` but `operator` |
-| a request | 256 KiB with a message, else 32 KiB; 256 brackets and colons and 1200 commas outside strings (more get 413) |
+| a request | 256 KiB with a message, else 32 KiB; 256 brackets and colons and 1200 commas outside strings (more get 413); path and headers 4 KiB, counting those the daemon reads (more get 431) |
 | an answer with messages | the oldest that fit in 1 MiB, at most 100, at least one |
 | messages nobody has consumed | 500 or 8 MiB per device |
 | messages in the database, consumed or not | 64 MiB per device, each counted with 4 KiB on top |

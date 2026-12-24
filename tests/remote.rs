@@ -1197,6 +1197,23 @@ fn a_request_that_grows_in_memory_is_refused() {
     assert_eq!(laptop.inbox("a")[0]["body"], text.as_str());
 }
 
+#[test]
+fn what_goes_on_of_a_request_head_is_short() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let long = "x".repeat(5000);
+    for (name, value, status) in [
+        ("Mcp-Name", &long[..], 431),
+        ("Mcp-Name", &long[..1000], 200),
+        ("X-Other", &long[..], 200),
+    ] {
+        let answer = laptop.http("GET", "/health", &[(name, value)], "");
+        assert_eq!(answer.status, status, "{name}, {} bytes", value.len());
+    }
+    let path = format!("/{long}");
+    assert_eq!(laptop.http("GET", &path, &[], "").status, 431);
+}
+
 /// One session, 200 reads of a full inbox: 16 MB each before there was a limit.
 #[test]
 #[cfg(target_os = "linux")]
