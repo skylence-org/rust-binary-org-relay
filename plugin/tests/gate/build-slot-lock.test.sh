@@ -520,7 +520,8 @@ else
 fi
 
 # 28. A caller that lost its claim to another one neither moves the lock nor
-#     removes the claim that is there now. Once that claim is gone it goes on.
+#     removes the claim that is there now, also when a TERM ends it right then
+#     (#50). Once that claim is gone a caller goes on.
 scene lost
 export BUILD_SLOT_TEST_PAUSE_AFTER_READ=2
 call slow "$ABLE"; P1=$CPID
@@ -534,6 +535,38 @@ if [ "$kept" = 1 ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$r1" = 0 ] && [ 
   ok "a caller that lost its claim leaves the lock and the new claim alone, then goes on (#48)"
 else
   bad "lost claim" "kept=$kept moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left)"
+fi
+scene lostterm
+export BUILD_SLOT_TEST_PAUSE_AFTER_READ=3
+call slow "$ABLE"; P1=$CPID
+unset BUILD_SLOT_TEST_PAUSE_AFTER_READ
+owner=$(cat "$Q/lock.claim.$(id -u)" 2>/dev/null)
+rm -f "$Q/lock.claim.$(id -u)"; echo 1 >"$Q/lock.claim.$(id -u)"
+kill -TERM "$P1"; wait "$P1"; r1=$?
+kept=$(cat "$Q/lock.claim.$(id -u)" 2>/dev/null)
+if [ "$owner" = "$P1" ] && [ "$r1" = 143 ] && [ "$kept" = 1 ] && [ -z "$(ran)" ]; then
+  ok "a caller that lost its claim and gets a TERM leaves the new claim alone (#50)"
+else
+  bad "lost claim, TERM" "owner=$owner want=$P1 rc=$r1 kept=$kept ran=$(ran)"
+fi
+
+# 29. A ps that fails once, on each caller's first call, says nothing about the
+#     holder either: callers keep off a live lock (#50).
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene psfail1 "$LIVE"
+mkdir -p "$TMP/psfail1"
+printf '#!/bin/sh\nmkdir "$Q/ps.$ME" 2>/dev/null && exit 1\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/psfail1/ps"
+chmod +x "$TMP/psfail1/ps"
+call x1 "$TMP/psfail1:$ABLE"; P1=$CPID; call x2 "$TMP/psfail1:$ABLE"; P2=$CPID
+sleep 7
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran); failed=$(ls -d "$Q"/ps.* 2>/dev/null | grep -c .)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?; wait "$P2"; r2=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$failed" = 2 ] && [ "$r1$r2" = 00 ] && [ "$(ran)" = "x1 x2 " ] && [ ! -s "$Q/over.log" ]; then
+  ok "a ps that fails once does not make a live holder dead (#50)"
+else
+  bad "ps fails once" "held=$held want=$LIVE moves=$moves early=$early failed=$failed rc=$r1$r2 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log")"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"

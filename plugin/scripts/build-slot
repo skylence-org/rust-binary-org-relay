@@ -77,8 +77,9 @@ TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
 TICKET=""
 mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
 CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
-# The claim (see claim) names its owner. Only the owner removes it or relies on
-# it: another caller may have judged it aged and removed it meanwhile.
+# The claim (see claim) names its owner. A caller releases it or relies on it
+# only while it is the owner: another caller may have judged it aged and removed
+# it meanwhile.
 mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
 unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
 trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -116,9 +117,11 @@ claim() {
 judge() {
   VERDICT=live
   # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
-  # live holder of another user (the CI runner) read as dead. A ps that does
-  # not see this shell either is broken and says nothing about the holder.
-  if [ -n "$1" ] && ! ps -p "$1" >/dev/null 2>&1 && ps -p $$ >/dev/null 2>&1; then VERDICT=dead; return 0; fi
+  # live holder of another user (the CI runner) read as dead. One call asks for
+  # both pids: a ps that does not show this shell either is broken and says
+  # nothing about the holder, and two calls can fail apart (#50).
+  seen=" $(ps -o pid= -p "$1" -p $$ 2>/dev/null | tr -s ' \n' '  ') "
+  if [ -n "$1" ]; then case "$seen" in *" $1 "*) ;; *" $$ "*) VERDICT=dead; return 0 ;; esac; fi
   # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
   # filesystem report, so a BSD-first chain never fell back on Linux and the
   # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
