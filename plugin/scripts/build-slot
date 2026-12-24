@@ -4,6 +4,10 @@
 #        build-slot --priority REASON <command> [args...]
 #        build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ...
 # mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
+# A lock taken through lock_path holds the pid of the skyline daemon: it looks alive
+# as long as the daemon runs, also when its command hangs or left a child behind.
+# The first waiter names the pid, age and command of the holder, and says it again
+# every 10 minutes once the lock is older than BUILD_SLOT_STALE.
 # Callers get the slot in arrival order (the ticket queue below).
 #
 # --priority REASON is for release workflows and for what the operator names,
@@ -116,7 +120,18 @@ if [ "$WORKER" -eq 1 ]; then
     exit 3
   fi
 fi
-announced=0
+announced=0; said=0
+# Who holds the lock (pid $1): once, and every 10 minutes while the lock is older than
+# STALE. judge leaves it to a holder that is alive at any age, so somebody has to look.
+say_waiting() {
+  wnow=$(date +%s); wmt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null) || wmt=$wnow
+  if [ "$announced" -ne 0 ]; then
+    [ $((wnow - wmt)) -gt "$STALE" ] && [ $((wnow - said)) -ge "${BUILD_SLOT_TEST_REPEAT:-600}" ] || return 0
+  fi
+  who=$(ps -o etime= -o command= -p "$1" 2>/dev/null | LC_ALL=C awk 'NF > 1 { e = $1; sub(/^ *[^ ]+ +/, ""); print "running for " e ": " substr($0, 1, 160) }')
+  echo "build-slot: waiting for $LOCK, $(((wnow - wmt) / 60)) min old (held by pid ${1:-unknown}${who:+, $who})" >&2
+  announced=1; said=$wnow
+}
 # Arrival order. Waiters used to race for the slot every 5 s, so who ran next
 # was chance: a CI job waited 35 min while callers that arrived 26 min after
 # it ran (measured 2026-12-23). Each caller drops a ticket named
@@ -324,10 +339,7 @@ while :; do
     continue
   fi
   unclaim
-  if [ "$announced" -eq 0 ]; then
-    echo "build-slot: waiting for $LOCK (held by pid ${pid:-unknown})" >&2
-    announced=1
-  fi
+  say_waiting "$pid"
   sleep 5
 done
 [ -z "$TICKET" ] || rm -f "$TICKET"   # holding the slot: the next ticket is first now
