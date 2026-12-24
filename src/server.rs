@@ -608,6 +608,27 @@ mod tests {
     }
 
     #[test]
+    fn the_device_comes_from_each_request_and_none_is_a_refusal() {
+        use crate::devices::tests::{device, remote};
+        let srv = RelayServer::for_devices(Arc::new(remote(Arc::default())));
+        for name in ["laptop", "phone"] {
+            let mut parts = parts_with_headers(&[("mcp-session-id", "the same one")]);
+            parts.extensions.insert(device(name));
+            let mut ext = rmcp::model::Extensions::new();
+            ext.insert(parts);
+            assert_eq!(srv.device(&ext).ok().flatten().unwrap().name, name);
+        }
+        let mut anonymous = rmcp::model::Extensions::new();
+        assert!(srv.device(&anonymous).is_err());
+        anonymous.insert(parts_with_headers(&[]));
+        assert!(srv.device(&anonymous).is_err());
+        assert!(srv.check_task("any", &anonymous).is_err());
+        assert!(RelayServer::new()
+            .device(&anonymous)
+            .is_ok_and(|d| d.is_none()));
+    }
+
+    #[test]
     fn guide_gate_refuses_each_messaging_tool_when_unread() {
         let srv = RelayServer::new();
         for tool in ALL_GATED {

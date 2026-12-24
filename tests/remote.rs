@@ -747,6 +747,7 @@ fn a_task_of_another_device_does_not_exist() {
         relay.device(LAPTOP).with_tasks().open(),
     ] {
         let task = laptop.call("relay_await", args.clone()).unwrap();
+        assert!(task.to_string().contains("orch-foo@laptop"), "{task}");
         let task = json!({"taskId": task["taskId"].as_str().expect("a task")});
         let on_mac = relay
             .on_mac()

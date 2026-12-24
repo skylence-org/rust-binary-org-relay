@@ -408,14 +408,25 @@ pub async fn start(local_port: u16) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rmcp::transport::streamable_http_server::session::SessionManager;
 
-    fn device(name: &str) -> Device {
+    pub(crate) fn device(name: &str) -> Device {
         Device {
             name: name.into(),
             token: "0123456789abcdef0123456789abcdef".into(),
+        }
+    }
+
+    pub(crate) fn remote(sessions: Arc<LocalSessionManager>) -> Remote {
+        Remote {
+            path: PathBuf::new(),
+            local_port: 0,
+            host: String::new(),
+            sessions,
+            owners: Mutex::default(),
+            refused: Mutex::default(),
         }
     }
 
@@ -461,14 +472,7 @@ mod tests {
     #[tokio::test]
     async fn the_owner_of_a_session_is_forgotten_when_it_ends() {
         let sessions = Arc::new(LocalSessionManager::default());
-        let remote = Remote {
-            path: PathBuf::new(),
-            local_port: 0,
-            host: String::new(),
-            sessions: sessions.clone(),
-            owners: Mutex::default(),
-            refused: Mutex::default(),
-        };
+        let remote = remote(sessions.clone());
         let (id, _transport) = sessions.create_session().await.unwrap();
         let header = HeaderValue::from_str(&id).unwrap();
         remote
