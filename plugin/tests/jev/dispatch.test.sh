@@ -1249,6 +1249,13 @@ for T in two-a two-b; do
   dw --resume "$T" --name "rev-$T"
   [ $RC -eq 0 ] && start1 | grep -q "^agent start rev-$T .* --resume $IR " && [ "$(meta "$T")" = "$m0" ] && ok "Q1 $who: --name brings back the reviewer, the owner of the todo stays" || bad "Q1 reviewer $who" "rc=$RC err=$ERR start=$(start1) meta=$(meta "$T")"
 done
+# Q2: somebody else on the todo, named or not.
+lane lane-t; HERDR_STUB_AGENTS=$AL dw --park lane-t; BEFORE=$(now_is)
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t2: lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"lane-t2"' w1:p5 working "$UX")") dw --resume lane-t; not_back "Q2 another name on the same todo: refused" "pane w1:p5 (lane-t2: lane-t)"
+HERDR_STUB_AGENTS=$(lst agents "$(ag null w1:p5 working "")") dw --resume lane-t; not_back "Q2 the lane's own pane, its agent without a name: refused" "pane w1:p5 (lane-t: lane-t)"
+HERDR_STUB_PANES='not json' dw --resume lane-t; not_back "Q2 pane list is no JSON: refused" "pane list could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t: lane-t")" "$(pn w1:p6 "zz: my-lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p6 working "$UX")") dw --resume lane-t
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q2 an empty pane of the lane and an agent on another todo: resumed" || bad "Q2 control" "rc=$RC err=$ERR"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"

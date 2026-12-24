@@ -239,7 +239,8 @@
 # comments since you were parked, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
 # Refused (exit 2, nothing split; the message has the --replacer command): the
-# name or the session is live, or herdr's list cannot be read; the lane tree or
+# name or the session is live, a pane of the workspace labelled '<anyone>: SLUG'
+# holds an agent, or herdr's lists cannot be read; the lane tree or
 # the transcript (~/.claude/projects/*/<uuid>.jsonl) is missing; the first pointer
 # in the transcript names another todo; the todo is verified or complete.
 #
@@ -592,6 +593,18 @@ if [ -n "$RESUME" ]; then
       *) refuse_resume "$who is live in pane $at" ;;
     esac
   done
+  # Anybody else on this todo, by the pane labels: under another name, or an agent
+  # herdr has not named (yet).
+  at=$( { $HERDR pane list --workspace "$HERDR_WORKSPACE_ID" && $HERDR agent list; } 2>/dev/null | jq -rs --arg t ": $TODO" '
+    if (.[0].result.panes | type) != "array" or (.[1].result.agents | type) != "array" then error("no lists") else
+      [.[1].result.agents[].pane_id] as $live
+      | [.[0].result.panes[] | select((.label // "") | endswith($t)) | select(.pane_id | IN($live[]))]
+      | .[0] | if . == null then "none" else "\(.pane_id) (\(.label))" end end' 2>/dev/null) || at=""
+  case "$at" in
+    none) ;;
+    "") refuse_resume "herdr's pane list could not be read, so nothing says that nobody else is on this todo" ;;
+    *) refuse_resume "an agent is live in pane $at" ;;
+  esac
 fi
 if [ "$REPLACER" -eq 1 ]; then
   [ -z "$PROMPT" ] || { echo "dispatch-worker: --replacer builds its own pointer; drop --prompt." >&2; exit 2; }
