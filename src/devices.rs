@@ -11,7 +11,9 @@
 //!
 //! Whatever happens on this port, the local one keeps working. So everything
 //! a device or a stranger can pile up here has a limit: connections, open
-//! responses, running calls, tasks, and database files in use at one time.
+//! responses, running calls, tasks, sessions, database files in use at one time,
+//! and the bytes of requests, answers and stored messages. The constants below
+//! are all of them.
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -1165,6 +1167,63 @@ pub(crate) mod tests {
         assert!(gone.is_err());
         let told = tokio::time::timeout(Duration::from_secs(5), told).await;
         assert!(told.unwrap().is_ok());
+    }
+
+    /// The client hangs up when rmcp has made the session and the gate does not
+    /// know it yet. The lock on the sessions is fair, so this test can stand
+    /// between the two.
+    #[tokio::test]
+    async fn a_session_has_an_owner_though_its_client_hung_up() {
+        let dir = std::env::temp_dir().join(format!("org-relay-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("remote.json");
+        let token = device("laptop").token;
+        let config = json!({"port": 1, "host": "relay.test", "devices": {"laptop": token}});
+        std::fs::write(&path, config.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (router, remote) = router(path, 0, "relay.test".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, (router, remote.clone())));
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}}})
+        .to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: relay.test\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        );
+        let moment = Duration::from_millis(500);
+
+        let before = remote.sessions.sessions.read().await;
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        std::io::Write::write_all(&mut client, request.as_bytes()).unwrap();
+        tokio::time::sleep(moment).await;
+        let mut between = Box::pin(remote.sessions.sessions.write());
+        assert!(tokio::time::timeout(moment, &mut between).await.is_err());
+        drop(before);
+        let made = between.await;
+        assert_eq!(made.len(), 1, "rmcp has made it");
+        drop(client);
+        tokio::time::sleep(moment).await;
+        drop(made);
+        let mut owned = 0;
+        for _ in 0..50 {
+            owned = remote.with_owners(|owners| owners.len()).await;
+            if owned == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(owned, 1);
     }
 
     #[test]
