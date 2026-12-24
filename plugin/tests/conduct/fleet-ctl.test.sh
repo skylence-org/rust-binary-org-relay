@@ -17,7 +17,9 @@ LOG="$TMP/log"
 # holds the new agent from read STUB_LISTED_AT on (default 1); until then rename
 # and wait answer agent_not_found at once. After `pane run` STUB_LIST_FAIL makes
 # `agent list` fail, STUB_EXITS drops the agent once it was waited for, and
-# STUB_RENAME_FAIL refuses the rename as herdr does.
+# STUB_RENAME_FAIL refuses the rename as herdr does. STUB_FIRST_LIST spoils only
+# the first `agent list`: fail exits 1, error answers without a list, empty prints
+# nothing.
 # STUB_TRUST puts the folder-trust dialog up, in the real frame of
 # frame-trust-no.txt, which draws only the selected row: no / yes is the
 # preselected row, never redraws on every read, deaf ignores enter. Any move key
@@ -46,6 +48,10 @@ screen() {
 ran() { grep -q '^\[pane\]\[run\]' "$STUB_LOG"; }
 case "$1 $2" in
   "agent list")
+    if [ -n "${STUB_FIRST_LIST:-}" ] && [ "$(grep -c '^\[agent\]\[list\]' "$STUB_LOG")" = 1 ]; then
+      case $STUB_FIRST_LIST in fail) echo 'herdr socket not reachable' >&2; exit 1 ;; error) echo '{"error":{"code":"internal"}}' ;; esac
+      exit 0
+    fi
     if ran && [ -n "${STUB_LIST_FAIL:-}" ]; then echo 'herdr socket not reachable' >&2; exit 1; fi
     if ran && { [ "$(screen)" = gone ] || { [ -n "${STUB_EXITS:-}" ] && grep -q '^settled' "$STUB_LOG"; }; }; then echo '{"result":{"agents":[]}}'; exit 0; fi
     case $(screen) in started) st=working ;; starting) st=unknown ;; *) st=blocked ;; esac
@@ -188,6 +194,11 @@ spawn
 [ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] && [ "$(field .name)" = orch-old ] && [ "$(field .pane_id)" = w1:p1 ] \
   && ok "a running orch-* agent at that cwd is reported" || bad "already running" "rc=$RC out=$OUT"
 [ "$(cat "$LOG")" = '[agent][list]' ] && ok "and nothing is created" || bad "created anyway" "$(cat "$LOG")"
+for how in fail error empty; do
+  spawn STUB_FIRST_LIST=$how
+  [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'agent list could not be read.*Nothing was created' && [ "$(cat "$LOG")" = '[agent][list]' ] \
+    && ok "the first agent list cannot be read ($how) while a conductor runs there: exit 1, nothing is created" || bad "first list, $how" "rc=$RC out=$OUT log=$(cat "$LOG")"
+done
 sed -i.bak 's/orch-old/lead-x/' "$TMP/agents"; ARGS="--name lead-x"
 spawn
 [ "$RC" -eq 0 ] && [ "$(field .already_running)" = true ] && [ "$(field .name)" = lead-x ] && [ "$(cat "$LOG")" = '[agent][list]' ] \

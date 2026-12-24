@@ -33,7 +33,9 @@
 #
 # spawn exits 1, with one line on stderr that names the pane, when the trust
 # dialog was not answered, when herdr lists no agent in the pane, when its agent
-# list cannot be read, and when the rename fails. The pane then stays open.
+# list cannot be read, and when the rename fails. The pane then stays open. When
+# the list cannot be read before the start, spawn exits 1 and creates nothing:
+# only a list that was read can say that no orchestrator runs at --repo.
 #
 # Prints one JSON object on stdout. Requires HERDR_ENV=1 and jq.
 set -eu
@@ -172,9 +174,15 @@ case "$CMD" in
 
     # F1 idempotency: a live agent already at this cwd, named orch-* or --name,
     # means do not spawn a second one (marketplace#89's binary-skyline duplicate).
-    existing=$($HERDR agent list 2>/dev/null | jq -r --arg cwd "$REPO" --arg name "$NAME" \
-      '.result.agents[]? | select(.cwd == $cwd) | select(.name // "" | test("^orch") or . == $name) | "\(.name)\t\(.pane_id)\t\(.workspace_id)"' \
-      | head -1) || existing=""
+    # Only a list that was read can say that none runs, as in pane_agent.
+    agents=$($HERDR agent list 2>/dev/null) || agents=""
+    existing=$(printf '%s' "$agents" | jq -rn --arg cwd "$REPO" --arg name "$NAME" '
+      input | if (.result.agents | type) != "array" then error("no agent list") else .result.agents end
+      | map(select(.cwd == $cwd) | select(.name // "" | test("^orch") or . == $name)) | .[0] // empty
+      | "\(.name)\t\(.pane_id)\t\(.workspace_id)"' 2>/dev/null) || {
+      echo "fleet-ctl spawn: herdr agent list could not be read, so it is not known whether an orchestrator already runs at $REPO. Nothing was created" >&2
+      exit 1
+    }
     if [ -n "$existing" ]; then
       e_name=$(printf '%s' "$existing" | cut -f1)
       e_pane=$(printf '%s' "$existing" | cut -f2)
