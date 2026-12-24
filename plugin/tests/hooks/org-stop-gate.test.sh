@@ -201,6 +201,20 @@ expect_marker "an unquoted | still splits stages after a quoted one" "dispatch l
 reset
 mark Bash '{"command":"echo \"it is\" # a stray \" quote\ndispatch-worker --name w2 --todo l2"}'
 expect_marker "an unbalanced quote on one line does not hide the next line's dispatch" "dispatch l2 w2;"
+# --- --park starts nothing, --resume brings a lane back (marketplace#20): both
+# used to leave "dispatch - -", in flight as long as any peer was unfinished
+idle_peer='{"result":{"agents":[{"pane_id":"p1","name":"orch-test","workspace_id":"w1"},{"pane_id":"p2","name":"w-i","workspace_id":"w1","agent_status":"idle"}]}}'
+reset; agents "$idle_peer"
+mark Bash '{"command":"dispatch-worker --park lane-a --why \"waits on review\""}'
+expect_marker "a typed --park leaves no mark" ""
+reset
+mark Bash '{"command":"dispatch-worker --resume lane-a --prompt \"the review is in\""}'
+expect_marker "a typed --resume records its slug" "dispatch lane-a lane-a;"
+agents "$idle_peer"; msg 2099-01-01T00:00:00Z lane-a doorbell
+expect_dbg 0 "a resumed lane past its [DONE] is not in flight, an idle peer or not"
+reset
+mark Bash '{"command":"dispatch-worker --name w-s --todo lane-s -- --resume 11111111-1111-4111-8111-111111111111"}'
+expect_marker "a --resume among the agent args is claude's: the dispatch keeps its own keys" "dispatch lane-s w-s;"
 reset
 mark Bash '{"command":"dispatch-worker --help"}'
 expect_marker "dispatch-worker --help leaves no mark" ""

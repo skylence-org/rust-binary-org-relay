@@ -8,7 +8,10 @@
 # on every Bash/skyline_run call and classifies the command text itself, ONE
 # marker line per command stage:
 #   dispatch <todo> <name>  worker started: a dispatch-worker stage records its
-#             --todo slug and --name (`-` when absent); `herdr agent start <n>`
+#             --todo slug and --name (`-` when absent), --resume SLUG the slug as
+#             both (an agent has the name of its todo unless --name says other;
+#             dispatch-worker adds the real name itself), --park nothing: it
+#             starts no agent; `herdr agent start <n>`
 #             records `- <n>`. org-stop-gate.sh matches relay doorbells whose
 #             sender is either key to tell an in-flight lane from a done one.
 #   wait      lifecycle wait armed (herdr agent wait)
@@ -76,8 +79,10 @@ events=$(printf '%s\n' "$cmd" | awk -v q="'" '
       todo = "-"; name = "-"
       for (j = i + 1; j <= n; j++) {
         v = bare(t[j])
-        if (v == "--help" || v == "-h") next
-        if (v == "--todo" && j < n) todo = bare(t[j + 1])
+        if (v == "--") break   # the agent args: a --resume there is claude'"'"'s
+        if (v == "--help" || v == "-h" || v == "--park") next
+        if (v == "--resume" && j < n) { todo = bare(t[j + 1]); if (name == "-") name = todo }
+        else if (v == "--todo" && j < n) todo = bare(t[j + 1])
         else if (v ~ /^--todo=/) todo = substr(v, 8)
         else if (v == "--name" && j < n) name = bare(t[j + 1])
         else if (v ~ /^--name=/) name = substr(v, 8)
