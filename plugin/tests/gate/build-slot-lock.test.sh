@@ -368,8 +368,9 @@ scene() {
   for f in over ran nomv okmv pass; do : >"$Q/$f.log"; done
 }
 # TTL above the 5 s poll: below it a waiting caller's own ticket goes stale.
-call() { # NAME PATH; the pid lands in CPID
-  Q="$Q" ME="$1" PATH="$2" BUILD_SLOT_TICKET_TTL="${TTL:-8}" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" sh -c "$NOTE" >/dev/null 2>"$Q/$1.err" & CPID=$!
+call() { # NAME PATH [build-slot options]; the pid lands in CPID
+  me=$1 path=$2; shift 2
+  Q="$Q" ME="$me" PATH="$path" BUILD_SLOT_TICKET_TTL="${TTL:-8}" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" "$@" sh -c "$NOTE" >/dev/null 2>"$Q/$me.err" & CPID=$!
   PIDS="$PIDS $CPID"
   sleep 1.1   # tickets are named by the second
 }
@@ -534,6 +535,38 @@ if [ "$kept" = 1 ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ "$r1" = 0 ] && [ 
   ok "a caller that lost its claim leaves the lock and the new claim alone, then goes on (#48)"
 else
   bad "lost claim" "kept=$kept moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left)"
+fi
+echo "--- build-slot --priority (marketplace #21) ------------------------------"
+# 29/30. A priority caller takes the slot before every normal caller that
+#     waits; priority callers keep their own arrival order. Its ticket holds
+#     the reason while it waits, a normal ticket is empty.
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene prio "$LIVE"
+call a "$ABLE"; P1=$CPID; call b "$ABLE"; P2=$CPID; call c "$ABLE" --priority release-0.7.1; P3=$CPID
+held=$(cat "$Q/lock.queue"/0*."$P3" 2>/dev/null); normal=$(ls "$Q/lock.queue"/[1-9]*."$P1" "$Q/lock.queue"/[1-9]*."$P2" 2>/dev/null | grep -c .); filled=$(for f in "$Q/lock.queue"/[1-9]*; do [ ! -s "$f" ] || echo "$f"; done)
+said=$(cat "$Q/c.err")
+rm -rf "$Q/lock"; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(ran)" = "c a b " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "a priority caller runs before the normal callers that arrived first; no overlap, no ticket left"
+else
+  bad "priority order" "rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left) err=$(cat "$Q/c.err")"
+fi
+if [ "$held" = release-0.7.1 ] && [ "$normal" = 2 ] && [ -z "$filled" ] && printf '%s' "$said" | grep -q 'priority.*release-0\.7\.1'; then
+  ok "a priority ticket holds its reason and the call says it; normal tickets are empty"
+else
+  bad "priority ticket" "held=$held normal=$normal filled=$filled said=$said"
+fi
+
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene prio2 "$LIVE"
+call a "$ABLE"; P1=$CPID; call c1 "$ABLE" --priority first; P2=$CPID; call c2 "$ABLE" --priority second; P3=$CPID
+rm -rf "$Q/lock"; kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?
+if [ "$r1$r2$r3" = 000 ] && [ "$(ran)" = "c1 c2 a " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "two priority callers run in their own arrival order, then the normal one"
+else
+  bad "two priority callers" "rc=$r1$r2$r3 ran=$(ran) overlap=$(grep -c overlap "$Q/over.log") left=$(left)"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
