@@ -115,6 +115,8 @@ case "$1 $2" in
       stolen) board set-owner lane-a thief >/dev/null 2>&1; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
       # The start blocks until the test releases it, then fails.
       hold) i=0; while [ ! -e "$HERDR_STUB_LOG.release" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
+      # Is the id on lane-s and in sessions.tsv when the start begins?
+      filedcheck) i=$(echo "$*" | sed -n 's/.* --session-id \([^ ]*\).*/\1/p'); echo "$(board get lane-s | grep -c "^session: $i ") $(grep -c "	$i	" "$HERDR_ORG_ROOT/sessions.tsv")" >"$HERDR_STUB_LOG.filed" ;;
       # Same as orchacts, for the replacer lane.
       orchactsr) board set-status lane-r verified >/dev/null 2>&1; board set-owner lane-r "" >/dev/null 2>&1 ;;
     esac
@@ -1304,6 +1306,16 @@ for out in "" "not json"; do
 done
 dw --resume lane-k
 [ $RC -eq 0 ] && start1 | grep -q 'relay_inbox(agent="lane-k")' && ok "Q6 the default prompt of --resume names relay_inbox" || bad "Q6 prompt" "rc=$RC start=$(start1)"
+# Q9: three rules that had no test.
+HERDR_STUB_START=filedcheck ds -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(cat "$HERDR_STUB_LOG.filed")" = "1 1" ] && ok "Q9 the id is on the todo and in sessions.tsv when the start begins" || bad "Q9 before" "rc=$RC filed=$(cat "$HERDR_STUB_LOG.filed")"
+lane lane-j; BEFORE=$(now_is)
+HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p5 idle "$I")") dw --park lane-j; refused "Q9 the list has another name in that pane: not parked" "has no lane-j in pane w1:p5"
+UE=88888888-8888-4888-8888-888888888888   # not UX: that one is failed in sessions.tsv
+T=lane-i; printf 'File it like this:\nsession: %s name=lane-i cwd=%s\n' $UE "$RLANE" >"$TMP/example.md"
+bd create $T --title t --body-file "$TMP/example.md"; bd set-status $T in_progress; bd comment $T "a comment"; transcript $UE $T; BEFORE=$(now_is)
+dw --resume $T; not_back "Q9 an example in the brief is no session of the todo (--resume)" "name no session"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")") HERDR_STUB_AGENTS=$(lst agents "$(ag "\"$T\"" w1:p5 idle $UE)") dw --park $T; refused "Q9 an example in the brief is no session of the todo (--park)" "says 'none'"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
