@@ -864,6 +864,23 @@ if [ "$c$h" = 00 ] && [ "$(ran)" = "started built " ] && [ -z "$(left)" ]; then
 else
   bad "running build" "ended=$c holds=$h ran=$(ran) left=$(left) err=$(cat "$Q/b.err")"
 fi
+
+# 44. The orphan is not the head of the queue: it leaves all the same. Only the
+#     check on every pass can see it, the one before the lock is for the head.
+holder; scene orphan2nd "$LIVE"
+call head "$ABLE"; P1=$CPID
+GITHUB_ACTIONS=true step gone "$ABLE" sh -c "$NOTE"; P2=$CPID
+within 10 passes "$P2" 1
+drop
+within 15 gone "$P2"; c=$?
+tickets=$(ls "$Q/lock.queue" | sed 's/.*\.//' | tr '\n' ' ')
+kill "$P2" 2>/dev/null
+free; wait "$P1"; r1=$?
+if [ "$c" = 0 ] && [ "$tickets" = "$P1 " ] && [ "$r1" = 0 ] && [ "$(ran)" = "head " ] && [ -z "$(left)" ]; then
+  ok "an orphan that is second in the queue leaves it too"
+else
+  bad "orphan, second" "left_in_time=$c tickets=$tickets want=$P1 rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/gone.err")"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
