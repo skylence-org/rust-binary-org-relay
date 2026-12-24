@@ -693,6 +693,30 @@ if [ -d "$Q/once" ] && [ "$r1" = 0 ] && [ "$(grep -c . "$Q/okmv.log")" = 3 ] && 
 else
   bad "stat of the moved-aside lock" "rc=$r1 moves=$(grep -c . "$Q/okmv.log") ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
 fi
+# 36. A `ps -e` that dies halfway: its table has this shell and not the holder,
+#     and it exits 1. That is no verdict: the live holder keeps its lock (#50).
+mkdir -p "$TMP/cutps"
+cat >"$TMP/cutps/ps" <<EOF
+#!/bin/sh
+[ "\$1" = -e ] || exit 1
+echo asked >>"\$Q/pse.log"
+$(command -v ps) -A -o pid= | awk -v h="\$(cat "\$Q/lock/pid" 2>/dev/null)" '\$1 != h { printf "%7d ??  0:00.00 sh\n", \$1 }'
+exit 1
+EOF
+chmod +x "$TMP/cutps/ps"
+sleep 300 >/dev/null 2>&1 & LIVE=$!; PIDS="$PIDS $LIVE"
+scene cutlive "$LIVE"
+call x "$TMP/cutps:$ABLE"; P1=$CPID
+sleep 2
+held=$(cat "$Q/lock/pid" 2>/dev/null); moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+rm -rf "$Q/lock"
+wait "$P1"; r1=$?
+if [ "$held" = "$LIVE" ] && [ "$moves" = 0 ] && [ -z "$early" ] && [ -s "$Q/pse.log" ] && [ "$r1" = 0 ] && [ "$(ran)" = "x " ]; then
+  ok "a ps -e that is cut off halfway does not make a live holder dead (#50)"
+else
+  bad "ps -e cut off" "held=$held want=$LIVE moves=$moves early=$early asked=$(grep -c . "$Q/pse.log" 2>/dev/null) rc=$r1 ran=$(ran)"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

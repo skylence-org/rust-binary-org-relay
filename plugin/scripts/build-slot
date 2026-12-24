@@ -145,7 +145,8 @@ judge() {
     seen=" $(ps -o pid= -p "$1" -p $$ 2>/dev/null | tr -s ' \n' '  ') "
     case "$seen" in
       *" $$ "*) ;;
-      *) seen=" $(ps -e 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { printf "%s ", $i; break } }') " ;;
+      *) all=$(ps -e 2>/dev/null) || all=""   # it failed: the table can be cut off before the holder's row
+         seen=" $(printf '%s\n' "$all" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { printf "%s ", $i; break } }') " ;;
     esac
     case "$seen" in *" $1 "*) ;; *" $$ "*) VERDICT=dead; return 0 ;; esac
   fi
