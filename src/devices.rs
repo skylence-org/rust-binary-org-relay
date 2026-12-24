@@ -73,7 +73,10 @@ pub static DB_SLOTS: Semaphore = Semaphore::const_new(DB_AT_ONCE);
 /// often must not lock itself out.
 const SESSIONS_PER_DEVICE: usize = 32;
 /// Messages of one device that nobody has consumed yet.
-const UNCONSUMED_PER_DEVICE: i64 = 500;
+const UNCONSUMED_PER_DEVICE: usize = 500;
+/// Bytes this process holds for one device at a time: in the bodies of those
+/// messages, in one answer with consumed ones, and in its settled tasks.
+pub const BYTES_PER_DEVICE: usize = 8 * 1024 * 1024;
 /// Bytes in a name or label from a device: they come back in relay_status and in
 /// every audit line.
 const MAX_LABEL: usize = 128;
@@ -162,13 +165,22 @@ pub async fn run(device: &Device, tool: &str, args: Value) -> Result<Value, Stri
     let tool = tool.to_string();
     let suffix = format!("@{}", device.name);
     let slot = DB_SLOTS.acquire().await.expect("never closed");
-    let work = move || {
+    let work = move || -> Result<Value, OpError> {
         let _slot = slot;
+        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+        let all = tool == "relay_inbox" && args.get("include_consumed") == Some(&json!(true));
+        if all && queue::history_bytes(text("agent"))? > BYTES_PER_DEVICE {
+            return Err("the consumed messages of this name are more than 8 MiB, too much for one answer: leave out include_consumed".into());
+        }
         if tool != "relay_send" {
             return queue::op_sync(&tool, &args);
         }
         let _sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if queue::unconsumed_from(&suffix)? >= UNCONSUMED_PER_DEVICE {
+        let (messages, bytes) = queue::unconsumed_from(&suffix)?;
+        if bytes + text("body").len() > BYTES_PER_DEVICE {
+            return Err("messages from this device that are not consumed yet may have 8 MiB together, and this one would pass that".into());
+        }
+        if messages >= UNCONSUMED_PER_DEVICE {
             return Err(OpError::Refused(format!(
                 "{UNCONSUMED_PER_DEVICE} messages from this device are not consumed yet, the most it may have"
             )));

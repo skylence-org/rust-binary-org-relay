@@ -68,9 +68,21 @@ const TASK_OWNER_KEPT: Duration = Duration::from_millis(2 * TASK_TTL_MS + 60_000
 /// once per record.
 #[derive(Default)]
 struct TaskOwners {
-    by_id: HashMap<String, String>,
+    by_id: HashMap<String, TaskOwner>,
     by_age: VecDeque<(Instant, String)>,
+    /// Device -> the bytes of all its records.
+    kept: HashMap<String, usize>,
 }
+
+struct TaskOwner {
+    device: String,
+    /// The task manager holds on to a result until the task expires, and has no
+    /// way to drop one sooner. So it is counted.
+    bytes: usize,
+}
+
+/// What a task costs without a result, rounded up.
+const TASK_BYTES: usize = 1024;
 
 impl TaskOwners {
     /// Returns how many older records it looked at: those it dropped, and one.
@@ -81,13 +93,57 @@ impl TaskOwners {
             if now.duration_since(*at) < TASK_OWNER_KEPT {
                 break;
             }
-            self.by_id.remove(id);
+            if let Some(old) = self.by_id.remove(id) {
+                if let Some(kept) = self.kept.get_mut(&old.device) {
+                    *kept -= old.bytes;
+                }
+            }
             self.by_age.pop_front();
         }
-        self.by_id.insert(task_id.to_string(), device.to_string());
+        let owner = TaskOwner {
+            device: device.to_string(),
+            bytes: TASK_BYTES,
+        };
+        self.by_id.insert(task_id.to_string(), owner);
         self.by_age.push_back((now, task_id.to_string()));
+        *self.kept.entry(device.to_string()).or_default() += TASK_BYTES;
         looked
     }
+
+    fn full(&self, device: &str) -> bool {
+        self.kept
+            .get(device)
+            .is_some_and(|kept| *kept >= devices::BYTES_PER_DEVICE)
+    }
+
+    /// Whether the device has room for this task's result; counted if so.
+    fn settle(&mut self, task_id: &str, bytes: usize) -> bool {
+        let Some(owner) = self.by_id.get_mut(task_id) else {
+            return false;
+        };
+        let kept = self.kept.entry(owner.device.clone()).or_default();
+        if *kept + bytes > devices::BYTES_PER_DEVICE {
+            return false;
+        }
+        owner.bytes += bytes;
+        *kept += bytes;
+        true
+    }
+}
+
+/// The result as the task keeps it. One too big for its device becomes a
+/// pointer to the inbox, where the mail still is.
+fn keep_result(result: CallToolResult, owner: &Option<String>, task_id: &str) -> CallToolResult {
+    if owner.is_none() {
+        return result;
+    }
+    let bytes = serde_json::to_string(&result).map_or(usize::MAX, |s| s.len());
+    let fits =
+        bytes <= devices::BYTES_PER_DEVICE && task_owners().lock().unwrap().settle(task_id, bytes);
+    if fits {
+        return result;
+    }
+    err_result("mail is waiting, but it is too much for a task to keep: read relay_inbox".into())
 }
 
 fn task_owners() -> &'static Mutex<TaskOwners> {
@@ -152,10 +208,10 @@ impl RelayServer {
         let Some(device) = self.device(ext).map_err(|_| unknown())? else {
             return Ok(());
         };
-        if task_owners().lock().unwrap().by_id.get(id) != Some(&device.name) {
-            return Err(unknown());
+        match task_owners().lock().unwrap().by_id.get(id) {
+            Some(owner) if owner.device == device.name => Ok(()),
+            _ => Err(unknown()),
         }
-        Ok(())
     }
 
     fn on_guide_read(&self) {
@@ -454,6 +510,13 @@ impl ServerHandler for RelayServer {
             }
             "relay_await" => {
                 if as_task {
+                    let owner = device.map(|d| d.name);
+                    let full = |d: &String| task_owners().lock().unwrap().full(d);
+                    if owner.as_ref().is_some_and(full) {
+                        let refusal = err_result("the settled tasks of this device fill their 8 MiB; the oldest go within hours. Until then call relay_await without tasks".to_string());
+                        log_access(&name, &args, started, &refusal);
+                        return Ok(refusal.into());
+                    }
                     // SEP-2663 path: materialize the hold as a task and hand
                     // back the handle immediately.
                     let status = args
@@ -467,6 +530,10 @@ impl ServerHandler for RelayServer {
                             .with_poll_interval_ms(2_000)
                             .with_status_message(status),
                         move |ctx| {
+                            if let Some(device) = &owner {
+                                let mut owners = task_owners().lock().unwrap();
+                                owners.add(ctx.task_id(), device, Instant::now());
+                            }
                             Box::pin(async move {
                                 // Coverage for a task-backed hold is the
                                 // TaskCoverGuard, alive only while tasks/get
@@ -478,7 +545,7 @@ impl ServerHandler for RelayServer {
                                     .map(|a| TaskCoverGuard::new(ctx.task_id(), a));
                                 tokio::select! {
                                     out = queue::op_await(&args, false, slots) => match out {
-                                        Ok(v) => Ok(ok_result(v)),
+                                        Ok(v) => Ok(keep_result(ok_result(v), &owner, ctx.task_id())),
                                         Err(e) => Ok(err_result(error_text(e))),
                                     },
                                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
@@ -489,10 +556,6 @@ impl ServerHandler for RelayServer {
                             })
                         },
                     );
-                    if let Some(device) = &device {
-                        let mut owners = task_owners().lock().unwrap();
-                        owners.add(&task.task_id, &device.name, Instant::now());
-                    }
                     return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
                 }
                 // In-call hold: the client (or its harness) owns backgrounding.
@@ -711,6 +774,23 @@ mod tests {
         left.sort();
         assert_eq!(left, ["after", "before"]);
         assert_eq!(owners.by_age.len(), 2);
+        assert_eq!(owners.kept["laptop"], 2 * TASK_BYTES);
+    }
+
+    #[test]
+    fn what_the_tasks_of_a_device_keep_has_a_limit() {
+        let mut owners = TaskOwners::default();
+        let start = Instant::now();
+        let half = devices::BYTES_PER_DEVICE / 2;
+        for id in ["one", "two"] {
+            owners.add(id, "laptop", start);
+        }
+        assert!(owners.settle("one", half));
+        assert!(!owners.settle("two", half), "one KiB each is counted too");
+        assert!(owners.settle("two", half - 2 * TASK_BYTES));
+        assert!(owners.full("laptop") && !owners.full("phone"));
+        owners.add("three", "phone", start + TASK_OWNER_KEPT);
+        assert!(!owners.full("laptop"), "the old ones are gone");
     }
 
     #[test]

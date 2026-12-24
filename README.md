@@ -191,8 +191,9 @@ token, inherits the sessions, tasks and mail of the old one.
 
 Limits: 96 connections for all devices together; per device 48 open responses
 (more get 503), 48 running calls, 48 open tasks, 32 sessions (one more closes
-the oldest) and 500 messages nobody has consumed; names, `lane` and `kind` up to
-128 bytes. A device cannot send kind `operator`.
+the oldest) and 500 messages or 8 MiB that nobody has consumed; names, `lane` and
+`kind` up to 128 bytes. Settled tasks keep up to 8 MiB per device: a bigger
+result says to read the inbox instead. A device cannot send kind `operator`.
 
 A client of the 2026-07-28 protocol that uses neither tasks nor a progress
 token gets no byte of a `relay_await` until it settles, so a proxy in between may

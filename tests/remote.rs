@@ -1027,6 +1027,46 @@ fn a_device_has_at_most_500_messages_unconsumed() {
 }
 
 #[test]
+fn a_device_has_at_most_8_mib_unconsumed_and_never_reads_more_at_once() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let megabyte = "x".repeat(1_000_000);
+    let message =
+        |body: &str| json!({"sender": "a", "to": "a@laptop", "kind": "peer", "body": body});
+    for n in 0..8 {
+        assert_eq!(laptop.post_send(message(&megabyte)).0, 200, "{n}");
+    }
+    let refused = laptop.post_send(message(&megabyte));
+    assert_eq!(refused.0, 400);
+    assert!(refused.1.contains("8 MiB"), "{}", refused.1);
+    assert_eq!(laptop.post_send(message("small")).0, 200);
+    assert_eq!(relay.on_mac().post_send(message(&megabyte)).0, 200);
+
+    // A task does not keep them all: it points to the inbox.
+    let tasks = relay.device(LAPTOP).with_tasks();
+    let args = json!({"agent": "a", "timeout_s": 5});
+    let task = tasks.call("relay_await", args).unwrap();
+    let ask = json!({"taskId": task["taskId"]});
+    let mut kept = String::new();
+    until("the task settles", || {
+        kept = tasks.rpc("tasks/get", ask.clone()).to_string();
+        kept.contains("completed")
+    });
+    assert!(kept.contains("read relay_inbox"), "{} bytes", kept.len());
+
+    let messages = laptop.inbox("a");
+    assert_eq!(messages.len(), 10);
+    let ids: Vec<&Value> = messages.iter().map(|m| &m["id"]).collect();
+    let consumed = laptop.call("relay_consume", json!({"agent": "a", "ids": ids}));
+    assert_eq!(consumed.unwrap()["consumed"], 10);
+    assert_eq!(laptop.post_send(message(&megabyte)).0, 200);
+    let all = json!({"agent": "a", "include_consumed": true});
+    let refusal = laptop.call("relay_inbox", all).unwrap_err();
+    assert!(refusal.contains("8 MiB"), "{} bytes", refusal.len());
+    assert_eq!(laptop.inbox("a").len(), 1);
+}
+
+#[test]
 fn a_device_has_at_most_48_open_tasks() {
     let relay = Relay::start(Some(GOOD));
     let laptop = relay.device(LAPTOP).with_tasks();

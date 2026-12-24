@@ -776,12 +776,21 @@ impl From<rusqlite::Error> for OpError {
     }
 }
 
-/// How many messages of the senders whose name ends in `suffix` nobody has
-/// consumed yet.
-pub fn unconsumed_from(suffix: &str) -> Result<i64, OpError> {
-    let sql = "SELECT COUNT(*) FROM messages
+/// What the senders whose name ends in `suffix` have sent and nobody has consumed
+/// yet: messages, and bytes in their bodies.
+pub fn unconsumed_from(suffix: &str) -> Result<(usize, usize), OpError> {
+    let sql = "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB))), 0) FROM messages
          WHERE consumed_at IS NULL AND substr(sender, -length(?1)) = ?1";
-    Ok(open_for_op()?.query_row(sql, [suffix], |r| r.get(0))?)
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    Ok(open_for_op()?.query_row(sql, [suffix], row)?)
+}
+
+/// Bytes in the bodies of everything ever sent to this name, consumed or not,
+/// as far as the db still holds it.
+pub fn history_bytes(agent: &str) -> Result<usize, OpError> {
+    let sql = "SELECT COALESCE(SUM(length(CAST(body AS BLOB))), 0) FROM messages
+         WHERE recipient = ?1";
+    Ok(open_for_op()?.query_row(sql, [agent], |r| r.get(0))?)
 }
 
 fn open_for_op() -> Result<Connection, OpError> {
