@@ -10,6 +10,7 @@
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
 #                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
 #   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
+#   dispatch-worker --resume SLUG [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
 #   --relaunch carries only what is passed again: the old lane's other agent
 #   args (--effort, --advisor, ...) and its waker registration are dropped
 #   unless repeated on the relaunch.
@@ -224,6 +225,20 @@
 # pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
 # todo, state park-failed.
 #
+# RESUME (1.10.22, marketplace#20): --resume SLUG brings the agent of that todo back
+# with its context: `claude --resume <uuid>` in the lane tree, in a split of the
+# caller's workspace, with the name, the label, the env and the agent args of the
+# first start (from sessions.tsv; without a line there, the last model and effort
+# in the transcript). The session is the last one the todo's comments name, as
+# [PARKED-SESSION] or as `session:` line, leaving out the ids whose start failed.
+# It files [RESUMED: <pane>] and sets state live. Default prompt: read the
+# comments since you were parked, and go on. No --fork-session, so the id stays
+# valid for the next park; a resume whose start fails puts the old state back.
+# Refused (exit 2, nothing split; the message has the --replacer command): the
+# name or the session is live, or herdr's list cannot be read; the lane tree or
+# the transcript (~/.claude/projects/*/<uuid>.jsonl) is missing; the first pointer
+# in the transcript names another todo; the todo is verified or complete.
+#
 # A Claude lane worker also needs full-auto args, which are NOT applied for you:
 #   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
 #     -- --permission-mode bypassPermissions
@@ -324,7 +339,7 @@ REVIEWER=0
 SESSION=""        # the session id of the current start
 SESSION_KEEP=0    # 1: the agent args pick the session, no id is made
 SESSION_OPEN=""   # the id filed for a start whose outcome is not known yet
-PARK=""; PARK_WHY=""; SESSION_ARG=""
+PARK=""; PARK_WHY=""; SESSION_ARG=""; RESUME=""
 SESS="${HERDR_ORG_ROOT:-}/sessions.tsv"
 # pane-lib.sh is next to this script, also when it is called through a symlink.
 self=$0
@@ -384,13 +399,14 @@ sess_get() {
   awk -F'\t' -v u="$1" -v f="$2" '$3 == u { v = $f } END { print v }' "$SESS"
 }
 # Session $1 is in state $2, in pane $3 (empty: the pane it had). Its line is
-# changed in place, or added when it has none.
+# changed in place, or added when it has none. The args are kept for --resume.
 sess_set() {
   sess_lock || return 0
   if [ -n "$(sess_get "$1" 3)" ]; then
     awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" '$3 == u { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
   else
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$EXTRA_ARGS" >>"$SESS"
+    ss_args=$(printf ' %s' "$EXTRA_ARGS" | sed -E 's/ (--resume[ =]|-r )[^ ]*//; s/ (--continue|-c|--fork-session)( |$)/\2/g; s/^ //')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$ss_args" >>"$SESS"
   fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
   rm -f "$SESS.lock"
 }
@@ -415,13 +431,13 @@ todo_sessions() {
       }
     }'
 }
-# Where herdr lists an agent of name $1: its pane, "none", or "unknown" when the
-# list cannot be read.
+# Where herdr lists an agent with the name or the session id $1: its pane, "none",
+# or "unknown" when the list cannot be read.
 name_pane() {
   np_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
   printf '%s' "$np_json" | jq -r --arg n "$1" '
     if (.result.agents | type) != "array" then "unknown"
-    else ([.result.agents[] | select(.name == $n)] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
+    else ([.result.agents[] | select(.name == $n or .agent_session.value == $n)] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
 }
 # The id of the next start ($1, else a new one), in START_ARGS. A session the
 # agent args pick stays.
@@ -436,6 +452,9 @@ next_session() {
 file_session() {
   [ -n "$SESSION" ] || return 0
   SESSION_OPEN=$SESSION
+  # A resumed session stays resumable when this start fails.
+  AFTER_FAILURE=failed
+  [ "$SESSION_KEEP" -eq 0 ] || { AFTER_FAILURE=$(sess_get "$SESSION" 7); AFTER_FAILURE=${AFTER_FAILURE:-parked}; }
   sess_set "$SESSION" starting "$pane_id"
   [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
   "$BOARD" comment "$TODO" "session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >/dev/null 2>&1 \
@@ -444,7 +463,7 @@ file_session() {
 # The start behind SESSION_OPEN ended in state $1.
 settle_session() {
   [ -n "$SESSION_OPEN" ] || return 0
-  sess_set "$SESSION_OPEN" "$1"
+  if [ "$1" = failed ]; then sess_set "$SESSION_OPEN" "$AFTER_FAILURE"; else sess_set "$SESSION_OPEN" "$1"; fi
   SESSION_OPEN=""
 }
 
@@ -475,6 +494,7 @@ while [ "$#" -gt 0 ]; do
     --park) PARK=$2; NAME=$2; shift 2 ;;
     --why) PARK_WHY=$2; shift 2 ;;
     --session) SESSION_ARG=$2; shift 2 ;;
+    --resume) RESUME=$2; shift 2 ;;
     --model) TOP_MODEL=$2; shift 2 ;;
     --wake-target) WAKE_TARGET=$2; shift 2 ;;
     --beat-note) BEAT_NOTE=$2; shift 2 ;;
@@ -489,6 +509,42 @@ while [ "$#" -gt 0 ]; do
     *) echo "dispatch-worker: unknown arg $1" >&2; usage ;;
   esac
 done
+# RESUME (header): who the lane was, from its todo. Before the name checks: the
+# name comes from there.
+refuse_resume() {
+  echo "dispatch-worker: --resume $RESUME: $1; nothing was split or started. Without this session the way on is a fresh agent: dispatch-worker --replacer --name ${NAME:-<name>} --todo $RESUME --cwd ${CWD:-<lane tree>}" >&2
+  exit 2
+}
+if [ -n "$RESUME" ]; then
+  { [ -z "$NAME$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$SESSION_ARG" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "name, lane tree, model, effort and session are the lane's own; drop those flags"
+  { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
+  TODO=$RESUME
+  last=$(todo_sessions | tail -1)
+  SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
+  st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
+  case "$st" in
+    verified|complete) refuse_resume "the todo is $st, a finished lane does not come back" ;;
+    "") refuse_resume "no such todo on the board (HERDR_ORG_ROOT=$HERDR_ORG_ROOT)" ;;
+  esac
+  { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
+  [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
+  transcript=""
+  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$SESSION".jsonl; do [ ! -f "$f" ] || transcript=$f; done
+  [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  # The first pointer in the transcript says whose session it is. A name that is
+  # missing there (a custom --prompt) is no proof against it.
+  whose=$(grep -m1 -oE '(you own|REPLACER for) todo [A-Za-z0-9._-]*' "$transcript" | head -1 | sed 's/.* todo //; s/[.]*$//') || whose=""
+  { [ -z "$whose" ] || [ "$whose" = "$TODO" ]; } || refuse_resume "session $SESSION belongs to todo $whose (first pointer in its transcript)"
+  EXTRA_ARGS=$(sess_get "$SESSION" 8)
+  if [ -z "$EXTRA_ARGS" ]; then
+    # Started before sessions.tsv: the transcript has the last model and effort.
+    last_of() { grep -oE "\"$1\":\"$2\"" "$transcript" | tail -1 | sed 's/.*:"//; s/"$//'; }
+    was_model=$(last_of model 'claude-[^"]*'); was_effort=$(last_of effort '(low|medium|high|xhigh|max)')
+    EXTRA_ARGS="--permission-mode bypassPermissions${was_model:+ --model $was_model}${was_effort:+ --effort $was_effort}"
+  fi
+  EXTRA_ARGS="$EXTRA_ARGS --resume $SESSION"
+  NO_GAUGE=1
+fi
 # A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
 # the reviewer default cannot be lost by a forgotten flag (L10).
 case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
@@ -515,6 +571,16 @@ HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-${HERDR_PANE_ID%%:*}}
   echo "dispatch-worker: --kind $KIND is not dispatchable: the pointer rides the launch arguments and only the claude CLI takes one; nothing is ever typed into a composer (L11)." >&2
   exit 2
 }
+if [ -n "$RESUME" ]; then
+  for who in "$NAME" "$SESSION"; do
+    at=$(name_pane "$who")
+    case "$at" in
+      none) ;;
+      ""|unknown) refuse_resume "herdr agent list could not be read, so nothing says that $NAME is gone" ;;
+      *) refuse_resume "$who is live in pane $at" ;;
+    esac
+  done
+fi
 if [ "$REPLACER" -eq 1 ]; then
   [ -z "$PROMPT" ] || { echo "dispatch-worker: --replacer builds its own pointer; drop --prompt." >&2; exit 2; }
   [ -n "$TODO" ] || { echo "dispatch-worker: --replacer needs --todo <slug> (the lane the replacer inherits)." >&2; exit 2; }
@@ -617,7 +683,7 @@ if [ -n "$PARK" ]; then
     [ "$pk_i" -lt 10 ] || park_failed "pane $OLD_PANE was closed, but after 10 s herdr's agent list does not say that $NAME is gone (pane: $at): check by hand"
     sleep 1; pk_i=$((pk_i + 1))
   done
-  jq -n --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
+  jq -nc --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
   exit 0
 fi
 if [ "$REPLACER" -eq 1 ]; then
@@ -687,12 +753,13 @@ esac
 # A reviewer below opus is a filed downgrade (L10, L17).
 case "$MODEL" in
   *sonnet*|*haiku*)
-    if [ "$REVIEWER" -eq 1 ] && [ -z "$KEEP_TIER" ]; then
+    if [ "$REVIEWER" -eq 1 ] && [ -z "$KEEP_TIER$RESUME" ]; then
       echo "dispatch-worker: --reviewer on $MODEL is below the reviewer default (opus at high): pass --keep-tier \"<why this diff needs no opus>\" (files [TIER-KEPT: ...], L17)." >&2
       exit 2
     fi ;;
 esac
 [ -n "$ADVISOR" ] && ADVISOR_UP=1
+[ -z "$RESUME" ] || { MODEL_UP=0; EFFORT_UP=0; ADVISOR_UP=0; }   # filed when the lane was dispatched
 if [ "$MODEL_UP" -eq 1 ] || [ "$EFFORT_UP" -eq 1 ] || [ "$ADVISOR_UP" -eq 1 ]; then
   if [ -z "$UPGRADE_REASON" ]; then
     echo "dispatch-worker: model=${MODEL:-default} effort=${EFFORT:-default} advisor=${ADVISOR:-none} is above the doctrine default." >&2
@@ -841,7 +908,10 @@ fi
 BOARD_CMD="env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $HERE/board"
 BOARD_USE="(minus get, that is your board command in every shell, skyline-routed too; comment ${TODO} \"...\" for milestones)"
 LEAD=""
-if [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
+if [ -z "$PROMPT" ] && [ -n "$RESUME" ]; then
+  LEAD="You were parked and are back on todo ${TODO}."
+  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and go on. ${RELAY_TXT}"
+elif [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
   case "$BOUNCE_N" in
     "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;
     4) ROUND_TXT=", bounce 4 (escalation)"; READ_ORDER="starting from the latest [BOUNCE 4 / ESCALATION] comment and its DIGEST, and implement ONLY its FIXES" ;;
@@ -1473,6 +1543,7 @@ if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   # The claim was made before the start (claim_todo); nothing is set here.
   [ -n "$MARKERS" ] && { "$BOARD" comment "$TODO" "**$MARKERS** dispatched as $NAME (kind $KIND, pane $pane_id)" >/dev/null || true; }
   [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
+  [ -n "$RESUME" ] && { "$BOARD" comment "$TODO" "[RESUMED: $pane_id] $NAME, session $SESSION" >/dev/null || true; }
   # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
   [ -n "$GAUGE" ] && { "$BOARD" comment "$TODO" "**[$GAUGE]** at dispatch of $NAME" >/dev/null || true; }
   [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }

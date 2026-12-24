@@ -1146,6 +1146,69 @@ HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
 [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'pane close w1:p5 failed.*NOT parked' && [ "$(tsv $UW 7)" = park-failed ] && wtodo | grep -q 'PARK-FAILED: w1:p5' && ok "P10 a pane that does not close: exit 1, said, state park-failed" || bad "P10 close fail" "rc=$RC err=$ERR state=$(tsv $UW 7)"
 HERDR_STUB_LIST_LIVE= HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
 [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'does not say that lane-w is gone' && [ "$(tsv $UW 7)" = park-failed ] && ok "P10 herdr keeps the name after the close: exit 1, said, state park-failed" || bad "P10 name stays" "rc=$RC err=$ERR state=$(tsv $UW 7)"
+echo "--- --resume (marketplace#20 C) -----------------------------------------"
+export HERDR_STUB_CWD="$RLANE" HERDR_STUB_LIST_LIVE=1 HERDR_STUB_PANES="{\"result\":{\"panes\":[$W5,$W6]}}"
+TR="$HOME/.claude/projects/-lane"; mkdir -p "$TR"
+# transcript UUID TODO [LEAD]: what the session's first prompt was.
+transcript() { printf '{"type":"user","message":{"content":"%s %s. Read the brief"}}\n{"message":{"model":"claude-opus-5-6"},"effort":"high"}\n{"message":{"model":"claude-haiku-5-5"},"effort":"low"}\n{"text":"you own todo other-lane"}\n' "${3:-you own todo}" "$2" >"$TR/$1.jsonl"; }
+start1() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
+# not_back LABEL TEXT: refused as above, and the message names the other way.
+not_back() { refused "$1" "$2"; printf '%s' "$ERR" | grep -q -- '--replacer .*--todo ' || bad "$1: the way out" "err=$ERR"; }
+transcript $UW lane-w; bd set-status lane-w in_progress
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; BEFORE=$(now_is)
+HERDR_STUB_AGENTS=$(agents idle $UX) dw --resume lane-w; not_back "R1 the name is live: refused" "lane-w is live in pane w1:p5"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"zz\",\"pane_id\":\"w1:p7\",\"agent_session\":{\"value\":\"$UW\"}}]}}" dw --resume lane-w; not_back "R1 the session is live under another name: refused" "$UW is live in pane w1:p7"
+HERDR_STUB_AGENTS_FAIL=1 dw --resume lane-w; not_back "R1 agent list fails: refused" "could not be read"
+dw --resume lane-w --model opus; not_back "R1 a model of its own: refused" "drop those flags"
+dw --resume no-such; not_back "R1 no such todo: refused" "no such todo"
+dw --resume lane-n; not_back "R1 a todo without a session: refused" "name no session"
+mv "$TR/$UW.jsonl" "$TMP/tr"; dw --resume lane-w; not_back "R2 no transcript: refused" "has no transcript"
+transcript $UW lane-x; dw --resume lane-w; not_back "R2 the transcript's first pointer names another todo: refused" "belongs to todo lane-x"
+transcript $UW lane-x "you are the REPLACER for todo"; dw --resume lane-w; not_back "R2 a replacer's pointer for another todo: refused" "belongs to todo lane-x"
+mv "$TMP/tr" "$TR/$UW.jsonl"
+mv "$RLANE" "$RLANE.gone"; dw --resume lane-w; mv "$RLANE.gone" "$RLANE"; not_back "R2 the lane tree is missing: refused" "is missing"
+for st in verified complete; do
+  bd set-status lane-w $st; BEFORE=$(now_is); dw --resume lane-w; not_back "R2 a $st todo: refused" "is $st"
+done
+bd set-status lane-w in_progress
+# The good case. lane-w has a line in sessions.tsv from --park only, so no args:
+# the last model and effort come from the transcript.
+dw --resume lane-w; S=$(start1)
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
+if grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE --env HERDR_ORG_ROOT=$HERDR_ORG_ROOT --env PATH=.* --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1" && grep -q '^pane rename w1:p9 lane-w: lane-w$' "$HERDR_STUB_LOG" && wtodo | grep -q '^\[RESUMED: w1:p9\]' && [ "$(tsv $UW 7) $(tsv $UW 5)" = "live w1:p9" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.session == $u and .pane_id == "w1:p9"' >/dev/null; then ok "R3 same tree, env and label, [RESUMED: w1:p9] filed, state live in the new pane"; else bad "R3 bookkeeping" "out=$OUT row=$(awk -v u=$UW '$3 == u' "$SESS") log=$(cat "$HERDR_STUB_LOG")"; fi
+dw --resume lane-w --prompt "the review is in"
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW the review is in$" && ok "R3 --prompt replaces the default prompt" || bad "R3 prompt" "rc=$RC err=$ERR start=$(start1)"
+# R4: a start that fails leaves the session resumable; a failed newer start is no session.
+bd comment lane-w "session: $UX name=lane-w cwd=$RLANE"; printf 'lane-w\tlane-w\t%s\t%s\tw1:p9\t-\tfailed\t\n' "$UX" "$RLANE" >>"$SESS"
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+HERDR_STUB_START=bad dw --resume lane-w
+[ $RC -eq 1 ] && [ "$(tsv $UW 7)" = parked ] && ok "R4 the resume does not start: state parked again" || bad "R4 failed resume" "rc=$RC state=$(tsv $UW 7) err=$ERR"
+dw --resume lane-w
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW " && ok "R4 the next --resume works, and an id whose start failed is passed over" || bad "R4 again" "rc=$RC err=$ERR start=$(start1)"
+# R5: agents started here, whole circle, one tree, the reviewer the newest: each
+# --resume brings back its own (binary-skyline i1482, i1501). Above-default tiers
+# need no second reason.
+bd create lane-v --title "v" --body-file "$TMP/brief.md"; bd create rev-v --title "rv" --body-file "$TMP/brief.md"
+dw --name lane-v --todo lane-v --cwd "$RLANE" --no-gauge --upgrade-reason "hard" -- --permission-mode acceptEdits --model opus --effort xhigh --advisor opus; V=$(started)
+dw --name rev-v --todo rev-v --cwd "$RLANE" --no-gauge --keep-tier "small" -- --permission-mode bypassPermissions --model sonnet; R=$(started)
+transcript "$V" lane-v; transcript "$R" rev-v
+export HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-v: lane-v"},{"pane_id":"w1:p6","label":"rev-v: rev-v"}]}}'
+AGV="{\"result\":{\"agents\":[{\"name\":\"lane-v\",\"pane_id\":\"w1:p5\",\"agent_status\":\"done\",\"agent_session\":{\"value\":\"$V\"}},{\"name\":\"rev-v\",\"pane_id\":\"w1:p6\",\"agent_status\":\"idle\",\"agent_session\":{\"value\":\"$R\"}}]}}"
+HERDR_STUB_AGENTS=$AGV dw --park lane-v; r1=$RC
+HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$AGV dw --park rev-v; r2=$RC
+nm=$(sh "$PLUGIN/scripts/board" get lane-v | grep -c 'MODEL: ')
+dw --resume lane-v; r3=$RC; s3=$(start1); sp3=$(grep '^pane split' "$HERDR_STUB_LOG")
+dw --resume rev-v; r4=$RC; s4=$(start1)
+if [ "$r1$r2$r3$r4" = 0000 ] && [ "$V" != "$R" ] && printf '%s' "$s3" | grep -q "^agent start lane-v .* --permission-mode acceptEdits --model opus --effort xhigh --advisor opus --resume $V " && printf '%s' "$s4" | grep -q "^agent start rev-v .* --model sonnet --effort high --resume $R "; then ok "R5 worker and reviewer in one tree, parked and resumed: each comes back as itself, with its own args"; else bad "R5 the incident" "rcs=$r1$r2$r3$r4 V=$V R=$R s3=$s3 s4=$s4 err=$ERR"; fi
+[ "$(sh "$PLUGIN/scripts/board" get lane-v | grep -c 'MODEL: ')" = "$nm" ] && ! printf '%s' "$sp3" | grep -q DISABLE_ADVISOR && ok "R5 no second [MODEL] filing, the advisor of the lane stays on" || bad "R5 tier" "split=$sp3"
+# R6: park, resume and park again hold on to one id; a replacer's session is newer than a parked one.
+HERDR_STUB_AGENTS=$AGV dw --park lane-v; r1=$RC; dw --resume lane-v; r2=$RC
+[ "$r1$r2" = 00 ] && [ "$(awk -F'\t' '$1 == "lane-v"' "$SESS" | wc -l | tr -d ' ')" = 1 ] && start1 | grep -q -- "--resume $V " && ok "R6 a second park and resume: same id, still one line in sessions.tsv" || bad "R6 twice" "r=$r1$r2 err=$ERR"
+HERDR_STUB_AGENTS=$AGV dw --park lane-v
+dw --name lane-v --todo lane-v --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; N=$(started)
+transcript "$N" lane-v "you are the REPLACER for todo"
+dw --resume lane-v
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $N " && ok "R6 the replacer that came after the park is the one that comes back" || bad "R6 replacer" "rc=$RC N=$N err=$ERR start=$(start1)"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
