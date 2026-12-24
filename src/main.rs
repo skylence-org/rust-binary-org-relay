@@ -78,7 +78,9 @@ fn build_router() -> axum::Router {
     async fn status() -> impl axum::response::IntoResponse {
         let body = tokio::task::spawn_blocking(|| {
             queue::op_sync("relay_status", &serde_json::json!({}))
-                .unwrap_or_else(|e| serde_json::json!({"error": e, "build": build_info()}))
+                .unwrap_or_else(
+                    |e| serde_json::json!({"error": e.to_string(), "build": build_info()}),
+                )
                 .to_string()
         })
         .await
@@ -152,9 +154,15 @@ pub(crate) async fn send_message(
         Some(Ok(qualified)) => qualified,
         Some(Err(e)) => return refuse(e),
     };
+    if let Some(device) = device {
+        return match devices::run(device, "relay_send", args).await {
+            Ok(v) => reply(StatusCode::OK, v.to_string()),
+            Err(e) => refuse(e),
+        };
+    }
     match tokio::task::spawn_blocking(move || queue::op_sync("relay_send", &args)).await {
         Ok(Ok(v)) => reply(StatusCode::OK, v.to_string()),
-        Ok(Err(e)) => refuse(e),
+        Ok(Err(e)) => refuse(e.to_string()),
         Err(e) => reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{{\"error\":\"{e}\"}}"),

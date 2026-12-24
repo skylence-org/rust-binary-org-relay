@@ -27,7 +27,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde_json::{json, Value};
 
-use crate::queue;
+use crate::queue::{self, OpError};
 use crate::server::RelayServer;
 
 /// The tools a device may use. The audit log, the statistics and the logging
@@ -81,6 +81,28 @@ impl Device {
         }
         args[key] = json!(format!("{bare}{suffix}"));
         Ok(args)
+    }
+}
+
+/// A tool that works on the database, for a device. The arguments come from
+/// qualify.
+pub async fn run(_device: &Device, tool: &str, args: Value) -> Result<Value, String> {
+    let tool = tool.to_string();
+    tokio::task::spawn_blocking(move || queue::op_sync(&tool, &args))
+        .await
+        .unwrap_or_else(|e| Err(OpError::Internal(e.to_string())))
+        .map_err(error_text)
+}
+
+/// What a device reads of an error. What went wrong inside goes to the audit
+/// stream: it can name paths on this machine.
+pub fn error_text(e: OpError) -> String {
+    match e {
+        OpError::Refused(text) => text,
+        OpError::Internal(text) => {
+            queue::log_event("audit", json!({"event": "remote_error", "error": text}));
+            "the relay could not do this; its audit log says why".into()
+        }
     }
 }
 

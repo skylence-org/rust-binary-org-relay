@@ -42,7 +42,7 @@ use crate::devices::{self, Device, Remote};
 use crate::guide::{
     guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
 };
-use crate::queue::{self, TaskCoverGuard, AWAIT_MAX_S};
+use crate::queue::{self, OpError, TaskCoverGuard, AWAIT_MAX_S};
 
 /// Tools that refuse until the session has read relay://guide. The guide is
 /// the wake-plane contract; status/observability tools stay ungated so a
@@ -383,6 +383,10 @@ impl ServerHandler for RelayServer {
                 return Ok(refusal.into());
             }
         };
+        let error_text: fn(OpError) -> String = match device {
+            Some(_) => devices::error_text,
+            None => |e: OpError| e.to_string(),
+        };
         // Guide gate: strictly per-session and in-memory. No persisted ack —
         // the client token (clientInfo name/version) is shared by every
         // session of the same client build, so a durable ledger would let the
@@ -433,7 +437,7 @@ impl ServerHandler for RelayServer {
                                 tokio::select! {
                                     out = queue::op_await(&args, false) => match out {
                                         Ok(v) => Ok(ok_result(v)),
-                                        Err(e) => Ok(err_result(e)),
+                                        Err(e) => Ok(err_result(error_text(e))),
                                     },
                                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
                                 }
@@ -486,7 +490,8 @@ impl ServerHandler for RelayServer {
                         }
                     }
                     None => queue::op_await(&args, true).await,
-                };
+                }
+                .map_err(error_text);
                 // The wait may have outlived the device's token.
                 let held = match (&self.remote, &device) {
                     (Some(remote), Some(d)) if !remote.still_knows(d) => {
@@ -502,13 +507,16 @@ impl ServerHandler for RelayServer {
                 Ok(out.into())
             }
             _ => {
-                let n = name.clone();
-                let a = args.clone();
-                let out = tokio::task::spawn_blocking(move || queue::op_sync(&n, &a))
-                    .await
-                    .map_err(|e| {
-                        ErrorData::internal_error(format!("tool task failed: {e}"), None)
-                    })?;
+                let (n, a) = (name.clone(), args.clone());
+                let out = match &device {
+                    Some(device) => devices::run(device, &n, a).await,
+                    None => tokio::task::spawn_blocking(move || queue::op_sync(&n, &a))
+                        .await
+                        .map_err(|e| {
+                            ErrorData::internal_error(format!("tool task failed: {e}"), None)
+                        })?
+                        .map_err(error_text),
+                };
                 let out = match out {
                     Ok(mut v) => {
                         if device.is_some() && name == "relay_status" {

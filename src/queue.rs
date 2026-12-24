@@ -742,8 +742,45 @@ pub fn age_ms_since(ts: &str) -> Option<i64> {
     Some((now - then) * 1000)
 }
 
+/// Why an operation did not happen. The local listener shows either text as it
+/// is. A device sees only Refused: Internal can name paths on this machine.
+#[derive(Debug)]
+pub enum OpError {
+    Refused(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (OpError::Refused(text) | OpError::Internal(text)) = self;
+        f.write_str(text)
+    }
+}
+
+impl From<String> for OpError {
+    fn from(text: String) -> Self {
+        OpError::Refused(text)
+    }
+}
+
+impl From<&str> for OpError {
+    fn from(text: &str) -> Self {
+        OpError::Refused(text.into())
+    }
+}
+
+impl From<rusqlite::Error> for OpError {
+    fn from(e: rusqlite::Error) -> Self {
+        OpError::Internal(e.to_string())
+    }
+}
+
+fn open_for_op() -> Result<Connection, OpError> {
+    open_db().map_err(|e| OpError::Internal(format!("db open failed: {e}")))
+}
+
 // ── Synchronous tool operations (everything except the await) ───────────────
-// Called from server.rs via spawn_blocking; Ok(payload) or Err(message).
+// Called from server.rs via spawn_blocking; Ok(payload) or Err(why).
 
 /// What relay_send hands back: the durable id plus whether the recipient
 /// held live await coverage when the row committed (`live`: `awaiter_active`
@@ -756,8 +793,8 @@ pub fn send_result(id: i64, to: &str, live: bool) -> Value {
     json!({"id": id, "queued_for": to, "live_await": live})
 }
 
-pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
-    let conn = open_db().map_err(|e| format!("db open failed: {e}"))?;
+pub fn op_sync(name: &str, args: &Value) -> Result<Value, OpError> {
+    let conn = open_for_op()?;
     match name {
         "relay_send" => {
             let sender = req_str(args, "sender")?;
@@ -771,8 +808,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             conn.execute(
                 "INSERT INTO messages (ts, sender, recipient, lane, kind, body) VALUES (?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![now_iso(), sender, to, lane, kind, body],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             let id = conn.last_insert_rowid();
             mark_seen(&sender);
             log_event(
@@ -791,7 +827,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let peek = args.get("peek").and_then(|v| v.as_bool()).unwrap_or(false);
-            let msgs = inbox_read(&conn, &agent, all, peek).map_err(|e| e.to_string())?;
+            let msgs = inbox_read(&conn, &agent, all, peek)?;
             Ok(json!({"agent": agent, "count": msgs.len(), "messages": msgs, "peek": peek}))
         }
         "relay_consume" => {
@@ -811,8 +847,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                     .execute(
                         "UPDATE messages SET consumed_at = ?1 WHERE id = ?2 AND recipient = ?3 AND consumed_at IS NULL",
                         rusqlite::params![now_iso(), id, agent],
-                    )
-                    .map_err(|e| e.to_string())?;
+                    )?;
             }
             log_event(
                 "audit",
@@ -831,8 +866,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             let mut stmt = conn
                 .prepare(
                     "SELECT recipient, COUNT(*), MIN(ts) FROM messages WHERE consumed_at IS NULL GROUP BY recipient",
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             let rows: Vec<Value> = stmt
                 .query_map([], |r| {
                     let recipient: String = r.get(0)?;
@@ -846,8 +880,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                         "oldest_ts": oldest, "oldest_age_s": oldest_age_s,
                         "awaiting": awaiting, "agent_live": agent_live,
                         "last_seen_s": seen_s}))
-                })
-                .map_err(|e| e.to_string())?
+                })?
                 .filter_map(Result::ok)
                 .collect();
             Ok(
@@ -871,7 +904,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                     .map(str::trim)
                     .unwrap_or(""),
             )?;
-            stats(&conn, agent.as_deref(), &since).map_err(|e| e.to_string())
+            Ok(stats(&conn, agent.as_deref(), &since)?)
         }
         "relay_audit_tail" => {
             let stream = args
@@ -900,7 +933,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .ok_or("enabled must be a boolean")?;
-            set_stream(&stream, enabled)?;
+            set_stream(&stream, enabled).map_err(OpError::Internal)?;
             Ok(json!({"stream": stream, "enabled": stream_enabled(&stream),
                       "config": cfg_path_string(),
                       "note": "an ORG_RELAY_<STREAM> env var, if set, overrides this file"}))
@@ -917,7 +950,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                       "max_log_bytes": MAX_LOG_BYTES, "max_backups": MAX_BACKUPS}),
             )
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {other}").into()),
     }
 }
 
@@ -942,7 +975,7 @@ pub fn filter_after(msgs: Vec<Value>, after_id: i64) -> (Vec<Value>, usize) {
 /// (`direct_cover: false` — the caller holds a TaskCoverGuard keyed by task
 /// id, so coverage tracks tasks/get poll liveness instead of this future's
 /// mere existence). Only ids above `after_id` (default 0: all) wake it.
-pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String> {
+pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, OpError> {
     let agent = req_str(args, "agent")?;
     let timeout_s = args
         .get("timeout_s")
@@ -965,19 +998,20 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
         // and the select cannot be missed (notified() buffers one permit).
         let notified = notify.notified();
         let a = agent.clone();
-        let polled = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize), String> {
-            let c = open_db().map_err(|e| format!("db open failed: {e}"))?;
-            let all = inbox(&c, &a, false).map_err(|e| e.to_string())?;
-            let (kept, deferred) = filter_after(all, after_id);
-            let ids: Vec<i64> = kept
-                .iter()
-                .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
-                .collect();
-            let _ = mark_delivered(&c, &ids);
-            Ok((kept, deferred))
-        })
-        .await
-        .map_err(|e| format!("await poll task failed: {e}"))??;
+        let polled =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize), OpError> {
+                let c = open_for_op()?;
+                let all = inbox(&c, &a, false)?;
+                let (kept, deferred) = filter_after(all, after_id);
+                let ids: Vec<i64> = kept
+                    .iter()
+                    .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
+                    .collect();
+                let _ = mark_delivered(&c, &ids);
+                Ok((kept, deferred))
+            })
+            .await
+            .map_err(|e| OpError::Internal(format!("await poll task failed: {e}")))??;
         let (msgs, deferred) = polled;
         if !msgs.is_empty() {
             // Wake LATENCY: how long this agent was covered, and how old the
