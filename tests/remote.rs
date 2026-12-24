@@ -2123,3 +2123,78 @@ fn a_refusal_names_the_recipient_that_holds_the_most() {
         refused.1
     );
 }
+
+/// Without this a message that a device has put off wakes it again and again.
+#[test]
+fn a_wait_of_a_device_leaves_out_what_it_has_put_off() {
+    let relay = Relay::start(Some(GOOD));
+    for (client, agent) in [
+        (relay.device(LAPTOP), "orch-new"),
+        (relay.device(LAPTOP).open(), "orch-old"),
+    ] {
+        let to = format!("{agent}@laptop");
+        let send = |body: &str| {
+            let sent = relay.on_mac().send("orch-mac", &to, body);
+            sent.unwrap()["id"].as_i64().unwrap()
+        };
+        let wait = |after: i64| {
+            let args = json!({"agent": agent, "timeout_s": 1, "after_id": after});
+            client.call("relay_await", args).unwrap()
+        };
+        let first = send("later");
+        let over = wait(first);
+        assert_eq!(over["timed_out"], true, "{over}");
+        assert_eq!(over["deferred"], 1);
+        let second = send("now");
+        let woken = wait(first);
+        assert_eq!(ids(woken["messages"].as_array().unwrap()), [second]);
+        assert_eq!(woken["deferred"], 1);
+        let all = wait(0);
+        assert_eq!(ids(all["messages"].as_array().unwrap()), [first, second]);
+        assert_eq!(all["deferred"], 0);
+    }
+}
+
+/// Each limit with a request that breaks no other one.
+#[test]
+fn the_limits_of_a_request_hold_one_by_one() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP);
+    let with = |pad: Value| {
+        let mut message = mail("orch-mac", "x");
+        message["pad"] = pad;
+        message
+    };
+    let empty = with(json!("")).to_string().len();
+    for (bytes, status) in [(256 * 1024, 200), (256 * 1024 + 1, 413)] {
+        let message = with(json!("x".repeat(bytes - empty)));
+        assert_eq!(laptop.post_send(message).0, status, "{bytes} bytes");
+    }
+    // The message itself has 6, and the list is one more.
+    for (inner, status) in [(249, 200), (250, 413)] {
+        let message = with(json!(vec![json!([]); inner]));
+        assert_eq!(
+            laptop.post_send(message).0,
+            status,
+            "{} brackets",
+            inner + 7
+        );
+    }
+}
+
+/// The reason in the result of a task, which nobody asks for before the file
+/// is right again.
+#[test]
+fn a_task_says_that_the_file_could_not_be_read() {
+    let mut daemon = Command::new(BIN);
+    daemon.env("ORG_RELAY_TEST_CHECK_S", "1");
+    let relay = Relay::launch(Some(GOOD), |_| {}, daemon);
+    let phone = relay.device(PHONE).with_tasks();
+    let args = json!({"agent": "orch-task", "timeout_s": 60});
+    let task = phone.call("relay_await", args).unwrap()["taskId"].clone();
+    std::fs::write(relay.dir.join("remote.json"), "{").unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    relay.configure(GOOD);
+    let result = phone.rpc("tasks/get", json!({"taskId": task})).to_string();
+    assert!(result.contains("cannot read its list"), "{result}");
+}

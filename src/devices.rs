@@ -1485,14 +1485,62 @@ pub(crate) mod tests {
         // The wait writes an audit line; not into the real stream.
         let dir = std::env::temp_dir().join(format!("org-relay-slots-{}", std::process::id()));
         std::env::set_var("ORG_RELAY_DB", dir.join("relay.db"));
-        let args = json!({"agent": "slot-probe@laptop"});
+        // Without the slots it would be over after its second.
+        let args = json!({"agent": "slot-probe@laptop", "timeout_s": 1});
         let laptop = device("laptop");
         let call = run(&laptop, "relay_inbox", args.clone());
         assert!(tokio::time::timeout(short, call).await.is_err());
         let wait = queue::op_await(&args, true, Some(&BOUNDS));
-        assert!(tokio::time::timeout(short, wait).await.is_err());
+        let long = Duration::from_secs(3);
+        assert!(tokio::time::timeout(long, wait).await.is_err());
         drop(all);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_token_does_not_go_on_with_the_request() {
+        let request = Request::builder()
+            .uri("/mcp?token=in-the-query")
+            .header("Authorization", "Bearer in-the-header")
+            .header("Cookie", "in-the-cookie")
+            .header("Mcp-Session-Id", "kept");
+        let request = request.body(Body::from("{}")).unwrap();
+        let (request, _) = slim(request).await.unwrap();
+        let left: Vec<&str> = request.headers().keys().map(|k| k.as_str()).collect();
+        assert_eq!(left, ["mcp-session-id"]);
+        assert_eq!(request.uri(), "/mcp");
+    }
+
+    /// 100 events of 10 KB, all there at once.
+    struct Events(usize);
+
+    impl HttpBody for Events {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+            self.0 += 1;
+            let event = Frame::data(Bytes::from(vec![b'x'; 10_000]));
+            Poll::Ready((self.0 <= 100).then_some(Ok(event)))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_a_client_that_does_not_read_has_a_limit() {
+        let mut unread = Pumped::new(Body::new(Events(0)), None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut bytes = 0;
+        let end = loop {
+            match poll_fn(|cx| Pin::new(&mut unread).poll_frame(cx)).await {
+                Some(Ok(event)) => bytes += event.into_data().unwrap().len(),
+                end => break end,
+            }
+        };
+        assert!(matches!(end, Some(Err(_))), "cut off after {bytes} bytes");
+        assert!((WAITING_BYTES..WAITING_BYTES + 10_000).contains(&bytes));
     }
 
     #[tokio::test]
