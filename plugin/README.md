@@ -118,19 +118,21 @@ conduct my-feature --orient        # new session whose first prompt is the orche
 ### conduct reference (formerly `orgclaude`; a deprecated shim with the old name forwards until the next minor)
 
 ```
-conduct <org-name> [claude args ...]
+conduct <org-name> [--orient] [claude args ...]
 ```
 
 | Parameter | Required | Rules |
 |---|---|---|
 | `<org-name>` | yes, first argument | Letters, digits, `.` `_` `-` only. Rejected before anything touches disk: empty, leading `-`, any `/`, `.`, `..`, whitespace or other characters. Resolves to `~/.herdr-org/<name>`; a missing board is created, an invalid name creates nothing. |
-| everything after | no | Passed to `claude` unchanged, plus injected defaults: `--model opus --effort high --autocompact 1m` are prepended UNLESS the args already carry that flag (explicit wins), with `CONDUCT_MODEL` / `CONDUCT_EFFORT` / `CONDUCT_AUTOCOMPACT` overriding a default and an EMPTY value suppressing the injection. Code Mode is off for the conductor (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`, 1.9.2) so Remote Control works on it; `CONDUCT_CODE_MODE=1` turns it on, an empty value leaves the box setting, and a pre-1.9.2 Code Mode session resumes only with `CONDUCT_CODE_MODE=1`. An injected window is also exported as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (1.9.1), the one place a mod such as the status-bar HUD can read it. With no `--advisor` in the args and no `CONDUCT_ADVISOR`, the session gets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`, so the box's `advisorModel` does not reach the conductor. Any claude flag works: `--resume`, `--permission-mode bypassPermissions`, … |
+| `--orient` | no, any position after the org name | Taken out by conduct, never passed to `claude`: the new session's first prompt is the orchestrator pointer. Refused (exit 2) together with `--resume` or `--continue`. |
+| everything else | no | Passed to `claude` unchanged, plus injected defaults: `--model opus --effort high --autocompact 1m` are prepended UNLESS the args already carry that flag (explicit wins), with `CONDUCT_MODEL` / `CONDUCT_EFFORT` / `CONDUCT_AUTOCOMPACT` overriding a default and an EMPTY value suppressing the injection. Code Mode is off for the conductor (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`, 1.9.2) so Remote Control works on it; `CONDUCT_CODE_MODE=1` turns it on, an empty value leaves the box setting, and a pre-1.9.2 Code Mode session resumes only with `CONDUCT_CODE_MODE=1`. An injected window is also exported as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (1.9.1), the one place a mod such as the status-bar HUD can read it. With no `--advisor` in the args and no `CONDUCT_ADVISOR`, the session gets `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`, so the box's `advisorModel` does not reach the conductor. Any claude flag works: `--resume`, `--permission-mode bypassPermissions`, … |
 
 Order matters: the first argument is always consumed as the org name, so
 `conduct --resume my-feature` is rejected with exit 2 rather than creating a
 board named `--resume` (which is exactly what the unvalidated 1.4.0 did).
 
-Exit codes: `2` usage error or invalid name, `1` board creation failed, `127`
+Exit codes: `2` usage error, invalid name, or `--orient` with `--resume` /
+`--continue`, `1` board creation failed, `127`
 claude not on PATH. Otherwise conduct `exec`s claude, so the exit code you see
 is claude's own. Run with no arguments to print usage plus the existing orgs.
 
