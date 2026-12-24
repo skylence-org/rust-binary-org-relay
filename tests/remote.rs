@@ -1936,3 +1936,113 @@ fn pairs_of_requests_with_one_id_leave_nothing_behind() {
         assert!(after < before + 25, "{what}: {before} MB, then {after} MB");
     }
 }
+
+/// A wait whose answer comes while its client is away. The client comes back
+/// with the id of the last event it had.
+#[test]
+fn a_client_that_missed_an_answer_is_told_so() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let session = laptop.session.as_deref().unwrap();
+    let begin = |id: i64, agent: &str| {
+        let args = json!({"agent": agent, "timeout_s": 60});
+        let begun = laptop.begin("POST", &call(json!(id), "relay_await", args).to_string());
+        assert_eq!(begun.0, 200);
+        wait_for(&relay, &format!("{agent}@laptop"));
+        let mut stream = begun.1;
+        (first_event(&mut stream), stream)
+    };
+    let come_back = |last: &str| {
+        let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", last)];
+        let answer = laptop.http("GET", "/mcp", &headers, "");
+        assert_eq!(answer.status, 200);
+        answer.body
+    };
+    let mail = |agent: &str, body: &str| {
+        let to = format!("{agent}@laptop");
+        relay.on_mac().send("orch-mac", &to, body).unwrap();
+        until("the wait is over", || {
+            let status = http(relay.local, "GET", "/status", &[], "").body;
+            let status: Value = serde_json::from_str(&status).unwrap();
+            !status["awaiting"].as_array().unwrap().contains(&json!(to))
+        });
+    };
+    let told = |answer: &str, id: i64| {
+        let data = answer.lines().find_map(|l| l.strip_prefix("data: {"));
+        let data = data.unwrap_or_else(|| panic!("nothing in {answer:?}"));
+        let data: Value = serde_json::from_str(&format!("{{{data}")).unwrap();
+        assert_eq!(data["id"], id);
+        assert_eq!(data["result"]["isError"], true);
+        let text = data["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("relay_inbox"), "{text}");
+        assert!(!text.contains("secret-body"), "{text}");
+    };
+    let (last, stream) = begin(31, "orch-away");
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(500));
+    mail("orch-away", "secret-body");
+    told(&come_back(&last), 31);
+    told(&come_back(&last), 31);
+    assert_eq!(laptop.inbox("orch-away")[0]["body"], "secret-body");
+
+    // Back in time, and away again before the mail.
+    let (last, stream) = begin(32, "orch-twice");
+    drop(stream);
+    let bearer = format!("Bearer {LAPTOP}");
+    let headers = [
+        ("Host", HOST),
+        ("Accept", "text/event-stream"),
+        ("Authorization", &bearer),
+        ("Mcp-Session-Id", session),
+        ("Last-Event-ID", &last),
+    ];
+    let again = crate::begin(relay.remote, "GET", "/mcp", &headers, "");
+    assert_eq!(again.0, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(again);
+    std::thread::sleep(Duration::from_millis(500));
+    mail("orch-twice", "secret-body");
+    told(&come_back(&last), 32);
+
+    // Who had the answer is told nothing, nor is another device.
+    let (last, mut stream) = begin(33, "orch-here");
+    mail("orch-here", "secret-body");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("secret-body"), "{answer}");
+    assert!(!come_back(&last).contains("data: {"));
+    let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", "0/1")];
+    let phone = relay.device(PHONE).http("GET", "/mcp", &headers, "");
+    assert_eq!(phone.status, 404);
+}
+
+#[test]
+fn the_last_48_missed_answers_of_a_device_are_remembered() {
+    let relay = Relay::start(Some(GOOD));
+    let laptop = relay.device(LAPTOP).open();
+    let session = laptop.session.as_deref().unwrap();
+    let missed: Vec<String> = (0..49)
+        .map(|id| {
+            let agent = format!("orch-{id}");
+            let args = json!({"agent": agent, "timeout_s": 60});
+            let wait = call(json!(id), "relay_await", args).to_string();
+            let mut stream = laptop.begin("POST", &wait).1;
+            let last = first_event(&mut stream);
+            wait_for(&relay, &format!("{agent}@laptop"));
+            drop(stream);
+            std::thread::sleep(Duration::from_millis(100));
+            let to = format!("{agent}@laptop");
+            relay.on_mac().send("orch-mac", &to, "x").unwrap();
+            let status = call(json!(id), "relay_status", json!({}));
+            until("the wait is over", || laptop.post(&status).status == 200);
+            last
+        })
+        .collect();
+    let told = |last: &str| {
+        let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", last)];
+        let answer = laptop.http("GET", "/mcp", &headers, "");
+        answer.body.contains("relay_inbox")
+    };
+    assert!(!told(&missed[0]), "the oldest one makes room");
+    assert!(missed[1..].iter().all(|last| told(last)));
+}

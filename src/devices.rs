@@ -106,6 +106,8 @@ const MAX_COMMAS: usize = 1200;
 const MAX_HEAD: usize = 4096;
 /// Bytes in a JSON-RPC id and in a progress token.
 const MAX_ID: usize = 128;
+/// Calls of one device whose answer found no client, remembered by their id.
+const LOST_PER_DEVICE: usize = 48;
 /// Bytes that may wait for a slow client when one more event comes.
 const WAITING_BYTES: usize = 64 * 1024;
 /// Sessions of one device. One more closes its oldest: a client that restarts
@@ -562,13 +564,58 @@ impl AsyncWrite for Connection {
 /// request with the same id would leave the stream of the first one there for
 /// the life of the session.
 struct Asked {
+    device: String,
     session: String,
     id: Value,
+    /// Whether it is a tool call. Only those can take long.
+    calls: bool,
     /// rmcp's number for the stream. Its first event tells it.
     stream: Option<u64>,
     /// How many read the stream. A client that comes back for it is one more,
     /// before rmcp ends the stream of the connection it lost.
     readers: usize,
+    /// How many responses to a client there are.
+    responses: usize,
+    /// Whether the answer came and no response has brought it to its end.
+    unread: bool,
+}
+
+#[derive(Default)]
+struct AskedAll {
+    open: BTreeMap<u64, Asked>,
+    /// Those whose answer found no client, the last few of each device, oldest
+    /// first. The answer itself is gone.
+    lost: Vec<Asked>,
+}
+
+impl AskedAll {
+    /// Change one, and take it out when nobody has to do with it any more.
+    fn change(&mut self, key: u64, how: impl FnOnce(&mut Asked)) {
+        let Some(asked) = self.open.get_mut(&key) else {
+            return;
+        };
+        how(asked);
+        if asked.readers + asked.responses > 0 {
+            return;
+        }
+        let gone = self.open.remove(&key);
+        if let Some(asked) = gone.filter(|a| a.unread && a.calls) {
+            let own = |a: &Asked| a.device == asked.device;
+            if self.lost.iter().filter(|a| own(a)).count() >= LOST_PER_DEVICE {
+                let oldest = self.lost.iter().position(own);
+                oldest.map(|n| self.lost.remove(n));
+            }
+            self.lost.push(asked);
+        }
+    }
+}
+
+/// What a client gets that comes back for an answer that is gone.
+fn lost_answer(id: &Value) -> String {
+    let why = "the connection was lost when the answer to this call came, and the relay keeps no \
+        answers. The call has run. Read relay_inbox: messages are still there";
+    let result = json!({"content": [{"type": "text", "text": why}], "isError": true});
+    format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n\n")
 }
 
 /// One that reads the stream of a request. The last one to go frees the id.
@@ -590,22 +637,66 @@ impl Reader {
         let id = event.lines().find_map(|l| l.strip_prefix("id: "));
         if let Some(number) = id.and_then(stream_number) {
             self.numbered = true;
-            if let Some(asked) = self.remote.asked.lock().unwrap().get_mut(&self.key) {
-                asked.stream = Some(number);
+            self.change(|asked| asked.stream = Some(number));
+        }
+    }
+
+    fn change(&self, how: impl FnOnce(&mut Asked)) {
+        self.remote.asked.lock().unwrap().change(self.key, how);
+    }
+
+    /// For a stream that ended without the answer: what to tell the client, if
+    /// the answer went to a connection that is gone. That one may still be at
+    /// it, for a moment.
+    async fn lost(&self) -> Option<Bytes> {
+        for _ in 0..50 {
+            {
+                let all = self.remote.asked.lock().unwrap();
+                let asked = all.open.get(&self.key)?;
+                if asked.readers == 1 {
+                    let lost = asked.unread && asked.calls;
+                    return lost.then(|| lost_answer(&asked.id).into());
+                }
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// The response to the client that this one reads for.
+    fn response(&self) -> Responding {
+        self.change(|asked| asked.responses += 1);
+        Responding {
+            remote: self.remote.clone(),
+            key: self.key,
+            brought: false,
         }
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let mut all = self.remote.asked.lock().unwrap();
-        if let Some(asked) = all.get_mut(&self.key) {
-            asked.readers -= 1;
-            if asked.readers == 0 {
-                all.remove(&self.key);
-            }
-        }
+        self.change(|asked| asked.readers -= 1);
+    }
+}
+
+/// The response to a request in a session, as long as there is a client for it.
+struct Responding {
+    remote: Arc<Remote>,
+    key: u64,
+    /// Whether the answer went into it.
+    brought: bool,
+}
+
+impl Responding {
+    fn change(&self, how: impl FnOnce(&mut Asked)) {
+        self.remote.asked.lock().unwrap().change(self.key, how);
+    }
+}
+
+impl Drop for Responding {
+    fn drop(&mut self) {
+        self.change(|asked| asked.responses -= 1);
     }
 }
 
@@ -637,8 +728,8 @@ pub struct Remote {
     /// minute.
     refused: Mutex<Option<u64>>,
     open: Mutex<OpenEntries>,
-    /// The requests in sessions whose id is in use.
-    asked: Mutex<BTreeMap<u64, Asked>>,
+    /// The requests in sessions.
+    asked: Mutex<AskedAll>,
 }
 
 impl Remote {
@@ -826,19 +917,24 @@ impl Remote {
 
     /// The first reader for a new request, None when the session has its id in
     /// use.
-    fn ask(self: &Arc<Self>, session: &str, id: &Value) -> Option<Reader> {
+    fn ask(self: &Arc<Self>, device: &Device, session: &str, call: &Rpc) -> Option<Reader> {
         let mut all = self.asked.lock().unwrap();
-        if all.values().any(|a| a.session == session && a.id == *id) {
+        let same = |a: &Asked| a.session == session && a.id == call.id && a.readers > 0;
+        if all.open.values().any(same) {
             return None;
         }
-        let key = all.last_key_value().map_or(0, |(key, _)| key + 1);
+        let key = all.open.last_key_value().map_or(0, |(key, _)| key + 1);
         let asked = Asked {
+            device: device.name.clone(),
             session: session.to_string(),
-            id: id.clone(),
+            id: call.id.clone(),
+            calls: call.calls,
             stream: None,
             readers: 1,
+            responses: 0,
+            unread: false,
         };
-        all.insert(key, asked);
+        all.open.insert(key, asked);
         Some(Reader {
             remote: self.clone(),
             key,
@@ -846,19 +942,26 @@ impl Remote {
         })
     }
 
-    /// One more reader for a stream that a client comes back for, None when it
-    /// has ended.
-    fn resume(self: &Arc<Self>, session: &str, last_event: &str) -> Option<Reader> {
-        let number = Some(stream_number(last_event)?);
+    /// One more reader for a stream that a client comes back for, Err with what
+    /// to answer when it has ended and the answer is lost, None when there is
+    /// nothing to say about it.
+    fn resume(self: &Arc<Self>, session: &str, last: &str) -> Option<Result<Reader, String>> {
+        let number = Some(stream_number(last)?);
         let mut all = self.asked.lock().unwrap();
-        let mut all = all.iter_mut();
-        let (key, asked) = all.find(|(_, a)| a.session == session && a.stream == number)?;
-        asked.readers += 1;
-        Some(Reader {
-            remote: self.clone(),
-            key: *key,
-            numbered: true,
-        })
+        let this = |a: &Asked| a.session == session && a.stream == number;
+        if let Some((key, asked)) = all.open.iter_mut().find(|(_, a)| this(a)) {
+            if asked.readers == 0 {
+                return (asked.unread && asked.calls).then(|| Err(lost_answer(&asked.id)));
+            }
+            asked.readers += 1;
+            return Some(Ok(Reader {
+                remote: self.clone(),
+                key: *key,
+                numbered: true,
+            }));
+        }
+        let lost = all.lost.iter().find(|a| this(a))?;
+        Some(Err(lost_answer(&lost.id)))
     }
 
     /// One audit line at once, then at most one a minute with the count since,
@@ -933,23 +1036,30 @@ async fn gate(
     let Some(ticket) = remote.enter(Open::Response, &device) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let (mut req, id) = match slim(req).await {
+    let (mut req, call) = match slim(req).await {
         Ok(slim) => slim,
         Err((status, why)) => return (status, json!({"error": why}).to_string()).into_response(),
     };
     let mut reader = None;
     if let Some(session) = session.as_ref().and_then(|v| v.to_str().ok()) {
-        if let Some(id) = id {
-            reader = remote.ask(session, &id);
+        if let Some(call) = call {
+            reader = remote.ask(&device, session, &call);
             if reader.is_none() {
                 let why = "this id is in use: an earlier request of the session has it";
-                let error = json!({"jsonrpc": "2.0", "id": id,
+                let error = json!({"jsonrpc": "2.0", "id": call.id,
                     "error": {"code": -32600, "message": why}});
                 let json = [(header::CONTENT_TYPE, "application/json")];
                 return (StatusCode::BAD_REQUEST, json, error.to_string()).into_response();
             }
         } else if let Some(last) = req.headers().get("last-event-id") {
-            reader = last.to_str().ok().and_then(|l| remote.resume(session, l));
+            match last.to_str().ok().and_then(|l| remote.resume(session, l)) {
+                Some(Ok(more)) => reader = Some(more),
+                Some(Err(lost)) => {
+                    let events = [(header::CONTENT_TYPE, "text/event-stream")];
+                    return (events, lost).into_response();
+                }
+                None => {}
+            }
         }
     }
     let name = device.name.clone();
@@ -980,9 +1090,9 @@ async fn gate(
 /// What the rest of the process gets of a request: a copy without the token and
 /// without what nobody reads, and only if it is small, in memory too. A wait
 /// keeps its request for up to an hour, and a slice of what the connection
-/// read would keep all of that. With it comes the id, if it is a request of
-/// JSON-RPC. Err is why not, with the status for it.
-async fn slim(req: Request) -> Result<(Request, Option<Value>), (StatusCode, &'static str)> {
+/// read would keep all of that. With it comes what names it, if it is a request
+/// of JSON-RPC. Err is why not, with the status for it.
+async fn slim(req: Request) -> Result<(Request, Option<Rpc>), (StatusCode, &'static str)> {
     let too_large = |why| Err((StatusCode::PAYLOAD_TOO_LARGE, why));
     let (mut head, mut body) = req.into_parts();
     let mut headers = HeaderMap::new();
@@ -1040,21 +1150,23 @@ async fn slim(req: Request) -> Result<(Request, Option<Value>), (StatusCode, &'s
     if branches > MAX_BRANCHES || commas > MAX_COMMAS {
         return too_large("the JSON of this request has too many parts");
     }
-    let mut id = None;
+    let mut rpc = None;
     if head.uri.path() != "/send" {
         let call: Value = serde_json::from_slice(&text).unwrap_or_default();
         let sends = call["method"] == "tools/call" && call["params"]["name"] == "relay_send";
         if text.len() > OTHER_REQUEST && !sends {
             return too_large("a request that sends no message may have 32 KiB");
         }
-        if call.get("method").is_some() {
-            id = call.get("id").cloned();
-        }
+        let id = call.get("id").filter(|_| call.get("method").is_some());
         let token = call.pointer("/params/_meta/progressToken");
-        if !id.iter().chain(token).all(short_id) {
+        if !id.into_iter().chain(token).all(short_id) {
             let why = "an id or a progress token is a whole number or a text of at most 128 bytes";
             return Err((StatusCode::BAD_REQUEST, why));
         }
+        rpc = id.map(|id| Rpc {
+            id: id.clone(),
+            calls: call["method"] == "tools/call",
+        });
         // rmcp gets what was looked at here, not the text it came from: a key
         // that is in there twice must not mean something else to it.
         if !call.is_null() {
@@ -1062,7 +1174,13 @@ async fn slim(req: Request) -> Result<(Request, Option<Value>), (StatusCode, &'s
         }
     }
     text.shrink_to_fit();
-    Ok((Request::from_parts(head, Body::from(text)), id))
+    Ok((Request::from_parts(head, Body::from(text)), rpc))
+}
+
+/// What the gate has to know of a request of JSON-RPC.
+struct Rpc {
+    id: Value,
+    calls: bool,
 }
 
 fn short_id(id: &Value) -> bool {
@@ -1099,6 +1217,7 @@ fn structure(json: &[u8]) -> (usize, usize) {
 struct Pumped {
     events: mpsc::UnboundedReceiver<Result<Bytes, axum::Error>>,
     waiting: Arc<AtomicUsize>,
+    responding: Option<Responding>,
 }
 
 impl Pumped {
@@ -1106,6 +1225,9 @@ impl Pumped {
         let (tx, events) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
         let sum = waiting.clone();
+        let responding = reader.as_ref().map(Reader::response);
+        // It comes back for this stream, whose first event is long gone.
+        let again = reader.as_ref().is_some_and(|r| r.numbered);
         tokio::spawn(async move {
             // False when the client gets no more.
             let give = |event: Bytes| {
@@ -1133,6 +1255,7 @@ impl Pumped {
                 if let Some(reader) = &mut reader {
                     reader.note_number(&event);
                     if is_answer(&event) {
+                        reader.change(|asked| asked.unread = true);
                         answer = Some(event);
                         continue;
                     }
@@ -1141,13 +1264,22 @@ impl Pumped {
                     return;
                 }
             }
+            if again && answer.is_none() {
+                if let Some(reader) = &reader {
+                    answer = reader.lost().await;
+                }
+            }
             // The id is free before the client has the answer: it may ask on.
             drop(reader);
             if let Some(answer) = answer {
                 give(answer);
             }
         });
-        Pumped { events, waiting }
+        Pumped {
+            events,
+            waiting,
+            responding,
+        }
     }
 }
 
@@ -1162,6 +1294,13 @@ impl HttpBody for Pumped {
         let event = std::task::ready!(self.events.poll_recv(cx));
         if let Some(Ok(bytes)) = &event {
             self.waiting.fetch_sub(bytes.len(), Ordering::Relaxed);
+        }
+        if let Some(responding) = &mut self.responding {
+            match &event {
+                Some(Ok(bytes)) => responding.brought |= is_answer(bytes),
+                None if responding.brought => responding.change(|asked| asked.unread = false),
+                _ => {}
+            }
         }
         Poll::Ready(event.map(|e| e.map(Frame::data)))
     }
@@ -1215,7 +1354,7 @@ fn router(path: PathBuf, local_port: u16, host: String) -> (axum::Router, Arc<Re
     let mut sessions = crate::session_manager();
     // rmcp keeps the answers of a session for a client that comes back for
     // them: each for a time after it was read, and the last few that found no
-    // request to go to. Here a client that lost one reads its inbox again.
+    // request to go to. Here a client that lost one is told so (lost_answer).
     sessions.session_config.completed_cache_ttl = Duration::ZERO;
     sessions.session_config.channel_capacity = 1;
     let sessions = Arc::new(sessions);
