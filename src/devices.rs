@@ -34,7 +34,8 @@ use axum::Extension;
 use http_body::{Frame, SizeHint};
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    session::{local::LocalSessionManager, SessionManager},
+    StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -68,6 +69,9 @@ pub const OPEN_PER_DEVICE: usize = 48;
 /// three files, and one message can wake every wait of a device at once.
 const DB_AT_ONCE: usize = 8;
 pub static DB_SLOTS: Semaphore = Semaphore::const_new(DB_AT_ONCE);
+/// Sessions of one device. One more closes its oldest: a client that restarts
+/// often must not lock itself out.
+const SESSIONS_PER_DEVICE: usize = 32;
 /// Messages of one device that nobody has consumed yet.
 const UNCONSUMED_PER_DEVICE: i64 = 500;
 /// Bytes in a name or label from a device: they come back in relay_status and in
@@ -462,6 +466,8 @@ pub struct Remote {
     sessions: Arc<LocalSessionManager>,
     /// Session id -> the device that opened it.
     owners: Mutex<HashMap<String, String>>,
+    /// The same session ids, oldest first.
+    by_age: Mutex<Vec<String>>,
     /// Refused logins since the last audit line; None = no line in the last
     /// minute.
     refused: Mutex<Option<u64>>,
@@ -481,6 +487,7 @@ impl Remote {
             host,
             sessions,
             owners: Mutex::default(),
+            by_age: Mutex::default(),
             refused: Mutex::default(),
             open: Mutex::default(),
         }
@@ -576,6 +583,26 @@ impl Remote {
         f(&mut owners)
     }
 
+    /// Note who opened this session, and close the device's oldest ones over the
+    /// limit.
+    async fn opened(&self, id: &str, device: String) {
+        let too_many = self
+            .with_owners(|owners| {
+                owners.insert(id.to_string(), device.clone());
+                let mut by_age = self.by_age.lock().unwrap();
+                by_age.retain(|id| owners.contains_key(id));
+                by_age.push(id.to_string());
+                let mut own = by_age.clone();
+                own.retain(|id| owners.get(id) == Some(&device));
+                own.truncate(own.len().saturating_sub(SESSIONS_PER_DEVICE));
+                own
+            })
+            .await;
+        for id in too_many {
+            let _ = self.sessions.close_session(&id.into()).await;
+        }
+    }
+
     async fn owns(&self, device: &Device, session: &HeaderValue) -> bool {
         let Ok(id) = session.to_str() else {
             return false;
@@ -655,9 +682,7 @@ async fn gate(State(remote): State<Arc<Remote>>, mut req: Request, next: Next) -
         if opens_one {
             let opened = response.headers().get(HEADER_SESSION_ID);
             if let Some(id) = opened.and_then(|v| v.to_str().ok()) {
-                remote
-                    .with_owners(|owners| owners.insert(id.to_string(), name))
-                    .await;
+                remote.opened(id, name).await;
             }
         }
         response.map(|body| {
@@ -778,7 +803,6 @@ pub async fn start(local_port: u16) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rmcp::transport::streamable_http_server::session::SessionManager;
 
     pub(crate) fn device(name: &str) -> Device {
         Device {
