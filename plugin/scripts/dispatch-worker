@@ -235,22 +235,25 @@
 # in the transcript). The session is the last one the todo's comments name, as
 # [PARKED-SESSION] or as `session:` line, leaving out the ids whose start failed.
 # It comes back only when the todo leaves one candidate: with sessions of more than
-# one agent on it (a worker and its reviewer) --name NAME has to say which one. The
-# owner of the todo stays who it is; only a todo without an owner gets the agent
-# that comes back, and never a reviewer. A comment line after that session that
-# starts with `session:` or holds PARKED-SESSION and cannot be read (no id, no
-# name=, in the middle of a line) may name a newer one: refused, the line quoted.
-# --session UUID says which session it is, with --name when no line has a name for
-# it; that id has to be in the comments or its transcript has to start with this
-# todo's pointer.
+# one agent on it (a worker and its reviewer) --name NAME has to say which one, and
+# without --name the one agent there is has to be called SLUG. A dispatch makes the
+# agent it starts the owner of the todo, a reviewer too. --resume never changes an
+# owner: only a todo without one gets the agent that comes back, and never a
+# reviewer. Only the names rev-* and revN-* are known as reviewers. A comment line
+# after that session that starts with `session:` or holds PARKED-SESSION and cannot
+# be read (no id, no name=, in the middle of a line) may name a newer one: refused,
+# the line quoted. --session UUID says which session it is, with --name when no line
+# has a name for it; that id has to be in the comments or its transcript has to
+# start with this todo's pointer, and sessions.tsv must not have it on another todo.
 # It files [RESUMED: <pane>] and sets state live. Default prompt: read the
 # comments since you were parked and your relay_inbox, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
-# Refused (exit 2, nothing split; the message has the --replacer command): the
-# name or the session is live, a pane of the workspace labelled '<anyone>: SLUG'
-# holds an agent, or herdr's lists cannot be read; the lane tree or
-# the transcript (~/.claude/projects/*/<uuid>.jsonl) is missing; the first pointer
-# in the transcript names another todo; the todo is verified or complete.
+# Refused (exit 2, nothing split): the name or the session is live, or a pane of the
+# workspace labelled '<anyone>: SLUG' holds an agent; the message says to park or
+# reap that agent first. The other refusals print the --replacer command: herdr's
+# lists cannot be read; the lane tree or the transcript
+# (~/.claude/projects/*/<uuid>.jsonl) is missing; the first pointer in the
+# transcript names another todo; the todo is verified or complete.
 #
 # A Claude lane worker also needs full-auto args, which are NOT applied for you:
 #   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
@@ -539,6 +542,16 @@ refuse_resume() {
   echo "dispatch-worker: --resume $RESUME: $1; nothing was split or started. Without this session the way on is a fresh agent: dispatch-worker --replacer --name ${NAME:-<name>} --todo $RESUME --cwd ${CWD:-<lane tree>}" >&2
   exit 2
 }
+# Somebody is on the lane: a replacer is no way out, it would be one more agent.
+refuse_live() {
+  echo "dispatch-worker: --resume $RESUME: $1; nothing was split or started; park or reap that agent first" >&2
+  exit 2
+}
+# The one agent the notes name ($1), taken without --name, has to be called like the
+# todo: a reviewer whose note is the only readable one is not the lane.
+own_name() {
+  [ "$1" = "$TODO" ] || { NAME=""; refuse_resume "the one agent its comments name is $1. If that is the one to bring back, say so with --name $1"; }
+}
 if [ -n "$RESUME" ]; then
   { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model and effort are the lane's own; drop those flags"
   { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
@@ -558,13 +571,19 @@ if [ -n "$RESUME" ]; then
     is_uuid "$SESSION_ARG" || refuse_resume "--session $SESSION_ARG is no uuid"
     SESSION=$SESSION_ARG
     last=$(printf '%s\n' "$rows" | awk -F'\t' -v u="$SESSION" 'tolower($2) == tolower(u) && ($3 != "" || l == "") { l = $0 } END { print l }')
+    on=$(sess_get "$SESSION" 1)
+    { [ -z "$on" ] || [ "$on" = - ] || [ "$on" = "$TODO" ]; } || refuse_resume "session $SESSION is of todo $on (sessions.tsv)"
     was=$(printf '%s\n' "$last" | cut -f3); [ -n "$was" ] || was=$(sess_get "$SESSION" 2)
     { [ -z "$NAME" ] || [ -z "$was" ] || [ "$NAME" = "$was" ]; } || refuse_resume "session $SESSION is of $was, not of $NAME"
     NAME=${NAME:-$was}
-    [ -n "$NAME" ] || NAME=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" && $3 != n { n = $3; c++ } END { if (c == 1) print n }')
+    if [ -z "$NAME" ]; then
+      NAME=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" && $3 != n { n = $3; c++ } END { if (c == 1) print n }')
+      [ -z "$NAME" ] || own_name "$NAME"
+    fi
     [ -n "$NAME" ] || refuse_resume "nothing on the todo says whose session $SESSION is; add --name NAME"
     CWD=$(printf '%s\n' "$last" | cut -f4)
   else
+    asked=$NAME
     if [ -z "$NAME" ]; then
       case "$agents" in *"), "*) refuse_resume "its comments name sessions of more than one agent: $agents. Say which one comes back with --name NAME" ;; esac
     fi
@@ -572,14 +591,16 @@ if [ -n "$RESUME" ]; then
     bad=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$1 == "bad" { b = $5; next } n == "" || $3 == n { b = "" } END { print b }')
     [ -z "$bad" ] || refuse_resume "its comments have a later session note that cannot be read: '$bad'. If you know the session, name it with --session UUID (and --name NAME when the todo does not say whose it is)"
     last=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" 'n == "" || $3 == n { l = $0 } END { print l }')
-    [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents"
+    other="if you know the session, name it with --session UUID"
+    [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents; $other"
     SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
-    { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...)"
+    { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...); $other"
+    [ -n "$asked" ] || own_name "$NAME"
   fi
   # claude writes its ids in lower case; a note by hand may not.
   transcript=""
   for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$(lower "$SESSION")".jsonl; do [ ! -f "$f" ] || { transcript=$f; SESSION=$(lower "$SESSION"); }; done
-  [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects; another session of the lane can be named with --session UUID"
   # The first pointer in the transcript says whose session it is. A name that is
   # missing there (a custom --prompt) is no proof against it.
   whose=$(grep -m1 -oE '(you own|REPLACER for) todo [A-Za-z0-9._-]*' "$transcript" | head -1 | sed 's/.* todo //; s/[.]*$//') || whose=""
@@ -631,7 +652,7 @@ if [ -n "$RESUME" ]; then
     case "$at" in
       none) ;;
       ""|unknown) refuse_resume "herdr agent list could not be read, so nothing says that $NAME is gone" ;;
-      *) refuse_resume "$who is live in pane $at" ;;
+      *) refuse_live "$who is live in pane $at" ;;
     esac
   done
   # Anybody else on this todo, by the pane labels: under another name, or an agent
@@ -644,7 +665,7 @@ if [ -n "$RESUME" ]; then
   case "$at" in
     none) ;;
     "") refuse_resume "herdr's pane list could not be read, so nothing says that nobody else is on this todo" ;;
-    *) refuse_resume "an agent is live in pane $at" ;;
+    *) refuse_live "an agent is live in pane $at" ;;
   esac
 fi
 if [ "$REPLACER" -eq 1 ]; then

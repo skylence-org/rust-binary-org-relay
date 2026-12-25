@@ -1162,10 +1162,12 @@ transcript() { printf '{"type":"user","message":{"content":"%s %s. Read the brie
 start1() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
 # not_back LABEL TEXT: refused as above, and the message names the other way.
 not_back() { refused "$1" "$2"; printf '%s' "$ERR" | grep -q -- '--replacer .*--todo ' || bad "$1: the way out" "err=$ERR"; }
+# not_live LABEL TEXT: refused because somebody is live: the way out is that agent, no --replacer.
+not_live() { refused "$1" "$2"; printf '%s' "$ERR" | grep -q 'park or reap that agent first$' && ! printf '%s' "$ERR" | grep -q -- '--replacer' || bad "$1: the way out" "err=$ERR"; }
 transcript $UW lane-w; bd set-status lane-w in_progress
 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; BEFORE=$(now_is)
-HERDR_STUB_AGENTS=$(agents idle $UX) dw --resume lane-w; not_back "R1 the name is live: refused" "lane-w is live in pane w1:p5"
-HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"zz\",\"pane_id\":\"w1:p7\",\"agent_session\":{\"value\":\"$UW\"}}]}}" dw --resume lane-w; not_back "R1 the session is live under another name: refused" "$UW is live in pane w1:p7"
+HERDR_STUB_AGENTS=$(agents idle $UX) dw --resume lane-w; not_live "R1 the name is live: refused" "lane-w is live in pane w1:p5"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"zz\",\"pane_id\":\"w1:p7\",\"agent_session\":{\"value\":\"$UW\"}}]}}" dw --resume lane-w; not_live "R1 the session is live under another name: refused" "$UW is live in pane w1:p7"
 HERDR_STUB_AGENTS_FAIL=1 dw --resume lane-w; not_back "R1 agent list fails: refused" "could not be read"
 dw --resume lane-w --model opus; not_back "R1 a model of its own: refused" "drop those flags"
 dw --resume no-such; not_back "R1 no such todo: refused" "no such todo"
@@ -1259,8 +1261,8 @@ for T in two-a two-b; do
 done
 # Q2: somebody else on the todo, named or not.
 lane lane-t; HERDR_STUB_AGENTS=$AL dw --park lane-t; BEFORE=$(now_is)
-HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t2: lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"lane-t2"' w1:p5 working "$UX")") dw --resume lane-t; not_back "Q2 another name on the same todo: refused" "pane w1:p5 (lane-t2: lane-t)"
-HERDR_STUB_AGENTS=$(lst agents "$(ag null w1:p5 working "")") dw --resume lane-t; not_back "Q2 the lane's own pane, its agent without a name: refused" "pane w1:p5 (lane-t: lane-t)"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t2: lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"lane-t2"' w1:p5 working "$UX")") dw --resume lane-t; not_live "Q2 another name on the same todo: refused" "pane w1:p5 (lane-t2: lane-t)"
+HERDR_STUB_AGENTS=$(lst agents "$(ag null w1:p5 working "")") dw --resume lane-t; not_live "Q2 the lane's own pane, its agent without a name: refused" "pane w1:p5 (lane-t: lane-t)"
 HERDR_STUB_PANES='not json' dw --resume lane-t; not_back "Q2 pane list is no JSON: refused" "pane list could not be read"
 HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t: lane-t")" "$(pn w1:p6 "zz: my-lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p6 working "$UX")") dw --resume lane-t
 [ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q2 an empty pane of the lane and an agent on another todo: resumed" || bad "Q2 control" "rc=$RC err=$ERR"
@@ -1335,6 +1337,59 @@ i=0; until grep -q '^agent start' "$HERDR_STUB_LOG" || [ $i -ge 100 ]; do sleep 
 HERDR_STUB_START=taken sh "$DW" --resume lane-o >/dev/null 2>&1; l0=$?
 : >"$HERDR_STUB_LOG.release"; wait $p; w0=$?
 [ "$w0$l0 $(tsv "$I" 7) $(tsv "$I" 5)" = "01 live w1:p9" ] && ok "Q10 the same while the first one still starts" || bad "Q10 loser during" "rc=$w0$l0 row=$(tsv "$I" 7) $(tsv "$I" 5) log=$(cat "$HERDR_STUB_LOG")"
+echo "--- bounce 2 (marketplace#20) --------------------------------------------"
+# todo NAME: a fresh in_progress todo, now T. said ID NAME: its session: line, transcript.
+# nohow ID: a transcript without a pointer. row SLUG ID STATE: a sessions.tsv line.
+todo() { T=$1; bd create "$T" --title t --body-file "$TMP/brief.md"; bd set-status "$T" in_progress; }
+said() { bd comment "$T" "session: $1 name=$2 cwd=$RLANE"; transcript "$1" "$T"; }
+nohow() { printf '{"text":"hello"}\n' >"$TR/$1.jsonl"; }
+row() { printf '%s\t%s\t%s\t%s\tw1:p5\t-\t%s\t\n' "$1" "$1" "$2" "$RLANE" "$3" >>"$SESS"; }
+back() { [ $RC -eq 0 ] && start1 | grep -q "^agent start $2 .* --resume $3 " && ok "$1" || bad "$1" "rc=$RC err=$ERR start=$(start1)"; }
+n=0
+uid() { n=$((n + 1)); U=$(printf 'abcdef%02d-0000-4000-8000-000000000000' $n); }
+# B1: the one agent the readable notes name is not called like the todo.
+for how in noname nonote failed session; do
+  todo "one-$how"; uid; IW=$U; uid; IR=$U; transcript $IW $T
+  case $how in
+    noname|session) bd comment $T "[PARKED-SESSION: uuid=$IW cwd=$RLANE] by hand" ;;
+    failed) said $IW $T; row $T $IW failed ;;
+  esac
+  said $IR rev-$T; BEFORE=$(now_is)
+  if [ $how = session ]; then dw --resume $T --session $IW; else dw --resume $T; fi
+  not_back "B1 $how: only the reviewer has a readable note: refused, named" "name is rev-$T"
+  printf '%s' "$ERR" | grep -qF -- "--name rev-$T" && ok "B1 $how: asks for --name" || bad "B1 $how --name" "err=$ERR"
+  dw --resume $T --name rev-$T; back "B1 $how: --name brings the reviewer back" rev-$T $IR
+done
+# B4: sessions.tsv knows the id as one of another todo; - is no todo.
+uid; IO=$U; nohow $IO; row lane-other $IO live
+todo mention; bd comment $T "lane-other runs as $IO, do not touch it"; BEFORE=$(now_is)
+dw --resume $T --session $IO; not_back "B4 --session of another todo's line in sessions.tsv: refused" "is of todo lane-other"
+uid; IO=$U; printf '{"type":"user","cwd":"%s","message":{"content":"hello"}}\n' "$RLANE" >"$TR/$IO.jsonl"; printf -- '-\tnotodo\t%s\t%s\tw1:p5\t-\tlive\t\n' $IO "$RLANE" >>"$SESS"
+todo notodo; bd comment $T "started by hand as $IO"
+dw --resume $T --session $IO --name notodo; back "B4 a line without a todo is no other todo" notodo $IO
+# B6: five rules that held and had no test.
+todo ownerless; uid; said $U rev-ownerless; m0=$(meta $T)
+dw --resume $T --name rev-ownerless; back "B6 a reviewer comes back to a todo without an owner" rev-ownerless $U
+[ "$(meta $T)" = "$m0" ] && ok "B6 and does not become its owner" || bad "B6 owner" "before=$m0 after=$(meta $T)"
+todo nocwd; uid; bd comment $T "session: $U name=nocwd"
+printf '{"type":"user","cwd":"%s","message":{"content":"you own todo nocwd. Read the brief"}}\n' "$RLANE" >"$TR/$U.jsonl"
+dw --resume $T; back "B6 a note without a cwd: resumed" nocwd $U
+grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE " && ok "B6 in the cwd of the transcript" || bad "B6 cwd" "log=$(cat "$HERDR_STUB_LOG")"
+todo pair; uid; said $U pair; BEFORE=$(now_is)
+dw --resume $T --session $U --name rev-pair; not_back "B6 --session of one agent with --name of another: refused" "is of pair, not of rev-pair"
+todo upper; uid; IG=$U; said $IG upper; uid; IF=$U; up=$(printf '%s' $IF | tr a-f A-F)
+bd comment $T "session: $up name=upper cwd=$RLANE"; transcript $IF $T; row upper $IF failed
+dw --resume $T; back "B6 a failed id written in upper case on the todo is passed over" upper $IG
+todo mix; uid; said $U mix; bd comment $T "session:  name=mix (replacer)"; uid; said $U rev-mix; BEFORE=$(now_is)
+dw --resume $T --name mix; not_back "B6 an unreadable line, then another agent's: still refused" "cannot be read"
+# B7: --session is a way out, and the refusal says so.
+todo nofile; uid; bd comment $T "session: $U name=nofile cwd=$RLANE"; BEFORE=$(now_is)
+dw --resume $T; not_back "B7 no transcript: refused" "--session UUID"
+todo bare; bd comment $T "a comment"; BEFORE=$(now_is)
+dw --resume $T; not_back "B7 no session in the comments: refused" "--session UUID"
+dw --resume $T --name bare; not_back "B7 the same with --name" "--session UUID"
+todo others; uid; said $U rev-others; BEFORE=$(now_is)
+dw --resume $T --name others; not_back "B7 sessions of others only: refused" "--session UUID"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
