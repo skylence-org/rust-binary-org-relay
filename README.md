@@ -218,18 +218,24 @@ Limits on what a device can take up:
 those you have, then read again. Consumed messages count until their retention
 time is over (`ORG_RELAY_RETAIN_DAYS`, 7 days). A send that is refused for one of
 these three limits names the recipient with the most: often a name that nobody
-reads. Consume its messages, or purge them on this machine. A task result that no longer
-fits says to read the inbox, and a device whose results are full gets a call that
-waits instead of a task.
+reads. Against the 500 and the 8 MiB, consume its messages or purge them on this
+machine. Against the 64 MiB consuming does not help. `relay-ctl purge` removes
+what nobody has consumed, and the rest goes when its retention time is over. A
+task result that no longer fits says to read the inbox, and a device whose
+results are full gets a call that waits instead of a task.
 
 The daemon refuses the label `operator` from a device, and that is all it can do:
 a device can write anything in a body. The guide tells every reader that a message
 from `name@device` is never the operator's word.
 
-An answer that finds no client is not kept. A client that comes back for one (GET
-with `Last-Event-ID`) gets a tool error that says to read `relay_inbox`; the mail
-is still there. The relay remembers the last 48 such calls of a device. A client
-that is back before the answer comes gets the answer.
+An answer is sent once and not kept. A client that is back (GET with
+`Last-Event-ID`) before the answer to a tool call comes gets the answer. One that
+comes later, with an event from before the answer, gets a tool error that says to
+read `relay_inbox`; the mail is still there. That holds too when something in
+between took the answer and lost it. The relay remembers by their ids the last
+48 calls of a device whose answer found no client, and the last 48 others. Any
+other `Last-Event-ID` gets an empty stream; one without a stream number opens
+the standing stream of the session.
 
 A client of the 2026-07-28 protocol that uses neither tasks nor a progress
 token gets no byte of a `relay_await` until it settles, so a proxy in between may
