@@ -55,7 +55,11 @@
 # registry are under one lock, so simultaneous calls keep both right (#35).
 # HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
 # HERDR_STUB_LIST_LIVE=1 takes the agents of closed panes out of `agent list`.
-# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on.
+# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on
+# (HERDR_STUB_LATE_AT: from another one on).
+# HERDR_STUB_UNNAMED=1: herdr has lost the lane's name (#60), `agent get` answers to a
+# pane id only. HERDR_STUB_PENDING=N: the first N `agent get PANE` say launch_pending;
+# after them the name is gone until an `agent rename`, or stays with HERDR_STUB_IDLED=1.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -129,7 +133,7 @@ case "$1 $2" in
     esac
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge "${HERDR_STUB_LATE_AT:-2}" ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}${HERDR_STUB_TRUST_NEXT:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_TRUST_NEXT:-}" ] && grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && { cat "$HERDR_STUB_TRUST_NEXT"; exit 0; }
@@ -149,10 +153,21 @@ case "$1 $2" in
     elif [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
   "agent get")
     [ -n "${HERDR_STUB_AGENT_FAIL:-}" ] && { echo 'error: herdr socket not reachable' >&2; exit 1; }
+    # By pane id (#60): the name herdr has for it, and launch_pending while it waits for the first idle.
+    case "$3" in
+      *:*)
+        n=$(sed -n "s/ $3\$//p" "$HERDR_STUB_LOG.agents" 2>/dev/null | tail -1); pend=false
+        if [ -n "${HERDR_STUB_PENDING:-}" ]; then
+          if [ "$(grep -c "^agent get $3\$" "$HERDR_STUB_LOG")" -le "$HERDR_STUB_PENDING" ]; then pend=true
+          elif [ -z "${HERDR_STUB_IDLED:-}" ]; then n=$(sed -n "s/^agent rename $3 //p" "$HERDR_STUB_LOG" | tail -1); fi
+        fi
+        printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s","launch_pending":%s,"name":"%s","agent_session":{"value":"%s"}}}}\n' "$3" "${HERDR_STUB_CWD:-/nonexistent}" "$pend" "$n" "${HERDR_STUB_SESSION:-}"; exit 0 ;;
+    esac
     # A started agent answers from the registry (its own pane), whatever else is set.
     if reg=$(grep "^$3 " "$HERDR_STUB_LOG.agents" 2>/dev/null | tail -1) && [ -n "$reg" ]; then
       printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s"}}}\n' "${reg#* }" "${HERDR_STUB_CWD:-/nonexistent}"; exit 0
     fi
+    [ -z "${HERDR_STUB_UNNAMED:-}" ] || { echo '{"error":{"code":"agent_not_found","message":"agent target '"$3"' not found"},"id":"cli:agent:get"}'; exit 1; }
     # Gone between a `pane close` and the next `agent start` (the relaunch).
     if [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG"; then
       echo '{"error":{"code":"agent_not_found","message":"agent target lane-a not found"},"id":"cli:agent:get"}'; exit 1
@@ -1485,6 +1500,39 @@ dw --resume $T; not_back "B7 no session in the comments: refused" "--session UUI
 dw --resume $T --name bare; not_back "B7 the same with --name" "--session UUID"
 todo others; uid; said $U rev-others; BEFORE=$(now_is)
 dw --resume $T --name others; not_back "B7 sessions of others only: refused" "--session UUID"
+echo "--- a name that herdr lost (#60) ----------------------------------------"
+# un [PANE STATUS UUID]...: the agent list, every agent in it without a name.
+un() { local a=(); while [ $# -gt 0 ]; do a+=("$(ag null "$1" "$2" "$3")"); shift 3; done; lst agents "${a[@]}"; }
+lane lane-u60; BEFORE=$(now_is)
+upark() { HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$1 dw --park lane-u60 "${@:2}"; }
+upark "$(un w1:p5 idle "$UX")"; refused "U1 the unnamed agent has another session: not parked" "no agent has its session $I"
+upark "$(un w1:p5 idle "$I" w1:p6 idle "$I")"; refused "U1 two panes with that session: not parked" "2 agents have its session $I"
+upark "$(un w1:p5 idle "$I" w9:p1 idle "$I")"; refused "U1 the second one in another workspace: not parked" "2 agents have its session $I"
+upark "$(lst agents "$(ag '"zz"' w1:p5 idle "$I")")"; refused "U1 the agent with that session has another name: not parked" "is called zz"
+upark "$(un w1:p5 working "$I")"; refused "U2 unnamed but working: not parked" "herdr lists it as working"
+upark 'not json'; refused "U2 the list cannot be read: not parked" "could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p6 "zz: zz")") upark "$(un w9:p1 idle "$I")" --todo lane-u60; refused "U2 its pane is in another workspace: not parked" "pane w9:p1 is not in this workspace"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "zz: zz")") upark "$(un w1:p5 idle "$I")" --todo lane-u60; refused "U2 its pane has the label of another lane: not parked" "is labelled 'zz: zz'"
+PATH="$TMP/curlbin:$PATH" ORG_RELAY_PORT=7999 CURL_OUT='{"awaiting":["lane-u60"]}' upark "$(un w1:p5 idle "$I")"; refused "U2 unnamed with a live relay_await: not parked" "relay_await"
+bd set-status lane-u60 blocked; BEFORE=$(now_is)
+upark "$(un w1:p5 idle "$I")"; refused "U2 the todo is not in progress: not parked" "todo lane-u60 is blocked"
+bd set-status lane-u60 in_progress
+upark "$(un w1:p5 idle "$I" w1:p6 idle "$UX")" --why "waits on review"
+if [ $RC -eq 0 ] && [ "$(grep '^pane close' "$HERDR_STUB_LOG")" = "pane close w1:p5" ] && [ "$(tsv "$I" 7)" = parked ] && sh "$PLUGIN/scripts/board" get lane-u60 | grep -qxF "[PARKED-SESSION: uuid=$I name=lane-u60 cwd=$RLANE] waits on review" && printf '%s' "$ERR" | grep -qF "pane w1:p5 has its session $I"; then ok "U3 the one unnamed agent with the lane's session: parked, and said"; else bad "U3 park" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_LIST_LIVE= upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'does not say that lane-u60 is gone' && ok "U3 herdr still lists its session after the close: exit 1, said" || bad "U3 session stays" "rc=$RC err=$ERR"
+# At work by the read right before the close. That is the third list read here: the
+# lookup has the first.
+HERDR_STUB_LATE_AT=3 HERDR_STUB_AGENTS_LATE=$(un w1:p5 working "$I") upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q "herdr now says 'working'" && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "U3 at work right before the close: not closed" || bad "U3 late" "rc=$RC err=$ERR"
+# The resume: herdr gives up the pending launch, and the name with it, during the call.
+HERDR_STUB_PENDING=2 dw --resume lane-u60
+[ $RC -eq 0 ] && [ "$(grep -E '^agent (get|rename) w1:p9' "$HERDR_STUB_LOG" | cut -d' ' -f2 | tr '\n' ' ')" = "get get get rename " ] && grep -qx 'agent rename w1:p9 lane-u60' "$HERDR_STUB_LOG" && ok "U4 --resume: named again once the launch is no longer pending" || bad "U4 resume" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_PENDING=1 HERDR_STUB_IDLED=1 dw --resume lane-u60
+[ $RC -eq 0 ] && [ "$(grep -c '^agent get w1:p9' "$HERDR_STUB_LOG")" = 2 ] && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && ok "U4 --resume: the first turn ended in time and the name stayed: no rename" || bad "U4 idled" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+# --relaunch finds its pane with the same helper.
+HERDR_STUB_SESSION=$I HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$(un w1:p5 working "$I") dw --relaunch lane-u60 --model sonnet --keep-tier x --no-gauge
+[ $RC -eq 0 ] && grep -qx 'pane close w1:p5' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = closed ] && ok "U5 --relaunch of an unnamed lane: its own pane is reaped" || bad "U5 relaunch" "rc=$RC err=$ERR"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
