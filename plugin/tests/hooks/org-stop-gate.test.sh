@@ -417,15 +417,27 @@ reset; echo "2026-10-26T10:00:00Z dispatch" > "$marker"; agents "$unnamed"
 expect 1 "(N) a line without a key and an unnamed lane at work: in flight" "$(run_gate_org)"
 reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$(printf '%s' "$unnamed" | sed 's/u-1/u-2/')"
 expect 0 "(N) the unnamed agent has a session of nobody: the lane is done" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$(printf '%s' "$unnamed" | sed 's/u-1/U-1/')"
+expect 1 "(N) herdr has the session id in upper case, sessions.tsv in lower case: in flight" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$unnamed"
+cp "$tmp/org/sessions.tsv" "$tmp/org/s"; sed 's/u-1/U-1/' "$tmp/org/s" > "$tmp/org/sessions.tsv"
+expect 1 "(N) the same the other way round: in flight" "$(run_gate_org)"
+mv "$tmp/org/s" "$tmp/org/sessions.tsv"
 reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$unnamed"; msg 2026-10-26T10:05:00Z lane-a doorbell
 expect 0 "(N) unnamed, and its [DONE] doorbell is there: done" "$(run_gate_org)"
 # (K) org-name-keep.sh: a worker takes its own name back at Stop (#60). KEEP: how the stub
 # behaves. late = the list still has the name, agent get ends the launch and it is gone.
+# hang, wrap, noterm = no answer: a plain herdr, a wrapper script with herdr as its child,
+# a herdr that ignores TERM.
 keephook="$here/../../hooks/org-name-keep.sh"
 cat > "$tmp/bin/herdr-keep" <<EOF
 #!/bin/sh
 echo "\$*" >> "$tmp/keep.log"
-[ "\$KEEP" = hang ] && exec sleep 20
+case "\$KEEP" in
+  hang)   exec sleep 20 ;;
+  wrap)   sleep 20; exit 0 ;;
+  noterm) trap '' TERM; exec sleep 20 ;;
+esac
 case "\$1 \$2" in
   "agent get")
     jq -c --arg p "\$3" --arg k "\$KEEP" '{result: {agent: (.result.agents[] | select(.pane_id == \$p) | if \$k == "late" then del(.name) else . end)}}' "$tmp/agents.json" ;;
@@ -433,17 +445,19 @@ case "\$1 \$2" in
   "agent rename") [ "\$KEEP" != pending ] || { echo '{"error":{"code":"agent_launch_pending"}}'; echo refused >&2; exit 1; } ;;
 esac
 EOF
-chmod +x "$tmp/bin/herdr-keep"
+chmod +x "$tmp/bin/herdr-keep"; mkdir "$tmp/keep.d"
 keep() { # keep <case name> <herdr calls expected, ;-joined> <session id> [KEEP]
   : > "$tmp/keep.log"; t0=$(date +%s)
-  out=$(printf '{"session_id":"%s"}' "$3" | KEEP="${4:-}" HERDR_ORG_ROOT="$tmp/org" HERDR_PANE_ID=p2 HERDR_BIN_PATH="$tmp/bin/herdr-keep" sh "$keephook" 2>&1); rc=$?
-  took=$(($(date +%s) - t0)); calls=$(tr '\n' ';' < "$tmp/keep.log")
-  if [ "$rc" = 0 ] && [ -z "$out" ] && [ "$took" -le 2 ] && [ "$calls" = "$2" ]; then pass=$((pass + 1)); echo "ok   $1"; else fail=$((fail + 1)); echo "FAIL $1 (rc=$rc, $took s, calls: $calls, output: $out)"; fi
+  out=$(printf '{"session_id":"%s"}' "$3" | TMPDIR="$tmp/keep.d" KEEP="${4:-}" HERDR_ORG_ROOT="$tmp/org" HERDR_PANE_ID=p2 HERDR_BIN_PATH="$tmp/bin/herdr-keep" sh "$keephook" 2>&1); rc=$?
+  took=$(($(date +%s) - t0)); calls=$(tr '\n' ';' < "$tmp/keep.log"); left=$(ls "$tmp/keep.d")
+  if [ "$rc" = 0 ] && [ -z "$out$left" ] && [ "$took" -le 2 ] && [ "$calls" = "$2" ]; then pass=$((pass + 1)); echo "ok   $1"; else fail=$((fail + 1)); echo "FAIL $1 (rc=$rc, $took s, calls: $calls, output: $out, files left: $left)"; fi
 }
 asked="agent get p2;agent list;"
 agents "$unnamed"; keep "(K) unnamed, its session is live in sessions.tsv: renamed" "${asked}agent rename p2 w-a;" u-1
 keep "(K) herdr refuses the rename as pending: no noise" "${asked}agent rename p2 w-a;" u-1 pending
 keep "(K) herdr hangs: back within 2 s" "agent get p2;" u-1 hang
+keep "(K) a wrapper script whose herdr hangs: back within 2 s" "agent get p2;" u-1 wrap
+keep "(K) a herdr that hangs and ignores TERM: back within 2 s" "agent get p2;" u-1 noterm
 keep "(K) a session that sessions.tsv does not have: herdr is not asked" "" u-2
 agents "$(printf '%s' "$unnamed" | sed 's/u-1/u-3/')"; keep "(K) herdr has another session in the pane: nothing" "agent get p2;" u-1
 agents "$(printf '%s' "$unnamed" | sed 's/"pane_id":"p2"/&,"name":"w-a"/')"; keep "(K) it has its name: nothing" "agent get p2;" u-1
