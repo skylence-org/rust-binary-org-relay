@@ -27,7 +27,8 @@ LOG="$TMP/log"
 # goes to the other row, enter on Yes starts the agent, enter on No ends it. It is
 # drawn from pane read STUB_DIALOG_AT on (default 1); until then the agent's
 # status is unknown, as measured on herdr 0.9.5. STUB_FRAME is another frame with
-# No selected, STUB_YES its row that trusts. STUB_TALK: the started agent's own text
+# No selected, STUB_YES its row that trusts. STUB_NEXT is the frame of a dialog that
+# comes up once the first one was accepted. STUB_TALK: the started agent's own text
 # names the dialog.
 cat >"$TMP/bin/herdr" <<'EOF'
 #!/bin/sh
@@ -56,7 +57,7 @@ case "$1 $2" in
     fi
     if ran && [ -n "${STUB_LIST_FAIL:-}" ]; then echo 'herdr socket not reachable' >&2; exit 1; fi
     if ran && { [ "$(screen)" = gone ] || { [ -n "${STUB_EXITS:-}" ] && grep -q '^settled' "$STUB_LOG"; }; }; then echo '{"result":{"agents":[]}}'; exit 0; fi
-    case $(screen) in started) st=working ;; starting) st=unknown ;; *) st=blocked ;; esac
+    case $(screen) in started) st=working; [ -z "${STUB_NEXT:-}" ] || st=blocked ;; starting) st=unknown ;; *) st=blocked ;; esac
     ! grep -q '^settled' "$STUB_LOG" || st=idle
     if listed; then echo '{"result":{"agents":[{"name":null,"pane_id":"w9:p1","agent_status":"'$st'"}]}}'; else cat "$STUB_AGENTS"; fi ;;
   "agent rename")
@@ -67,7 +68,8 @@ case "$1 $2" in
     case $(screen) in
       no) cat "$STUB_FRAME" ;;
       yes) sed -e 's/^   Yes, .*/   No, exit/' -e "s/❯ No, exit/❯ ${STUB_YES:-Yes, I trust this folder}/" "$STUB_FRAME" ;;
-      started) [ -z "${STUB_TALK:-}" ] || echo 'todo i19: spawn presses enter on "Yes, I trust this folder"' ;;
+      started) [ -z "${STUB_NEXT:-}" ] || cat "$STUB_NEXT"
+        [ -z "${STUB_TALK:-}" ] || echo 'todo i19: spawn presses enter on "Yes, I trust this folder"' ;;
     esac
     [ "${STUB_TRUST:-}" != never ] || grep -c . "$STUB_LOG" ;;
   "workspace create")
@@ -186,6 +188,9 @@ sed -e 's/Trust this repository?/Trust this repository and your home folder?/' -
 spawn STUB_TRUST=no STUB_FRAME="$TMP/home.txt"
 failed 'does not know: "Trust this repository and your home folder?"' && [ -z "$(keys)" ] \
   && ok "a trust dialog spawn does not know: no key, exit 1, the title is quoted" || bad "unknown dialog" "rc=$RC keys=$(keys) out=$OUT"
+spawn STUB_TRUST=yes STUB_FRAME="$FX/frame-trust-repo-358.txt" STUB_YES='Yes, I trust this repository' STUB_NEXT="$TMP/home.txt"
+failed 'does not know: "Trust this repository and your home folder?"' && [ "$(keys)" = "enter " ] \
+  && ok "an unknown trust dialog after an accepted one: no further key, exit 1, the title is quoted" || bad "unknown after accepted" "rc=$RC keys=$(keys) out=$OUT"
 spawn STUB_TALK=1
 [ "$RC" -eq 0 ] && [ -z "$(keys)" ] && [ "$(field .name)" = orch-demo ] \
   && ok "a settled conductor whose text names the dialog: no key, no failure" || bad "trust talk" "rc=$RC keys=$(keys) out=$OUT"

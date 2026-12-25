@@ -310,6 +310,36 @@ for f in home home-norule; do for m in 1 yes; do
 done; done
 tw 1 "$TMP/home.txt" "$HOMEY"
 [ $RC -eq 3 ] && [ -z "$keys" ] && printf '%s' "$ERR" | grep -qF "does not know: \"$HOMEQ\"" && ok "exit 3: the same without --accept-trust" || bad "unknown dialog, no flag" "rc=$RC out=$OUT keys=$keys err=$ERR"
+# Two dialogs in one frame (built, review of PR 59, I1): only the last one counts, and
+# the row under the cursor must be the whole listed row. In B the wide row wraps, so
+# its first line is a listed one. C is B in a pane that draws only the selected row.
+scan() { sh -c '. "$1"; trust_scan "$2"' scan "$PLUGIN/scripts/pane-lib.sh" "$(cat "$1")" | tr '\t' '|'; }
+REPOQ=' Trust this repository?' REPOY='Yes, I trust this repository'
+printf '%s\n' "$REPOQ" '   No, exit' " ❯ $REPOY" " $HOMEQ" '   No, exit' " ❯ $HOMEY" >"$TMP/two-a.txt"
+printf '%s\n' "$REPOQ" ' ❯ No, exit' "   $REPOY" " $HOMEQ" '   No, exit' " ❯ $REPOY" '   and my home folder' >"$TMP/two-b.txt"
+printf '%s\n' "$REPOQ" '   No, exit' " ❯ $REPOY" " $HOMEQ" " ❯ $REPOY" '   and my home folder' >"$TMP/two-c.txt"
+# Below one title: a row that goes on in the next line, and a third row selected.
+printf '%s\n' "$REPOQ" '   No, exit' " ❯ $REPOY" '   and every worktree of it' >"$TMP/longer.txt"
+printf '%s\n' "$REPOQ" '   No, exit' "   $REPOY" ' ❯ Yes, and every worktree of it' >"$TMP/third.txt"
+# M1: the title is out of view. The selected listed row is all that names the dialog.
+printf '%s\n' ' Security guide' " ❯ $REPOY" ' enter to confirm · esc to cancel' >"$TMP/no-title.txt"
+for c in "two-a:$HOMEQ" "two-b:$HOMEQ" "two-c:$HOMEQ" "longer:$REPOY" 'third:Yes, and every worktree of it' "no-title:$REPOY"; do
+  f=${c%%:*} q=${c#*:}
+  got=$(scan "$TMP/$f.txt")
+  [ "$got" = "unknown|none|down|$q" ] && ok "scan of $f: unknown, quotes \"$q\"" || bad "scan $f" "$got"
+  tw 1 "$TMP/$f.txt" "$REPOY" --accept-trust
+  [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.trust == "unknown"' >/dev/null && [ -z "$keys" ] && printf '%s' "$ERR" | grep -qF "does not know: \"$q\"" && ok "exit 3: --accept-trust on $f: no key" || bad "dispatch $f" "rc=$RC out=$OUT keys=$keys err=$ERR"
+done
+printf '%s\n' ' ❯ something else' "   $REPOY" >"$TMP/unselected.txt"
+got=$(scan "$TMP/unselected.txt"); [ "$got" = 'none|none|down|' ] && ok "scan of a listed row that is not selected, no title: none" || bad "scan unselected" "$got"
+# Two known dialogs: the newer one counts.
+printf '%s\n' "$REPOQ" " ❯ $REPOY" ' Trust this folder?' ' ❯ No, exit' >"$TMP/two-known.txt"
+got=$(scan "$TMP/two-known.txt"); [ "$got" = 'known|no|down|' ] && ok "scan of two known dialogs: the last one, No selected" || bad "scan two known" "$got"
+# M3: the binary has more rows that say no. The dialog is seen, and gets no key.
+printf '%s\n' "$REPOQ" ' ❯ No, continue without trusting the repository' ' enter to confirm · esc to cancel' >"$TMP/no-continue.txt"
+got=$(scan "$TMP/no-continue.txt"); [ "$got" = 'known|none|down|' ] && ok "scan of a low pane with another No row selected: known, neither yes nor no" || bad "scan no-continue" "$got"
+tw 1 "$TMP/no-continue.txt" "$REPOY" --accept-trust
+[ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "unconfirmed"' >/dev/null && [ -z "$keys" ] && ok "exit 3: --accept-trust with another No row selected: no key, trust=unconfirmed" || bad "dispatch no-continue" "rc=$RC out=$OUT keys=$keys err=$ERR"
 # An ordinary screen: a worker that writes about the dialog, title and rows in prose.
 for talk in '⏺ The title is now "Trust this folder?" and the rows are "No, exit" and one more.' '⏺ Trust this folder? was the title; I pressed nothing on "❯ No, exit" or "Yes, I trust this folder".'; do
   HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_TALK="$(printf '%s\n' "$talk" '' '─────' '❯ ' '─────' '  ? for shortcuts')" dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions

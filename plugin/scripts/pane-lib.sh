@@ -50,29 +50,49 @@ TRUST_AWK='
 # What the frame shows, as "<known|unknown|none>TAB<selected row: yes|no|none>TAB
 # <key from No toward Yes: up|down>TAB<title of an unknown dialog>". known: a
 # title of the list with one of its option rows below it (a low pane draws only
-# the selected one). unknown: a "No, exit" row and the word trust, but no known
+# the selected one); any row that starts with "No, " is one, but only "No, exit"
+# is reported as no. unknown: a "No, exit" row and the word trust, but no known
 # title; its title is the first row below the last rule, else the first row that
 # says trust. Text that only mentions a row is not that row.
+# yes needs the last cursor row of the frame to be the whole listed row of the
+# last dialog. So a known dialog turns unknown, and that row is quoted, when below
+# its options comes a row that says trust, a second "No, exit", another row under
+# the cursor, or a line that goes on from its Yes row. A selected listed row whose
+# title is out of view is unknown too, and is quoted itself.
 trust_scan() {
   printf '%s\n' "$1" | TRUST_WORDINGS=$TRUST_WORDINGS awk "$TRUST_AWK"'
-    BEGIN { trust_load() }
+    function start(i) { t = i; y = n = opt = 0; sel = "none"; bad = lone = goes_on = "" }
+    function unknown(quote) { start(0); bad = quote }
+    # The word, not a part of a path or a name (/code/x-trust).
+    function says_trust(r) { return r ~ /(^|[^A-Za-z0-9_\/.~-])[Tt]rust/ }
+    BEGIN { trust_load(); start(0) }
     {
       r = $0; gsub(/^[ \t]+|[ \t\r]+$/, "", r)
-      if (r == "") next
-      if (index(r, "───") == 1) { t = y = n = 0; sel = "none"; first = said = ""; rule = 1; next }
-      if (i = trust_title(r)) { t = i; y = n = 0; sel = "none"; next }
+      if (r == "") { goes_on = ""; next }
+      if (index(r, "───") == 1) { start(0); first = said = ""; rule = 1; next }
+      if (i = trust_title(r)) { start(i); next }
       if (first == "") first = r
       if (said == "" && r ~ /[Tt]rust/) said = r
       on = index(r, "❯") == 1
-      if (on) sub(/^❯[ \t]*/, "", r)
+      if (on) { sub(/^❯[ \t]*/, "", r); sel = "none"; lone = "" }
       sub(/^[0-9]+\.[ \t]*/, "", r)
-      if (r == "No, exit") { n = NR; if (on) sel = "no" }
-      else if (t && r == trust_y[t]) { y = NR; if (on) sel = "yes" }
+      if (r == "No, exit") {
+        if (t && n) unknown(r)
+        n = NR; opt = 1; if (on && t) sel = "no"
+      } else if (t && r == trust_y[t]) { y = NR; opt = 1; goes_on = r; if (on) sel = "yes"; next }
+      else if (t && index(r, "No, ") == 1) opt = 1
+      else if (r ~ /^[Ee]nter to confirm/ || index(r, "Trusting: ") == 1) goes_on = ""
+      else if (t && opt && (on || says_trust(r))) unknown(r)
+      else if (t && goes_on != "") unknown(goes_on)
+      else if (on && !t) for (i = 1; i <= trust_n; i++) if (r == trust_y[i]) lone = r
+      goes_on = ""
     }
     END {
-      if (t && (y || n)) printf "known\t%s\t%s\t\n", sel, (y && n && y < n) ? "up" : "down"
-      else if (!t && n && said != "") printf "unknown\tnone\tdown\t%s\n", rule ? first : said
-      else print "none\tnone\tdown\t"
+      if (t && opt) printf "known\t%s\t%s\t\n", sel, (y && n && y < n) ? "up" : "down"
+      else {
+        quote = bad != "" ? bad : (n && said != "") ? (rule ? first : said) : lone
+        printf "%s\tnone\tdown\t%s\n", (quote == "" ? "none" : "unknown"), quote
+      }
     }'
 }
 trust_dialog_up() { case "$(trust_scan "$1")" in known*) return 0 ;; esac; return 1; }
