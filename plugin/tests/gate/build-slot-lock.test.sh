@@ -1241,13 +1241,14 @@ for kind in fifo symlink dangling; do
   rm -f "$QLOG"
 done
 
-# 72. Nobody reads stderr any more: the exit code is still the command's.
+# 72. Nobody reads stderr any more: the exit code is still the command's, and the
+#     line that could not be written turns up neither on stdout nor in the log.
 scene deaf; rm -rf "$Q/lock"
-{ BUILD_SLOT_QUICK_CAP=0 BUILD_SLOT_LOCK="$Q/lock" limit 20 $BS_SH "$BS" --quick sh -c 'sleep 2; exit 7' 2>&1 >/dev/null; echo $? >"$Q/rc"; } | true
-if [ "$(cat "$Q/rc")" = 7 ] && [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && [ -z "$(left)" ]; then
+{ BUILD_SLOT_QUICK_CAP=0 BUILD_SLOT_LOCK="$Q/lock" limit 20 $BS_SH "$BS" --quick sh -c 'sleep 2; exit 7' 2>&1 >"$Q/out"; echo $? >"$Q/rc"; } | true
+if [ "$(cat "$Q/rc")" = 7 ] && [ ! -s "$Q/out" ] && [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && ! grep -q build-slot: "$QLOG" && [ -z "$(left)" ]; then
   ok "stderr is closed at the other end: exit code kept, still logged"
 else
-  bad "closed stderr" "rc=$(cat "$Q/rc") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
+  bad "closed stderr" "rc=$(cat "$Q/rc") out=$(cat "$Q/out") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
 fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"

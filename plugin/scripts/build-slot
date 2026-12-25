@@ -404,14 +404,16 @@ rc=$?
 # As in the trap; a function here would shadow a command of that name in "$@".
 [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
 # The slot is free. What follows may fail or take its time, the exit code stays:
-# a stderr that nobody reads any more must not end this shell either.
+# a stderr that nobody reads any more must not end this shell either. Then bash 3.2
+# keeps the line it could not write and adds it to the next output, stdout or the
+# log. So each line has a subshell of its own, whose stdout is stderr.
 trap '' PIPE
 ran=$(($(date +%s) - start))
 [ "$ran" -gt "$QCAP" ] || exit "$rc"
-echo "build-slot: this --quick command ran $ran s, more than $QCAP s, so it was not quick; call it without --quick" >&2
+( exec >&2; echo "build-slot: this --quick command ran $ran s, more than $QCAP s, so it was not quick; call it without --quick" )
 # /tmp is shared: a FIFO there would block, a symlink lead to another file.
 QLOG="${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-quick.$(id -u).log"; arg=${2:-}
 what=$(printf '%s %s %s' "${PWD##*/}" "${1##*/}" "${arg##*/}" | LC_ALL=C tr -c '[:print:]' '?' | cut -c1-200)
 { [ ! -L "$QLOG" ] && { [ -f "$QLOG" ] || [ ! -e "$QLOG" ]; } &&
-  ( printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${ran}s pid $$ $what" >> "$QLOG" ) 2>/dev/null; } || echo "build-slot: cannot log that in $QLOG" >&2
+  ( printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${ran}s pid $$ $what" >> "$QLOG" ) 2>/dev/null; } || ( exec >&2; echo "build-slot: cannot log that in $QLOG" )
 exit "$rc"
