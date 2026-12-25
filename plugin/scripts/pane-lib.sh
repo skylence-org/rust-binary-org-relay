@@ -148,6 +148,53 @@ trust_unknown() { trust_scan "$1" | awk -F '\t' '$1 == "unknown" { print $4 }'; 
 trust_sel() { trust_scan "$1" | cut -f2; }
 # The key that moves a selected No toward Yes: up when Yes is listed above No.
 trust_key() { trust_scan "$1" | cut -f3; }
+# May the dialog of folder DIR be answered when nobody passed a flag? trusted_copy DIR:
+# 0 when DIR is a copy of a repo that the user has trusted, a skyrift workspace or a
+# linked git worktree; else 1, and NOT_TRUSTED says why. Whoever can write into DIR can
+# put a marker or a .git link there, so DIR only names the source to ask. The source has
+# to be trusted in Claude Code's own file (read, never written), and to say itself that
+# DIR is its copy:
+#   skyrift    SOURCE/.skyrift is about SOURCE, has the source_id of the marker, and its
+#              workspaces_dir is the folder that DIR is directly in
+#   worktree   `git worktree list` of SOURCE has DIR
+# No git runs in DIR, whose config nobody has trusted yet.
+trusted_copy() {
+  NOT_TRUSTED="$1 is not a skyrift workspace or a linked git worktree"
+  tc_dir=$(real_dir "$1") || return 1
+  tc_mark=$tc_dir/.skyrift-workspace
+  if [ -f "$tc_mark" ]; then
+    tc_src=$(toml_str source_root "$tc_mark")
+  elif [ -f "$tc_dir/.git" ]; then
+    tc_link=$(sed -n '1s/^gitdir: //p' "$tc_dir/.git" 2>/dev/null) || tc_link=""
+    case "$tc_link" in /*) ;; *) tc_link=$tc_dir/$tc_link ;; esac
+    case "$tc_link" in */.git/worktrees/*) tc_src=${tc_link%/.git/worktrees/*} ;; *) return 1 ;; esac
+  else
+    return 1
+  fi
+  NOT_TRUSTED="its source '$tc_src' is no folder"
+  tc_src=$(real_dir "$tc_src") || return 1
+  tc_cfg=${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json
+  NOT_TRUSTED="its source $tc_src is not trusted in $tc_cfg, or that file cannot be read"
+  jq -e --arg r "$tc_src" '.projects[$r].hasTrustDialogAccepted == true' "$tc_cfg" >/dev/null 2>&1 || return 1
+  NOT_TRUSTED="$tc_src does not have $tc_dir as its copy"
+  if [ -f "$tc_mark" ]; then
+    tc_id=$(toml_str source_id "$tc_mark")
+    [ -n "$tc_id" ] && [ "$(toml_str id "$tc_src/.skyrift")" = "$tc_id" ] \
+      && [ "$(real_dir "$(toml_str source_root "$tc_src/.skyrift")")" = "$tc_src" ] \
+      && [ "$(real_dir "$(toml_str workspaces_dir "$tc_src/.skyrift")")" = "$(dirname "$tc_dir")" ]
+  else
+    git -C "$tc_src" worktree list --porcelain 2>/dev/null | (
+      while IFS= read -r tc_l; do
+        case "$tc_l" in "worktree "*) [ "$(real_dir "${tc_l#worktree }")" != "$tc_dir" ] || exit 0 ;; esac
+      done
+      exit 1
+    )
+  fi
+}
+# The physical path of the absolute path $1, a folder; fails on anything else.
+real_dir() { case "$1" in /*) CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P ;; *) return 1 ;; esac; }
+# The string value of key $1 in the flat TOML file $2, or nothing.
+toml_str() { sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" "$2" 2>/dev/null | head -1; }
 # A SETTLED frame: two identical consecutive reads 0.5 s apart (review M1: a
 # TUI stalled over 3 s queues both moves, and a read between them can show a
 # transient ❯ Yes whose enter would land on No). Never settled within ~3 s

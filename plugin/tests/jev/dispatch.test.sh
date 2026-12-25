@@ -1703,6 +1703,101 @@ HERDR_STUB_SPLIT_FAIL=1 go next
 for a in "--name orch-fix --prompt hi" "--relaunch orch-fix --model sonnet --keep-tier x"; do
   dw $a --no-gauge; [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF "'orch-fix'" && printf '%s' "$ERR" | grep -q 'conductor' && [ ! -s "$HERDR_STUB_LOG" ] && ok "L10 $a: refused before any herdr call" || bad "L10 $a" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 done
+echo "--- trust by default for a copy of a trusted repo (1.11.4) -------------"
+unset HERDR_STUB_PANES HERDR_STUB_AGENTS HERDR_STUB_CWD HERDR_STUB_LIST_LIVE
+mkdir -p "$TMP/trust"; G=$(cd -P "$TMP/trust" && pwd); CFG="$HOME/.claude.json"
+# repo NAME: a git repo with a worktree NAME-wt and a skyrift workspace NAME-workspaces/ws.
+marker() { printf 'id = "ws1"\nsource_root = "%s"\nsource_id = "%s"\n' "$2" "$3" >"$1/.skyrift-workspace"; }   # DIR SOURCE ID
+repo() {
+  git init -q "$G/$1" && git -C "$G/$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m a
+  git -C "$G/$1" worktree add -q "$G/$1-wt" 2>/dev/null
+  printf 'id = "id-%s"\nsource_root = "%s"\nworkspaces_dir = "%s"\n' "$1" "$G/$1" "$G/$1-workspaces" >"$G/$1/.skyrift"
+  mkdir -p "$G/$1-workspaces/ws/.git"; marker "$G/$1-workspaces/ws" "$G/$1" "id-$1"
+}
+repo good; repo other
+GOOD=$(jq -n --arg g "$G/good" --arg o "$G/other" --arg p "$G" '{projects: {($g): {hasTrustDialogAccepted: true}, ($o): {hasTrustDialogAccepted: false}, ($p): {hasTrustDialogAccepted: true}}}')
+printf '%s\n' "$GOOD" >"$CFG"; sum0=$(cksum <"$CFG")
+# tl DIR [flags]: one dispatch into DIR, onto the trust dialog with Yes selected.
+tl() { tl_d=$1; shift; HERDR_STUB_TRUST=${tl_m:-yes} dw --name lane-a --todo lane-a --cwd "$tl_d" --no-gauge "$@" -- --permission-mode bypassPermissions; keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' '); }
+answered() { [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e --arg b "$2" '.trust == "accepted" and .accepted_by == $b and .state == "working"' >/dev/null && [ "$keys" = "enter " ] && ok "$1" || bad "$1" "rc=$RC keys=$keys out=$OUT err=$ERR"; }
+# asked LABEL REASON: no key, and stderr says why.
+asked() { [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.trust == "prompt" and .state == "trust-prompt" and .accepted_by == ""' >/dev/null && [ -z "$keys" ] && printf '%s' "$ERR" | grep -qF -- "$2" && ok "exit 3, no key: $1" || bad "$1" "rc=$RC keys=$keys out=$OUT err=$ERR"; }
+tl "$G/good-workspaces/ws"; answered "T1 a skyrift workspace of a trusted repo: answered by default" default
+tl "$G/good-wt"; answered "T1 a linked worktree of a trusted repo: answered by default" default
+ln -s "$G/good-wt" "$G/link"; tl "$G/link"; answered "T1 the same worktree through a symlink" default
+tl "$G/good-wt" --accept-trust; answered "T1 with --accept-trust it is the flag" flag
+tl "$G/other-wt" --accept-trust; answered "T1 --accept-trust on a copy of an untrusted repo" flag
+tl "$G/good-workspaces/ws" --no-accept-trust; asked "T2 --no-accept-trust, workspace of a trusted repo" "Not answered: --no-accept-trust"
+tl "$G/good-wt" --no-accept-trust; asked "T2 --no-accept-trust, worktree of a trusted repo" "Not answered: --no-accept-trust"
+for f in "--accept-trust --no-accept-trust" "--no-accept-trust --accept-trust"; do
+  tl "$G/good-wt" $f; [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'exclude each other' && [ ! -s "$HERDR_STUB_LOG" ] && ok "T2 $f: exit 2 before any herdr call" || bad "T2 $f" "rc=$RC err=$ERR"
+done
+for w in other-workspaces/ws other-wt; do tl "$G/$w"; asked "T3 $w: the source is not trusted, only its parent folder is" "$G/other is not trusted in"; done
+mkdir "$G/plain"; tl "$G/plain"; asked "T3 a folder without a source" "is not a skyrift workspace or a linked git worktree"
+tl "$G/good"; asked "T3 a repo itself is no copy" "is not a skyrift workspace or a linked git worktree"
+# Forged: whoever writes into the lane folder can write these files.
+mkdir -p "$G/fake"; marker "$G/fake" "$G/good" id-good; tl "$G/fake"; asked "T4 a copied marker outside the workspaces folder" "does not have $G/fake as its copy"
+mkdir -p "$G/good-workspaces/fake/deep"; marker "$G/good-workspaces/fake" "$G/good" id-other; tl "$G/good-workspaces/fake"; asked "T4 a marker with another source_id" "as its copy"
+marker "$G/good-workspaces/fake" "$G/good" ""; tl "$G/good-workspaces/fake"; asked "T4 a marker without a source_id" "as its copy"
+marker "$G/good-workspaces/fake/deep" "$G/good" id-good; tl "$G/good-workspaces/fake/deep"; asked "T4 a marker one folder too deep" "as its copy"
+marker "$G/good-workspaces/fake" good id-good; tl "$G/good-workspaces/fake"; asked "T4 a marker with a relative source" "is no folder"
+mv "$G/good/.skyrift" "$G/reg"; tl "$G/good-workspaces/ws"; asked "T4 a source that is not registered" "as its copy"
+sed "s|^source_root = .*|source_root = \"$G/other\"|" "$G/reg" >"$G/good/.skyrift"; tl "$G/good-workspaces/ws"; asked "T4 a source whose registration is about another folder" "as its copy"
+mv "$G/reg" "$G/good/.skyrift"
+mkdir "$G/fakewt"; cp "$G/good-wt/.git" "$G/fakewt/.git"; tl "$G/fakewt"; asked "T5 a copied worktree link" "does not have $G/fakewt as its copy"
+echo "gitdir: $G/good/.git/worktrees/none" >"$G/fakewt/.git"; tl "$G/fakewt"; asked "T5 a link to a worktree that does not exist" "as its copy"
+echo "gitdir: $G/good/.git/modules/x" >"$G/fakewt/.git"; tl "$G/fakewt"; asked "T5 a submodule link" "is not a skyrift workspace or a linked git worktree"
+mkdir "$G/mix"; cp "$G/good-wt/.git" "$G/mix/.git"; marker "$G/mix" "$G/good" id-good; tl "$G/mix"; asked "T5 marker and link, both copied" "as its copy"
+[ "$(cksum <"$CFG")" = "$sum0" ] && ok "T6 .claude.json is only read" || bad "T6 written" "$(cat "$CFG")"
+for how in broken cut empty string; do
+  case $how in broken) echo '{"projects": nonsense' ;; cut) printf '%s\n{"x":' "$GOOD" ;; empty) : ;; string) printf '%s' "$GOOD" | jq '.projects[].hasTrustDialogAccepted = "true"' ;; esac >"$CFG"
+  for w in good-workspaces/ws good-wt; do tl "$G/$w"; asked "T6 .claude.json $how, $w" "$G/good is not trusted in"; done
+done
+rm -f "$CFG"; tl "$G/good-wt"; asked "T6 no .claude.json" "is not trusted in"
+mkdir "$G/cfg"; printf '%s\n' "$GOOD" >"$G/cfg/.claude.json"
+CLAUDE_CONFIG_DIR="$G/cfg" tl "$G/good-wt"; answered "T6 the file in CLAUDE_CONFIG_DIR counts" default
+printf '%s\n' "$GOOD" >"$CFG"
+HERDR_STUB_TRUST_FRAME="$TMP/home.txt" HERDR_STUB_TRUST_YES="$HOMEY" tl "$G/good-wt"
+[ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.trust == "unknown" and .accepted_by == ""' >/dev/null && [ -z "$keys" ] && ok "exit 3, no key: T7 the wider question, by default as with the flag" || bad "T7 wider question" "rc=$RC keys=$keys out=$OUT"
+tl_m=stuck tl "$G/good-wt"
+[ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed" and .accepted_by == ""' >/dev/null && [ "$keys" = "up down " ] && printf '%s' "$ERR" | grep -q 'trust (default): after 2 move' && ok "exit 3: T7 Yes never selected, by default: no enter" || bad "T7 stuck" "rc=$RC keys=$keys out=$OUT err=$ERR"
+
+echo "--- --code-mode (1.11.4) -----------------------------------------------"
+CM=CLAUDE_CODE_EXPERIMENTAL_CODE_MODE
+env_of() { grep '^pane split' "$HERDR_STUB_LOG" | tail -1 | grep -oE -- "--env $CM=[^ ]*" | tr '\n' ' '; }
+for m in on off none; do
+  case $m in on) want="--env $CM=1 " ;; off) want="--env $CM=0 " ;; none) want="" ;; esac
+  flag="--code-mode $m"; json=$m; row="live|--permission-mode bypassPermissions --model sonnet --effort high|$m"
+  [ $m != none ] || { flag=""; json=""; row=${row%|none}; }
+  T=lane-cm-$m; bd create $T --title "$T" --body-file "$TMP/brief.md"
+  dw --name $T --todo $T --cwd "$RLANE" --no-gauge $flag -- --permission-mode bypassPermissions; I=$(started)
+  [ $RC -eq 0 ] && [ "$(env_of)" = "$want" ] && printf '%s' "$OUT" | jq -e --arg m "$json" '.code_mode == $m' >/dev/null && ! start1 | grep -q 'code-mode' && ok "C1 ${flag:-no --code-mode}: pane env '$want', nothing in claude's args" || bad "C1 $m" "rc=$RC env=$(env_of) out=$OUT err=$ERR start=$(start1)"
+  [ "$(awk -F'\t' -v u="$I" '$3 == u' "$SESS" | cut -f7- | tr '\t' '|')" = "$row" ] && ok "C1 $m: sessions.tsv ends in $row" || bad "C1 $m tsv" "$(awk -F'\t' -v u="$I" '$3 == u' "$SESS")"
+  transcript "$I" $T
+  dw --resume $T
+  [ $RC -eq 0 ] && start1 | grep -q -- "--effort high --resume $I " && [ "$(env_of)" = "$want" ] && ok "C2 $m: --resume starts it with the same pane env" || bad "C2 $m" "rc=$RC env=$(env_of) err=$ERR start=$(start1)"
+  dw --resume $T; [ $RC -eq 0 ] && [ "$(env_of)" = "$want" ] && ok "C2 $m: and the resume after that" || bad "C2 $m twice" "rc=$RC env=$(env_of) err=$ERR"
+  now_is >"$TMP/before"; dw --resume $T --code-mode on
+  [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'drop those flags' && ! grep -q '^pane split' "$HERDR_STUB_LOG" && now_is | cmp -s - "$TMP/before" && ok "C2 $m: --resume --code-mode is refused, nothing changed" || bad "C2 $m flag" "rc=$RC err=$ERR"
+  P="{\"result\":{\"panes\":[{\"pane_id\":\"w1:p5\",\"label\":\"$T: $T\"}]}}"
+  HERDR_STUB_PANES=$P HERDR_STUB_SESSION=$I HERDR_STUB_CWD=$RLANE HERDR_STUB_START=bad dw --relaunch $T --model sonnet --keep-tier x --no-gauge --no-accept-trust
+  [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -qF -- "--no-accept-trust${flag:+ $flag} -- " && ok "C3 $m: the re-dispatch of a failed --relaunch has both flags" || bad "C3 $m redo" "rc=$RC err=$ERR"
+  HERDR_STUB_PANES=$P HERDR_STUB_SESSION=$I HERDR_STUB_CWD=$RLANE dw --relaunch $T --model sonnet --keep-tier x --no-gauge
+  [ $RC -eq 0 ] && [ "$(started)" != "$I" ] && [ "$(env_of)" = "$want" ] && [ "$(awk -F'\t' -v u="$(started)" '$3 == u { print $9 }' "$SESS")" = "$json" ] && ok "C3 $m: --relaunch keeps it, on the new session's line too" || bad "C3 $m" "rc=$RC env=$(env_of) err=$ERR"
+done
+I=$(started)
+HERDR_STUB_PANES=$P HERDR_STUB_SESSION=$I HERDR_STUB_CWD=$RLANE dw --relaunch $T --code-mode off --model sonnet --keep-tier x --no-gauge
+[ $RC -eq 0 ] && [ "$(env_of)" = "--env $CM=0 " ] && ok "C3 --relaunch --code-mode changes it" || bad "C3 change" "rc=$RC env=$(env_of) err=$ERR"
+I=$(started); HERDR_STUB_PANES=$P HERDR_STUB_CWD=$RLANE dw --relaunch $T --model sonnet --keep-tier x --no-gauge
+[ $RC -eq 0 ] && [ "$(env_of)" = "--env $CM=0 " ] && ok "C3 herdr names no session: the last session: line on the todo has the mode" || bad "C3 no session" "rc=$RC env=$(env_of) err=$ERR"
+for v in 1 On ""; do
+  dw --name lane-a --todo lane-a --no-gauge --code-mode "$v" -- --permission-mode bypassPermissions
+  [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF -- "--code-mode takes on or off, got '$v'" && [ ! -s "$HERDR_STUB_LOG" ] && ok "C4 --code-mode '$v': exit 2 before any herdr call" || bad "C4 '$v'" "rc=$RC err=$ERR"
+done
+# The wording is the one of Claude Code's docs, not a captured frame.
+HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_TALK="$(printf ' Code Mode is experimental\n ❯ 1. Yes, turn on Code Mode\n   2. No')" dw --name lane-a --todo lane-a --no-gauge --code-mode on -- --permission-mode bypassPermissions
+printf '%s' "$OUT" | jq -e '.submit == "launch-arg-unconfirmed" and .trust == "none"' >/dev/null && printf '%s' "$ERR" | grep -q 'question whether to turn on Code Mode' && ! grep -q 'send-keys' "$HERDR_STUB_LOG" && ok "C5 the question of a first Code Mode session: named on stderr, no key" || bad "C5 question" "rc=$RC out=$OUT err=$ERR"
+
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
