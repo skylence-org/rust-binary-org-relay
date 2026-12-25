@@ -79,6 +79,7 @@ Herdr is the agent multiplexer: real terminal panes, semantic agent state (`work
 - **Hooks** (`hooks/hooks.json`, wired on install):
   - `org-lane-mark.sh` (PreToolUse on Bash and skyline_run) records one line per org event, `dispatch` or `wait`
   - `org-stop-gate.sh` (Stop) blocks a marked session's first stop after each org-state change with the anti-idle sweep, and asks for a one-line reply in chat
+  - `org-name-keep.sh` (Stop) gives a worker the herdr name back that herdr dropped during a long first turn, from its session's line in `sessions.tsv`
   - `org-conduct-refresh.sh` (SessionStart, matchers `startup|resume|compact`) primes the role-skill contract in fresh sessions and re-injects the re-read order after compaction
 - **templates/claude-md.md**: worker guidance to paste into `~/.claude/CLAUDE.md` on a machine that runs lane workers.
 - **templates/reviewer-brief.md**: the L10 reviewer-lane dispatch contract — two-stage verdict (spec compliance and artifact quality), severity-ranked findings, forced `READY:` verdict, review-package-as-file.
