@@ -136,12 +136,119 @@ relay_observability_status` over the audit / access / nudge JSONL streams.
   daemon on the same db is unaffected), stamped when relay_inbox or a waking
   relay_await first hands a row over.
 
+**A second device (1.11.0):** another machine can use this queue through a
+Cloudflare tunnel. The daemon then listens on a second loopback port that asks
+for a device token on every request. Without the config file that port does not
+exist, and the local port works as before.
+
+1. Make a token per device: `openssl rand -hex 32`.
+2. Write `remote.json` next to the database (the `ORG_RELAY_DB` directory), the
+   first time and at every change as a new file that takes the place of the old
+   one. With `umask 077` no other user can read it, not even while it is being
+   written, and the daemon never sees half of it. A device name matches
+   `[a-z][a-z0-9_-]{0,31}`:
+
+   ```sh
+   (umask 077; cat > remote.json.new) <<'EOF'
+   {"port": 7432, "host": "relay.example.com", "devices": {"laptop": "<token>"}}
+   EOF
+   mv remote.json.new remote.json
+   ```
+3. Restart the daemon. One line on stderr says `remote access on`, or `remote
+   access OFF` and why: a file others can read, a short or doubled token, a
+   port in use. The local port runs either way.
+4. Put a Cloudflare Access service token in front of the hostname, before the
+   tunnel leads anywhere.
+5. Then point the tunnel at `http://127.0.0.1:7432`, **never at 7431**: that
+   port has no login. It refuses requests that carry Cloudflare's
+   `CF-Connecting-IP` header, which is a safety net and no lock.
+6. On the other device, next to its own local relay:
+
+   ```sh
+   claude mcp add --transport http --scope user relay-mac https://relay.example.com/mcp \
+     --header "Authorization: Bearer <token>" \
+     --header "CF-Access-Client-Id: <id>" --header "CF-Access-Client-Secret: <secret>"
+   ```
+
+   Scripts post to `https://relay.example.com/send` with the same headers. The
+   token is then in that machine's shell history and, as plain text, in its
+   Claude config: whoever reads those acts as the device.
+
+To revoke a device, write the file again without it (step 2). The file is read on
+every request, so the device's next request gets 401. What it still has open
+ends within a minute: a wait returns an error instead of the mail, and then the
+connections it was the last to log in on are closed, also one with an answer that
+nobody reads. A new token for the same name does the same to the old one. No
+restart. `port` and `host` do need one.
+
+While the file is missing or cannot be read, every remote request gets 401.
+Without the file everything open ends as above. With one that cannot be read or
+is not valid, that happens only when it is still so at the next check, 20 s
+later; the error of a wait says that this was the reason.
+
+A device acts as `<name>@<device>` and nobody else: `orch-foo` with the
+laptop's token is `orch-foo@laptop`, as sender and as reader. It has
+`relay_guide`, `relay_send`, `relay_inbox`, `relay_consume`, `relay_await` and
+`relay_status`; the last one shows the queue names and counts of the whole box.
+Nothing wakes an idle agent on another device: it awaits, or it reads its inbox
+at its next turn. Refused logins are in the audit stream (`remote_refused`), at
+most one line a minute.
+
+A new device gets a new name. A name that is used again, even with another
+token, inherits the sessions, tasks and mail of the old one.
+
+Limits on what a device can take up:
+
+| what | limit |
+| --- | --- |
+| connections, all devices together | 96 |
+| open responses (more get 503), running calls, open tasks | 48 of each per device |
+| sessions | 32 per device, one more closes the oldest |
+| a message | body 128 KiB; names and `lane` 128 bytes; every `kind` but `operator` |
+| a request | 256 KiB with a message, else 32 KiB; 256 brackets and colons and 1200 commas outside strings (more get 413); path and headers 4 KiB, counting those the daemon reads (more get 431) |
+| a JSON-RPC id, a progress token | 128 bytes (more get 400) |
+| requests with one id in a session | one at a time (a second one gets 400); a call whose client hung up has its id until it is over |
+| an answer with messages | the oldest that fit in 1 MiB, at most 100, at least one |
+| messages nobody has consumed | 500 or 8 MiB per device |
+| messages in the database, consumed or not | 64 MiB per device, each counted with 4 KiB on top |
+| ids in one `relay_consume` | 1000 |
+| results of settled tasks | 8 MiB per device |
+
+`remaining` in an answer says how many messages did not fit: `relay_consume`
+those you have, then read again. Consumed messages count until their retention
+time is over (`ORG_RELAY_RETAIN_DAYS`, 7 days). A send that is refused for one of
+these three limits names the recipient with the most: often a name that nobody
+reads. Against the 500 and the 8 MiB, consume its messages or purge them on this
+machine. Against the 64 MiB consuming does not help. `relay-ctl purge` removes
+what nobody has consumed, and the rest goes when its retention time is over. A
+task result that no longer fits says to read the inbox, and a device whose
+results are full gets a call that waits instead of a task.
+
+The daemon refuses the label `operator` from a device, and that is all it can do:
+a device can write anything in a body. The guide tells every reader that a message
+from `name@device` is never the operator's word.
+
+An answer is sent once and not kept. A client that is back (GET with
+`Last-Event-ID`) before the answer to a tool call comes gets the answer. One that
+comes later, with an event from before the answer, gets a tool error that says to
+read `relay_inbox`; the mail is still there. That holds too when something in
+between took the answer and lost it. The relay remembers by their ids the last
+48 calls of a device whose answer found no client, and the last 48 others. Any
+other `Last-Event-ID` gets an empty stream; one without a stream number opens
+the standing stream of the session.
+
+A client of the 2026-07-28 protocol that uses neither tasks nor a progress
+token gets no byte of a `relay_await` until it settles, so a proxy in between may
+cut a long one. Give it a short `timeout_s`.
+
 Layout: `src/queue.rs` (data plane + awaiter and last-seen registries + stats),
 `src/server.rs` (rmcp handler + guide gate + SEP-2663 tasks), `src/guide.rs`
-(guide text + pinned refusal), `src/nudge.rs` (watchdog), `src/main.rs`
+(guide text + pinned refusal), `src/nudge.rs` (watchdog), `src/devices.rs`
+(the listener for other devices: config, login, names), `src/main.rs`
 (axum serve + /health + /status + /send), `relay-ctl` (daemon control,
-`send`, `purge`), `test/` (concurrency smoke, nudge classify, relay-ctl
-send and purge suites).
+`send`, `purge`), `test/` (concurrency and remote smokes, nudge classify,
+relay-ctl send and purge suites), `tests/remote.rs` (the remote listener, black
+box).
 
 Status: 1.5.0 — gate: `cargo test` and the concurrency smoke in the
 org-relay CI job, plus the relay-ctl send and purge suites. History,

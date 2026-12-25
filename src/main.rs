@@ -12,6 +12,8 @@
 //! Transport: rmcp streamable HTTP behind axum (the binary-skyline stack),
 //! serving POST/GET/DELETE /mcp plus a bare GET /health. Wire an agent with:
 //! `claude mcp add --transport http relay http://127.0.0.1:7431/mcp`
+//! A second listener, for other devices, exists only with a remote.json
+//! (devices.rs).
 //!
 //! Guide gate: messaging tools refuse until the session reads relay://guide
 //! (or calls relay_guide); strictly per-session and in-memory — every
@@ -23,6 +25,7 @@
 //! coverage, where task-backed coverage requires tasks/get poll liveness
 //! (nudge.rs, queue.rs).
 
+mod devices;
 mod guide;
 mod nudge;
 mod queue;
@@ -75,7 +78,9 @@ fn build_router() -> axum::Router {
     async fn status() -> impl axum::response::IntoResponse {
         let body = tokio::task::spawn_blocking(|| {
             queue::op_sync("relay_status", &serde_json::json!({}))
-                .unwrap_or_else(|e| serde_json::json!({"error": e, "build": build_info()}))
+                .unwrap_or_else(
+                    |e| serde_json::json!({"error": e.to_string(), "build": build_info()}),
+                )
                 .to_string()
         })
         .await
@@ -93,34 +98,81 @@ fn build_router() -> axum::Router {
     // exist here. Same op layer as the tool: durable enqueue + audit event +
     // in-process wake of a live awaiter.
     async fn send(body: String) -> impl axum::response::IntoResponse {
-        let json_ct = [(axum::http::header::CONTENT_TYPE, "application/json")];
-        let args: serde_json::Value = match serde_json::from_str(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    json_ct,
-                    serde_json::json!({"error": format!("invalid JSON body: {e}")}).to_string(),
-                );
-            }
-        };
-        let (code, out) =
-            tokio::task::spawn_blocking(move || match queue::op_sync("relay_send", &args) {
-                Ok(v) => (axum::http::StatusCode::OK, v.to_string()),
-                Err(e) => (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    serde_json::json!({"error": e}).to_string(),
-                ),
-            })
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{{\"error\":\"{e}\"}}"),
-                )
-            });
-        (code, json_ct, out)
+        send_message(body, None).await
     }
+    // A tunnel belongs on the remote port (devices.rs). One pointed here by
+    // mistake would open /send and /status, which check nothing: refuse what
+    // Cloudflare marks as its own.
+    async fn refuse_tunnel(
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if req.headers().contains_key("cf-connecting-ip") {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+        next.run(req).await
+    }
+
+    let service: StreamableHttpService<server::RelayServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(server::RelayServer::new()),
+            Arc::new(session_manager()),
+            StreamableHttpServerConfig::default(),
+        );
+
+    axum::Router::new()
+        .nest_service("/mcp", service)
+        .route("/health", get(health))
+        .route("/status", get(status))
+        .route("/send", post(send))
+        .layer(body_limit())
+        .layer(axum::middleware::from_fn(refuse_tunnel))
+}
+
+/// POST /send on either listener. With a device, the sender is that device's.
+pub(crate) async fn send_message(
+    body: String,
+    device: Option<&devices::Device>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let reply = |code: StatusCode, body: String| {
+        let json_ct = [(axum::http::header::CONTENT_TYPE, "application/json")];
+        (code, json_ct, body).into_response()
+    };
+    let refuse = |error: String| {
+        let body = serde_json::json!({"error": error}).to_string();
+        reply(StatusCode::BAD_REQUEST, body)
+    };
+    let mut args: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return refuse(format!("invalid JSON body: {e}")),
+    };
+    if let Some(device) = device {
+        if let Err(e) = device.qualify("relay_send", &mut args) {
+            return refuse(e);
+        }
+        return match devices::run(device, "relay_send", args).await {
+            Ok(v) => reply(StatusCode::OK, v.to_string()),
+            Err(e) => refuse(e),
+        };
+    }
+    match tokio::task::spawn_blocking(move || queue::op_sync("relay_send", &args)).await {
+        Ok(Ok(v)) => reply(StatusCode::OK, v.to_string()),
+        Ok(Err(e)) => refuse(e.to_string()),
+        Err(e) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{{\"error\":\"{e}\"}}"),
+        ),
+    }
+}
+
+pub(crate) fn body_limit() -> tower_http::limit::RequestBodyLimitLayer {
+    tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024)
+}
+
+pub(crate) fn session_manager() -> LocalSessionManager {
     // SESSION KEEP-ALIVE (field-measured 2026-08-05, todo-app org debrief):
     // rmcp's default kills a session after 300s of bus inactivity, which is
     // NORMAL for an org agent between beats — every kill forced a client
@@ -139,23 +191,10 @@ fn build_router() -> axum::Router {
     } else {
         Some(std::time::Duration::from_secs(keep_alive_s))
     };
-    let session_manager = Arc::new(sm);
-    let service: StreamableHttpService<server::RelayServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || Ok(server::RelayServer::new()),
-            session_manager,
-            StreamableHttpServerConfig::default(),
-        );
-
-    axum::Router::new()
-        .nest_service("/mcp", service)
-        .route("/health", get(health))
-        .route("/status", get(status))
-        .route("/send", post(send))
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024))
+    sm
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -201,6 +240,7 @@ async fn main() {
         "org-relay: serving MCP on http://{addr}/mcp  (db: {})",
         queue::db_path()
     );
+    devices::start(port).await;
     if !nudge::nudge_enabled() {
         eprintln!("org-relay: nudge watchdog OFF (ORG_RELAY_NUDGE)");
     } else if let Some(h) = nudge::nudge_helper() {

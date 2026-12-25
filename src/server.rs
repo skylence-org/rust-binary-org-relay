@@ -21,8 +21,10 @@
 //! recipient in the awaiter registry for its whole lifetime — that registry
 //! is what the nudge watchdog and relay_status read.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
@@ -37,10 +39,11 @@ use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Value};
 
+use crate::devices::{self, Device, Open, Remote};
 use crate::guide::{
     guide_hash, GUIDE_GATE_REFUSAL, GUIDE_RESOURCE, GUIDE_URI, SERVER_INSTRUCTIONS,
 };
-use crate::queue::{self, TaskCoverGuard, AWAIT_MAX_S};
+use crate::queue::{self, OpError, TaskCoverGuard, AWAIT_MAX_S};
 
 /// Tools that refuse until the session has read relay://guide. The guide is
 /// the wake-plane contract; status/observability tools stay ungated so a
@@ -54,6 +57,107 @@ fn tasks() -> &'static TaskManager {
     T.get_or_init(TaskManager::new)
 }
 
+/// The longest possible hold plus an hour of result retention.
+const TASK_TTL_MS: u64 = (AWAIT_MAX_S + 3600) * 1000;
+/// The task manager keeps a task for its TTL and the result for one more; a
+/// minute on top, so that a record never goes before its task.
+const TASK_OWNER_KEPT: Duration = Duration::from_millis(2 * TASK_TTL_MS + 60_000);
+
+/// Task id -> the device that created it. Only device tasks are here. A record
+/// goes by its age: asking the task manager would make it walk all its tasks,
+/// once per record.
+#[derive(Default)]
+struct TaskOwners {
+    by_id: HashMap<String, TaskOwner>,
+    by_age: VecDeque<(Instant, String)>,
+    /// Device -> the bytes of all its records.
+    kept: HashMap<String, usize>,
+}
+
+struct TaskOwner {
+    device: String,
+    /// The task manager holds on to a result until the task expires, and has no
+    /// way to drop one sooner. So it is counted.
+    bytes: usize,
+}
+
+/// What a task costs without a result, rounded up.
+const TASK_BYTES: usize = 1024;
+
+impl TaskOwners {
+    /// Drop the records whose task is gone. Returns how many it looked at:
+    /// those, and one.
+    fn forget_old(&mut self, now: Instant) -> usize {
+        let mut looked = 0;
+        while let Some((at, id)) = self.by_age.front() {
+            looked += 1;
+            if now.duration_since(*at) < TASK_OWNER_KEPT {
+                break;
+            }
+            if let Some(old) = self.by_id.remove(id) {
+                if let Some(kept) = self.kept.get_mut(&old.device) {
+                    *kept -= old.bytes;
+                }
+            }
+            self.by_age.pop_front();
+        }
+        looked
+    }
+
+    fn add(&mut self, task_id: &str, device: &str, now: Instant) -> usize {
+        let looked = self.forget_old(now);
+        let owner = TaskOwner {
+            device: device.to_string(),
+            bytes: TASK_BYTES,
+        };
+        self.by_id.insert(task_id.to_string(), owner);
+        self.by_age.push_back((now, task_id.to_string()));
+        *self.kept.entry(device.to_string()).or_default() += TASK_BYTES;
+        looked
+    }
+
+    fn full(&mut self, device: &str, now: Instant) -> bool {
+        self.forget_old(now);
+        self.kept
+            .get(device)
+            .is_some_and(|kept| *kept >= devices::BYTES_PER_DEVICE)
+    }
+
+    /// Whether the device has room for this task's result; counted if so.
+    fn settle(&mut self, task_id: &str, bytes: usize) -> bool {
+        let Some(owner) = self.by_id.get_mut(task_id) else {
+            return false;
+        };
+        let kept = self.kept.entry(owner.device.clone()).or_default();
+        if *kept + bytes > devices::BYTES_PER_DEVICE {
+            return false;
+        }
+        owner.bytes += bytes;
+        *kept += bytes;
+        true
+    }
+}
+
+/// The result as the task keeps it. One too big for its device becomes a
+/// pointer to the inbox, where the mail still is.
+fn keep_result(result: CallToolResult, owner: &Option<String>, task_id: &str) -> CallToolResult {
+    if owner.is_none() {
+        return result;
+    }
+    let bytes = serde_json::to_string(&result).map_or(usize::MAX, |s| s.len());
+    let fits =
+        bytes <= devices::BYTES_PER_DEVICE && task_owners().lock().unwrap().settle(task_id, bytes);
+    if fits {
+        return result;
+    }
+    err_result("mail is waiting, but it is too much for a task to keep: read relay_inbox".into())
+}
+
+fn task_owners() -> &'static Mutex<TaskOwners> {
+    static O: OnceLock<Mutex<TaskOwners>> = OnceLock::new();
+    O.get_or_init(Mutex::default)
+}
+
 pub struct RelayServer {
     /// GUIDE-GATE condition: set once relay://guide has been read this
     /// session (resource read or relay_guide tool). One RelayServer exists
@@ -61,6 +165,8 @@ pub struct RelayServer {
     /// main.rs) — and one per REQUEST on the stateless path, where this flag
     /// is meaningless and the gate is skipped (see module doc).
     guide_read: AtomicBool,
+    /// Set on the listener for other devices, None on the local one.
+    remote: Option<Arc<Remote>>,
 }
 
 /// Whether the request rides an rmcp session: the transport injects the
@@ -77,6 +183,41 @@ impl RelayServer {
     pub fn new() -> Self {
         RelayServer {
             guide_read: AtomicBool::new(false),
+            remote: None,
+        }
+    }
+
+    pub fn for_devices(remote: Arc<Remote>) -> Self {
+        RelayServer {
+            remote: Some(remote),
+            ..RelayServer::new()
+        }
+    }
+
+    /// The device behind this request, None on the local listener. Read from
+    /// the request every time and never kept: one server answers many
+    /// requests. No device on the remote listener is a refusal.
+    fn device(&self, ext: &rmcp::model::Extensions) -> Result<Option<Device>, String> {
+        if self.remote.is_none() {
+            return Ok(None);
+        }
+        ext.get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<Device>())
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "no device behind this request".to_string())
+    }
+
+    /// A device reaches only the tasks it created. The answer for any other
+    /// task is the task manager's own for an id it does not know.
+    fn check_task(&self, id: &str, ext: &rmcp::model::Extensions) -> Result<(), ErrorData> {
+        let unknown = || ErrorData::invalid_params(format!("unknown task: {id}"), None);
+        let Some(device) = self.device(ext).map_err(|_| unknown())? else {
+            return Ok(());
+        };
+        match task_owners().lock().unwrap().by_id.get(id) {
+            Some(owner) if owner.device == device.name => Ok(()),
+            _ => Err(unknown()),
         }
     }
 
@@ -140,7 +281,8 @@ fn tool_defs() -> Value {
         "agent": {"type": "string"}, "count": {"type": "integer"},
         "messages": {"type": "array", "items": msg_schema},
         "timed_out": {"type": "boolean"}, "note": {"type": "string"},
-        "after_id": {"type": "integer"}, "deferred": {"type": "integer"}}});
+        "after_id": {"type": "integer"}, "deferred": {"type": "integer"},
+        "remaining": {"type": "integer", "description": "only for another device: messages that did not fit in this answer"}}});
     json!([
         {"name": "relay_guide",
          "description": "The relay guide (same text as resource relay://guide). Reading it unlocks the messaging tools for this session: the guide is the wake-plane contract (task-backed awaiting, arm-as-last-call, inbox-first turn entry, consume-after-acting).",
@@ -298,7 +440,11 @@ impl ServerHandler for RelayServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(build_tools())
+        let mut tools = build_tools();
+        if self.remote.is_some() {
+            tools.retain(|t| devices::TOOLS.contains(&t.name.as_ref()));
+        }
+        Ok(ListToolsResult::with_all_items(tools)
             .with_ttl_ms(3_600_000)
             .with_cache_scope(CacheScope::Private))
     }
@@ -310,10 +456,24 @@ impl ServerHandler for RelayServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let started = std::time::Instant::now();
         let name = request.name.to_string();
-        let args: Value = request
+        let mut args: Value = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
+        let device = match self.device(&context.extensions) {
+            Ok(device) => device,
+            Err(e) => return Ok(err_result(e).into()),
+        };
+        let qualified = device.as_ref().map(|d| d.qualify(&name, &mut args));
+        if let Some(Err(e)) = qualified {
+            let refusal = err_result(e);
+            log_access(&name, &args, started, &refusal);
+            return Ok(refusal.into());
+        }
+        let error_text: fn(OpError) -> String = match device {
+            Some(_) => devices::error_text,
+            None => |e: OpError| e.to_string(),
+        };
         // Guide gate: strictly per-session and in-memory. No persisted ack —
         // the client token (clientInfo name/version) is shared by every
         // session of the same client build, so a durable ledger would let the
@@ -326,6 +486,32 @@ impl ServerHandler for RelayServer {
             return Ok(refusal.into());
         }
 
+        // A device whose settled tasks fill their 8 MiB gets a call that waits.
+        let full = |d: &Device| {
+            let mut owners = task_owners().lock().unwrap();
+            owners.full(&d.name, Instant::now())
+        };
+        let as_task = name == "relay_await"
+            && context
+                .client_capabilities()
+                .is_some_and(|caps| caps.supports_tasks())
+            && !device.as_ref().is_some_and(full);
+        // A device's place for this call, or for the task it becomes.
+        let mut ticket = None;
+        if let (Some(remote), Some(device)) = (&self.remote, &device) {
+            let kind = if as_task { Open::Task } else { Open::Call };
+            ticket = remote.enter(kind, device);
+            if ticket.is_none() {
+                let refusal = err_result(format!(
+                    "this device has {} calls or tasks open, the most it may have: wait until one ends",
+                    devices::OPEN_PER_DEVICE
+                ));
+                log_access(&name, &args, started, &refusal);
+                return Ok(refusal.into());
+            }
+        }
+        let bounds = device.as_ref().map(|_| &devices::BOUNDS);
+
         match name.as_str() {
             "relay_guide" => {
                 self.on_guide_read();
@@ -334,13 +520,10 @@ impl ServerHandler for RelayServer {
                 Ok(out.into())
             }
             "relay_await" => {
-                let client_declared_tasks = context
-                    .client_capabilities()
-                    .is_some_and(|caps| caps.supports_tasks());
-                if client_declared_tasks {
+                if as_task {
+                    let owner = device.map(|d| d.name);
                     // SEP-2663 path: materialize the hold as a task and hand
-                    // back the handle immediately. TTL covers the longest
-                    // possible hold plus an hour of result retention.
+                    // back the handle immediately.
                     let status = args
                         .get("agent")
                         .and_then(|v| v.as_str())
@@ -348,10 +531,14 @@ impl ServerHandler for RelayServer {
                         .unwrap_or_else(|| "awaiting relay messages".to_owned());
                     let task = tasks().spawn(
                         TaskOptions::new()
-                            .with_ttl_ms((AWAIT_MAX_S + 3600) * 1000)
+                            .with_ttl_ms(TASK_TTL_MS)
                             .with_poll_interval_ms(2_000)
                             .with_status_message(status),
                         move |ctx| {
+                            if let Some(device) = &owner {
+                                let mut owners = task_owners().lock().unwrap();
+                                owners.add(ctx.task_id(), device, Instant::now());
+                            }
                             Box::pin(async move {
                                 // Coverage for a task-backed hold is the
                                 // TaskCoverGuard, alive only while tasks/get
@@ -362,11 +549,14 @@ impl ServerHandler for RelayServer {
                                     .and_then(|v| v.as_str())
                                     .map(|a| TaskCoverGuard::new(ctx.task_id(), a));
                                 tokio::select! {
-                                    out = queue::op_await(&args, false) => match out {
-                                        Ok(v) => Ok(ok_result(v)),
-                                        Err(e) => Ok(err_result(e)),
+                                    out = queue::op_await(&args, false, bounds) => match out {
+                                        Ok(v) => Ok(keep_result(ok_result(v), &owner, ctx.task_id())),
+                                        Err(e) => Ok(err_result(error_text(e))),
                                     },
                                     _ = ctx.cancelled() => Err(TaskExit::Cancelled),
+                                    why = devices::ended(&mut ticket) => {
+                                        Ok(err_result(why.to_string()))
+                                    }
                                 }
                             })
                         },
@@ -381,39 +571,60 @@ impl ServerHandler for RelayServer {
                 // carries a progressToken; without one, the client-side
                 // CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT export is the only
                 // defense (bootstrap doctrine).
-                let held = match context.meta.get_progress_token() {
-                    Some(token) => {
-                        let peer = context.peer.clone();
-                        let hold = queue::op_await(&args, true);
-                        tokio::pin!(hold);
-                        // 20s cadence: resets the client's MCP idle timer well
-                        // inside its 300s bound. NOT a liveness probe: rmcp's
-                        // notification sink is fire-and-forget (`let _ =
-                        // try_send`), so a dead client's sends never surface an
-                        // error here — measured twice, 2026-08-05 (ghost
-                        // smokes v1/v2: 45s and 20s cadences, 150s and 420s
-                        // horizons, zero observable failures). Ghost holds are
-                        // instead filtered OUT of coverage views by the
-                        // watchdog's live-agent snapshot (queue.rs).
-                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
-                        tick.tick().await; // discard the immediate first tick
-                        let mut beats = 0f64;
-                        loop {
-                            tokio::select! {
-                                out = &mut hold => break out,
-                                _ = tick.tick() => {
-                                    beats += 1.0;
-                                    let _ = peer
-                                        .notify_progress(ProgressNotificationParam::new(
-                                            token.clone(),
-                                            beats,
-                                        ))
-                                        .await;
+                let hold = async {
+                    match context.meta.get_progress_token() {
+                        Some(token) => {
+                            let peer = context.peer.clone();
+                            let hold = queue::op_await(&args, true, bounds);
+                            tokio::pin!(hold);
+                            // 20s cadence: resets the client's MCP idle timer well
+                            // inside its 300s bound. NOT a liveness probe: rmcp's
+                            // notification sink is fire-and-forget (`let _ =
+                            // try_send`), so a dead client's sends never surface an
+                            // error here — measured twice, 2026-08-05 (ghost
+                            // smokes v1/v2: 45s and 20s cadences, 150s and 420s
+                            // horizons, zero observable failures). Ghost holds are
+                            // instead filtered OUT of coverage views by the
+                            // watchdog's live-agent snapshot (queue.rs).
+                            let mut tick =
+                                tokio::time::interval(std::time::Duration::from_secs(20));
+                            tick.tick().await; // discard the immediate first tick
+                            let mut beats = 0f64;
+                            loop {
+                                tokio::select! {
+                                    out = &mut hold => break out,
+                                    _ = tick.tick() => {
+                                        beats += 1.0;
+                                        let _ = peer
+                                            .notify_progress(ProgressNotificationParam::new(
+                                                token.clone(),
+                                                beats,
+                                            ))
+                                            .await;
+                                    }
                                 }
                             }
                         }
+                        None => queue::op_await(&args, true, bounds).await,
                     }
-                    None => queue::op_await(&args, true).await,
+                };
+                let held = tokio::select! {
+                    out = hold => out.map_err(error_text),
+                    why = devices::ended(&mut ticket) => Err(why.to_string()),
+                    // Nobody reads the answer any more, so a device gets its
+                    // place back. On the local listener the wait runs on.
+                    _ = context.ct.cancelled(), if device.is_some() => {
+                        Err("cancelled".to_string())
+                    }
+                };
+                // The wait may have outlived the device's token.
+                let out = match (&self.remote, &device) {
+                    (Some(remote), Some(d)) => remote.locked_out(d),
+                    _ => None,
+                };
+                let held = match out {
+                    Some(why) => Err(why.to_string()),
+                    None => held,
                 };
                 let out = match held {
                     Ok(v) => ok_result(v),
@@ -423,15 +634,23 @@ impl ServerHandler for RelayServer {
                 Ok(out.into())
             }
             _ => {
-                let n = name.clone();
-                let a = args.clone();
-                let out = tokio::task::spawn_blocking(move || queue::op_sync(&n, &a))
-                    .await
-                    .map_err(|e| {
-                        ErrorData::internal_error(format!("tool task failed: {e}"), None)
-                    })?;
+                let (n, a) = (name.clone(), args.clone());
+                let out = match &device {
+                    Some(device) => devices::run(device, &n, a).await,
+                    None => tokio::task::spawn_blocking(move || queue::op_sync(&n, &a))
+                        .await
+                        .map_err(|e| {
+                            ErrorData::internal_error(format!("tool task failed: {e}"), None)
+                        })?
+                        .map_err(error_text),
+                };
                 let out = match out {
-                    Ok(v) => ok_result(v),
+                    Ok(mut v) => {
+                        if device.is_some() && name == "relay_status" {
+                            devices::trim_status(&mut v);
+                        }
+                        ok_result(v)
+                    }
                     Err(e) => err_result(e),
                 };
                 log_access(&name, &args, started, &out);
@@ -443,8 +662,9 @@ impl ServerHandler for RelayServer {
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         // A poll is proof of life: it keeps the task's coverage entry fresh
         // so the nudge watchdog treats this recipient as listened-for.
         queue::touch_task_cover(&request.task_id);
@@ -454,16 +674,18 @@ impl ServerHandler for RelayServer {
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         tasks().update_task(&request.task_id, request.input_responses)
     }
 
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.check_task(&request.task_id, &context.extensions)?;
         tasks().cancel_task(&request.task_id)
     }
 }
@@ -518,6 +740,78 @@ mod tests {
             !extensions_carry_session(&rmcp::model::Extensions::new()),
             "no parts, no session"
         );
+    }
+
+    #[test]
+    fn the_device_comes_from_each_request_and_none_is_a_refusal() {
+        use crate::devices::tests::{device, remote};
+        let srv = RelayServer::for_devices(Arc::new(remote(Arc::default())));
+        for name in ["laptop", "phone"] {
+            let mut parts = parts_with_headers(&[("mcp-session-id", "the same one")]);
+            parts.extensions.insert(device(name));
+            let mut ext = rmcp::model::Extensions::new();
+            ext.insert(parts);
+            assert_eq!(srv.device(&ext).ok().flatten().unwrap().name, name);
+        }
+        let mut anonymous = rmcp::model::Extensions::new();
+        assert!(srv.device(&anonymous).is_err());
+        anonymous.insert(parts_with_headers(&[]));
+        assert!(srv.device(&anonymous).is_err());
+        assert!(srv.check_task("any", &anonymous).is_err());
+        assert!(RelayServer::new()
+            .device(&anonymous)
+            .is_ok_and(|d| d.is_none()));
+    }
+
+    #[test]
+    fn the_kinds_of_a_device_are_those_of_the_description_without_operator() {
+        let tools = tool_defs();
+        let send = &tools[1]["inputSchema"]["properties"]["kind"]["description"];
+        let listed = send.as_str().unwrap().split(" | ");
+        let listed: Vec<&str> = listed.filter(|k| *k != "operator").collect();
+        assert_eq!(listed, devices::KINDS);
+    }
+
+    #[test]
+    fn a_new_task_costs_the_same_after_2000_others() {
+        let mut owners = TaskOwners::default();
+        let start = Instant::now();
+        for n in 0..=2000 {
+            let looked = owners.add(&format!("task-{n}"), "laptop", start);
+            assert!(looked <= 1, "task {n} looked at {looked} older ones");
+        }
+        // Until a record is old enough, its task may still be asked for.
+        owners.add(
+            "before",
+            "laptop",
+            start + 2 * Duration::from_millis(TASK_TTL_MS),
+        );
+        assert_eq!(owners.by_id.len(), 2002);
+        owners.add("after", "laptop", start + TASK_OWNER_KEPT);
+        let mut left: Vec<&String> = owners.by_id.keys().collect();
+        left.sort();
+        assert_eq!(left, ["after", "before"]);
+        assert_eq!(owners.by_age.len(), 2);
+        assert_eq!(owners.kept["laptop"], 2 * TASK_BYTES);
+    }
+
+    #[test]
+    fn what_the_tasks_of_a_device_keep_has_a_limit() {
+        let mut owners = TaskOwners::default();
+        let start = Instant::now();
+        let half = devices::BYTES_PER_DEVICE / 2;
+        for id in ["one", "two"] {
+            owners.add(id, "laptop", start);
+        }
+        assert!(owners.settle("one", half));
+        assert!(!owners.settle("two", half), "one KiB each is counted too");
+        assert!(owners.settle("two", half - 2 * TASK_BYTES));
+        assert!(owners.full("laptop", start) && !owners.full("phone", start));
+        let almost = start + TASK_OWNER_KEPT - Duration::from_secs(1);
+        assert!(owners.full("laptop", almost));
+        // Nobody has to add a task for the old ones to go.
+        assert!(!owners.full("laptop", start + TASK_OWNER_KEPT));
+        assert!(owners.by_id.is_empty());
     }
 
     #[test]

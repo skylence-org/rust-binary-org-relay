@@ -35,6 +35,8 @@ jobs:
         run: sh tests/conduct/run-conduct.sh --self-test
       - name: concurrency smoke
         run: sh test/concurrency_smoke.sh
+      - name: remote smoke (two ports, two devices)
+        run: sh test/remote_smoke.sh
 
   # The crate on Windows: the release ships org-relay-windows-x64.exe. Git for
   # Windows checks out with core.autocrlf=true by default, which is why

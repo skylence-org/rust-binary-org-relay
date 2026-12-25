@@ -10,6 +10,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
+
+/// What the work for other devices may take of what this process shares with
+/// everybody on this machine.
+pub struct Bounds {
+    /// Looks at the database at one time.
+    pub slots: Semaphore,
+    /// Messages in one answer, and bytes of it.
+    pub messages: usize,
+    pub bytes: usize,
+}
 
 pub const AWAIT_MAX_S: u64 = 3600;
 /// Long by default: the await is armed as the LAST call of a turn. A client
@@ -95,11 +106,23 @@ fn seen() -> &'static Mutex<HashMap<String, Instant>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Names on other devices in this registry, and names somebody waits for or
+/// waited for in the next one. A device can make up as many as it likes.
+const MADE_UP_NAMES: usize = 1000;
+
 pub fn mark_seen(agent: &str) {
-    seen()
-        .lock()
-        .unwrap()
-        .insert(agent.to_string(), Instant::now());
+    let mut seen = seen().lock().unwrap();
+    seen.insert(agent.to_string(), Instant::now());
+    if !agent.contains('@') {
+        return;
+    }
+    let elsewhere = || seen.iter().filter(|(name, _)| name.contains('@'));
+    if elsewhere().count() > MADE_UP_NAMES {
+        let oldest = elsewhere().min_by_key(|(_, at)| **at);
+        if let Some(name) = oldest.map(|(name, _)| name.clone()) {
+            seen.remove(&name);
+        }
+    }
 }
 
 /// Seconds since this daemon last heard from `agent`; None = not since start.
@@ -201,8 +224,11 @@ pub fn set_live_agents(names: Option<std::collections::HashSet<String>>) {
 
 /// Some(true): the fresh snapshot lists the name. Some(false): it does not,
 /// and an earlier one did. None: no evidence (no fresh snapshot, or a name
-/// herdr never listed).
+/// herdr never listed, or name@device: herdr here cannot know that one).
 pub fn agent_is_live(name: &str) -> Option<bool> {
+    if name.contains('@') {
+        return None;
+    }
     let live = live_agents()
         .lock()
         .unwrap()
@@ -280,10 +306,12 @@ fn notifiers() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
 }
 
 pub fn notifier_for(agent: &str) -> Arc<tokio::sync::Notify> {
-    notifiers()
-        .lock()
-        .unwrap()
-        .entry(agent.to_string())
+    let mut all = notifiers().lock().unwrap();
+    if all.len() > MADE_UP_NAMES {
+        // Whoever waits holds the other one. Handing out takes this lock too.
+        all.retain(|_, n| Arc::strong_count(n) > 1);
+    }
+    all.entry(agent.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
         .clone()
 }
@@ -416,16 +444,45 @@ pub fn inbox_read(
 ) -> rusqlite::Result<Vec<Value>> {
     let msgs = inbox(conn, agent, include_consumed)?;
     if !peek {
-        mark_seen(agent);
-        let fresh: Vec<i64> = msgs
-            .iter()
-            .filter(|m| m.get("consumed_at").is_some_and(|v| v.is_null()))
-            .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
-            .collect();
-        let _ = mark_delivered(conn, &fresh);
+        mark_read(conn, agent, &msgs);
     }
     Ok(msgs)
 }
+
+fn mark_read(conn: &Connection, agent: &str, msgs: &[Value]) {
+    mark_seen(agent);
+    let fresh: Vec<i64> = msgs
+        .iter()
+        .filter(|m| m.get("consumed_at").is_some_and(|v| v.is_null()))
+        .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
+        .collect();
+    let _ = mark_delivered(conn, &fresh);
+}
+
+/// relay_inbox for a device: the oldest messages that fit in one answer, and how
+/// many are left.
+pub fn inbox_page(args: &Value, bounds: &Bounds) -> Result<Value, OpError> {
+    let agent = req_str(args, "agent")?;
+    let is = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (all, peek) = (is("include_consumed"), is("peek"));
+    let conn = open_for_op()?;
+    let (msgs, left) = page(&conn, &agent, all, 0, bounds)?;
+    if !peek {
+        mark_read(&conn, &agent, &msgs);
+    }
+    let mut out = json!({"agent": agent, "count": msgs.len(), "messages": msgs,
+        "peek": peek, "remaining": left});
+    if left > 0 {
+        out["note"] = json!(if all {
+            "one answer holds only the oldest; without include_consumed it holds the oldest that are not consumed"
+        } else {
+            MORE_WAITING
+        });
+    }
+    Ok(out)
+}
+
+const MORE_WAITING: &str = "one answer holds only the oldest messages: act on these, relay_consume their ids, then read again for the next";
 
 /// relay_await's optional after_id: absent or null means 0 (any unconsumed
 /// message); anything that is not an integer is an error, never a silent 0.
@@ -590,6 +647,42 @@ pub fn inbox(
     rows.collect()
 }
 
+/// The oldest messages for `agent` with an id above `after_id`, as many as fit
+/// but at least one, and how many there are after those.
+fn page(
+    conn: &Connection,
+    agent: &str,
+    all: bool,
+    after_id: i64,
+    bounds: &Bounds,
+) -> rusqlite::Result<(Vec<Value>, usize)> {
+    // The ids come out of the index. Sorting whole rows would read every body.
+    let which = if all { "" } else { "AND consumed_at IS NULL" };
+    let ids: Vec<i64> = conn
+        .prepare(&format!(
+            "SELECT id FROM messages WHERE recipient = ?1 AND id > ?2 {which} ORDER BY id"
+        ))?
+        .query_map(rusqlite::params![agent, after_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut row = conn.prepare(
+        "SELECT id, ts, sender, recipient, lane, kind, body, consumed_at FROM messages
+         WHERE id = ?1",
+    )?;
+    let (mut msgs, mut bytes) = (Vec::new(), 0);
+    for id in ids.iter().take(bounds.messages) {
+        let msg = row.query_row([id], row_json)?;
+        // The answer holds it twice: as JSON, and as text with that JSON in it.
+        let json = msg.to_string();
+        bytes += json.len() + Value::from(json).to_string().len();
+        if bytes > bounds.bytes && !msgs.is_empty() {
+            break;
+        }
+        msgs.push(msg);
+    }
+    let left = ids.len() - msgs.len();
+    Ok((msgs, left))
+}
+
 pub fn req_str(args: &Value, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -739,8 +832,101 @@ pub fn age_ms_since(ts: &str) -> Option<i64> {
     Some((now - then) * 1000)
 }
 
+/// Why an operation did not happen. The local listener shows either text as it
+/// is. A device sees only Refused: Internal can name paths on this machine.
+#[derive(Debug)]
+pub enum OpError {
+    Refused(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (OpError::Refused(text) | OpError::Internal(text)) = self;
+        f.write_str(text)
+    }
+}
+
+impl From<String> for OpError {
+    fn from(text: String) -> Self {
+        OpError::Refused(text)
+    }
+}
+
+impl From<&str> for OpError {
+    fn from(text: &str) -> Self {
+        OpError::Refused(text.into())
+    }
+}
+
+impl From<rusqlite::Error> for OpError {
+    fn from(e: rusqlite::Error) -> Self {
+        OpError::Internal(e.to_string())
+    }
+}
+
+/// What the db holds of the senders whose name ends in `suffix`.
+pub struct Held {
+    /// Messages that nobody has consumed yet, and bytes in their bodies.
+    pub unconsumed: usize,
+    pub unconsumed_bytes: usize,
+    /// Bytes of all of them, consumed or not, about as the file has them: a page
+    /// more than its text for each message, for its row, its place in the index
+    /// and what stays empty behind it.
+    pub bytes: usize,
+}
+
+/// What messages take in the database. octet_length does not read the text.
+const HELD_BYTES: &str = "COALESCE(SUM(4096 + octet_length(body) + octet_length(sender)
+    + octet_length(recipient) + octet_length(kind) + COALESCE(octet_length(lane), 0)), 0)";
+
+pub fn held_from(suffix: &str) -> Result<Held, OpError> {
+    let sql = format!(
+        "SELECT COUNT(*) FILTER (WHERE consumed_at IS NULL),
+            COALESCE(SUM(octet_length(body)) FILTER (WHERE consumed_at IS NULL), 0),
+            {HELD_BYTES}
+         FROM messages WHERE substr(sender, -length(?1)) = ?1"
+    );
+    let row = |r: &rusqlite::Row| {
+        Ok(Held {
+            unconsumed: r.get(0)?,
+            unconsumed_bytes: r.get(1)?,
+            bytes: r.get(2)?,
+        })
+    };
+    Ok(open_for_op()?.query_row(&sql, [suffix], row)?)
+}
+
+/// Who has the most of what held_from counts for these senders, and how much:
+/// of the unconsumed messages their number, or the bytes of their bodies, and
+/// of all messages what they take.
+pub enum Most {
+    Unconsumed,
+    UnconsumedBytes,
+    Bytes,
+}
+
+pub fn most_from(suffix: &str, most: Most) -> Result<(String, usize), OpError> {
+    let (sum, which) = match most {
+        Most::Unconsumed => ("COUNT(*)", "AND consumed_at IS NULL"),
+        Most::UnconsumedBytes => ("SUM(octet_length(body))", "AND consumed_at IS NULL"),
+        Most::Bytes => (HELD_BYTES, ""),
+    };
+    let sql = format!(
+        "SELECT recipient, {sum} FROM messages
+         WHERE substr(sender, -length(?1)) = ?1 {which}
+         GROUP BY recipient ORDER BY 2 DESC LIMIT 1"
+    );
+    let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    Ok(open_for_op()?.query_row(&sql, [suffix], row)?)
+}
+
+fn open_for_op() -> Result<Connection, OpError> {
+    open_db().map_err(|e| OpError::Internal(format!("db open failed: {e}")))
+}
+
 // ── Synchronous tool operations (everything except the await) ───────────────
-// Called from server.rs via spawn_blocking; Ok(payload) or Err(message).
+// Called from server.rs via spawn_blocking; Ok(payload) or Err(why).
 
 /// What relay_send hands back: the durable id plus whether the recipient
 /// held live await coverage when the row committed (`live`: `awaiter_active`
@@ -753,8 +939,8 @@ pub fn send_result(id: i64, to: &str, live: bool) -> Value {
     json!({"id": id, "queued_for": to, "live_await": live})
 }
 
-pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
-    let conn = open_db().map_err(|e| format!("db open failed: {e}"))?;
+pub fn op_sync(name: &str, args: &Value) -> Result<Value, OpError> {
+    let conn = open_for_op()?;
     match name {
         "relay_send" => {
             let sender = req_str(args, "sender")?;
@@ -768,8 +954,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             conn.execute(
                 "INSERT INTO messages (ts, sender, recipient, lane, kind, body) VALUES (?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![now_iso(), sender, to, lane, kind, body],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             let id = conn.last_insert_rowid();
             mark_seen(&sender);
             log_event(
@@ -788,7 +973,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let peek = args.get("peek").and_then(|v| v.as_bool()).unwrap_or(false);
-            let msgs = inbox_read(&conn, &agent, all, peek).map_err(|e| e.to_string())?;
+            let msgs = inbox_read(&conn, &agent, all, peek)?;
             Ok(json!({"agent": agent, "count": msgs.len(), "messages": msgs, "peek": peek}))
         }
         "relay_consume" => {
@@ -808,12 +993,14 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                     .execute(
                         "UPDATE messages SET consumed_at = ?1 WHERE id = ?2 AND recipient = ?3 AND consumed_at IS NULL",
                         rusqlite::params![now_iso(), id, agent],
-                    )
-                    .map_err(|e| e.to_string())?;
+                    )?;
             }
+            // Of a name on another device only the first ids: with 1000 in a line
+            // its calls would soon push everybody's history out of the log.
+            let listed = if agent.contains('@') { 20 } else { ids.len() };
             log_event(
                 "audit",
-                json!({"event":"consume","agent":agent,"ids":ids,
+                json!({"event":"consume","agent":agent,"ids":ids.iter().take(listed).collect::<Vec<_>>(),
                 "consumed":n,"requested":ids.len()}),
             );
             Ok(json!({"consumed": n, "of": ids.len()}))
@@ -828,8 +1015,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
             let mut stmt = conn
                 .prepare(
                     "SELECT recipient, COUNT(*), MIN(ts) FROM messages WHERE consumed_at IS NULL GROUP BY recipient",
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             let rows: Vec<Value> = stmt
                 .query_map([], |r| {
                     let recipient: String = r.get(0)?;
@@ -843,8 +1029,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                         "oldest_ts": oldest, "oldest_age_s": oldest_age_s,
                         "awaiting": awaiting, "agent_live": agent_live,
                         "last_seen_s": seen_s}))
-                })
-                .map_err(|e| e.to_string())?
+                })?
                 .filter_map(Result::ok)
                 .collect();
             Ok(
@@ -868,7 +1053,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                     .map(str::trim)
                     .unwrap_or(""),
             )?;
-            stats(&conn, agent.as_deref(), &since).map_err(|e| e.to_string())
+            Ok(stats(&conn, agent.as_deref(), &since)?)
         }
         "relay_audit_tail" => {
             let stream = args
@@ -897,7 +1082,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .ok_or("enabled must be a boolean")?;
-            set_stream(&stream, enabled)?;
+            set_stream(&stream, enabled).map_err(OpError::Internal)?;
             Ok(json!({"stream": stream, "enabled": stream_enabled(&stream),
                       "config": cfg_path_string(),
                       "note": "an ORG_RELAY_<STREAM> env var, if set, overrides this file"}))
@@ -914,7 +1099,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, String> {
                       "max_log_bytes": MAX_LOG_BYTES, "max_backups": MAX_BACKUPS}),
             )
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {other}").into()),
     }
 }
 
@@ -938,8 +1123,14 @@ pub fn filter_after(msgs: Vec<Value>, after_id: i64) -> (Vec<Value>, usize) {
 /// AwaitGuard held here registers coverage) or as the future backing a task
 /// (`direct_cover: false` — the caller holds a TaskCoverGuard keyed by task
 /// id, so coverage tracks tasks/get poll liveness instead of this future's
-/// mere existence). Only ids above `after_id` (default 0: all) wake it.
-pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String> {
+/// mere existence). Only ids above `after_id` (default 0: all) wake it. With
+/// `bounds`, each look at the database takes one of the slots, and the answer is
+/// one page.
+pub async fn op_await(
+    args: &Value,
+    direct_cover: bool,
+    bounds: Option<&'static Bounds>,
+) -> Result<Value, OpError> {
     let agent = req_str(args, "agent")?;
     let timeout_s = args
         .get("timeout_s")
@@ -962,20 +1153,37 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
         // and the select cannot be missed (notified() buffers one permit).
         let notified = notify.notified();
         let a = agent.clone();
-        let polled = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, usize), String> {
-            let c = open_db().map_err(|e| format!("db open failed: {e}"))?;
-            let all = inbox(&c, &a, false).map_err(|e| e.to_string())?;
-            let (kept, deferred) = filter_after(all, after_id);
+        let slot = match bounds {
+            Some(bounds) => Some(bounds.slots.acquire().await.expect("never closed")),
+            None => None,
+        };
+        type Polled = (Vec<Value>, usize, Option<usize>);
+        let polled = tokio::task::spawn_blocking(move || -> Result<Polled, OpError> {
+            let _slot = slot;
+            let c = open_for_op()?;
+            let (kept, deferred, left) = match bounds {
+                Some(bounds) => {
+                    let (kept, left) = page(&c, &a, false, after_id, bounds)?;
+                    let sql = "SELECT COUNT(*) FROM messages
+                             WHERE recipient = ?1 AND consumed_at IS NULL AND id <= ?2";
+                    let seen = (&a, after_id);
+                    (kept, c.query_row(sql, seen, |r| r.get(0))?, Some(left))
+                }
+                None => {
+                    let (kept, deferred) = filter_after(inbox(&c, &a, false)?, after_id);
+                    (kept, deferred, None)
+                }
+            };
             let ids: Vec<i64> = kept
                 .iter()
                 .filter_map(|m| m.get("id").and_then(|v| v.as_i64()))
                 .collect();
             let _ = mark_delivered(&c, &ids);
-            Ok((kept, deferred))
+            Ok((kept, deferred, left))
         })
         .await
-        .map_err(|e| format!("await poll task failed: {e}"))??;
-        let (msgs, deferred) = polled;
+        .map_err(|e| OpError::Internal(format!("await poll task failed: {e}")))??;
+        let (msgs, deferred, left) = polled;
         if !msgs.is_empty() {
             // Wake LATENCY: how long this agent was covered, and how old the
             // oldest delivered message was.
@@ -992,11 +1200,18 @@ pub async fn op_await(args: &Value, direct_cover: bool) -> Result<Value, String>
                 "ids": msgs.iter().filter_map(|m| m.get("id").cloned()).collect::<Vec<_>>(),
                 "oldest_msg_age_ms": oldest_age, "after_id": after_id, "deferred": deferred}),
             );
-            return Ok(json!({
+            let mut out = json!({
                 "agent": agent, "count": msgs.len(), "messages": msgs,
                 "after_id": after_id, "deferred": deferred,
                 "note": "messages are NOT auto-consumed; act, then relay_consume the ids"
-            }));
+            });
+            if let Some(left) = left {
+                out["remaining"] = json!(left);
+                if left > 0 {
+                    out["note"] = json!(MORE_WAITING);
+                }
+            }
+            return Ok(out);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1123,6 +1338,18 @@ mod tests {
             .find(|r| r["agent"] == "never-listed-probe")
             .expect("detail lists the hold");
         assert!(row["agent_live"].is_null(), "unknown reads as null");
+        set_live_agents(None);
+    }
+
+    #[test]
+    fn a_name_on_another_device_is_unknown_whatever_herdr_says() {
+        let _serial = snapshot_lock().lock().unwrap();
+        publish_names(&["i52-orch@laptop"]);
+        assert_eq!(agent_is_live("i52-orch@laptop"), None);
+        publish_names(&["i52-other"]);
+        assert_eq!(agent_is_live("i52-orch@laptop"), None);
+        let _g = AwaitGuard::new("i52-orch@laptop");
+        assert!(awaiter_active("i52-orch@laptop"));
         set_live_agents(None);
     }
 
@@ -1263,6 +1490,24 @@ mod tests {
         );
         mark_seen("seen-probe");
         assert!(last_seen_s("seen-probe").is_some_and(|s| s <= 1));
+    }
+
+    #[test]
+    fn made_up_names_do_not_pile_up() {
+        mark_seen("cap-probe-here");
+        for n in 0..=MADE_UP_NAMES {
+            mark_seen(&format!("cap-probe-{n}@laptop"));
+        }
+        assert_eq!(last_seen_s("cap-probe-0@laptop"), None, "the oldest");
+        assert!(last_seen_s("cap-probe-1@laptop").is_some());
+        assert!(last_seen_s("cap-probe-here").is_some(), "a name here stays");
+
+        let waiting = notifier_for("cap-probe-waiting");
+        for n in 0..3 * MADE_UP_NAMES {
+            notifier_for(&format!("cap-probe-{n}"));
+        }
+        assert!(notifiers().lock().unwrap().len() <= MADE_UP_NAMES + 1);
+        assert!(Arc::ptr_eq(&waiting, &notifier_for("cap-probe-waiting")));
     }
 
     #[test]
