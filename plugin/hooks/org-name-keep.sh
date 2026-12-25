@@ -16,7 +16,7 @@ sid=$(jq -r '.session_id // empty')
 [ -n "$sid" ] || exit 0
 name=$(awk -F'\t' -v u="$sid" 'tolower($3) == tolower(u) { n = $7 == "live" ? $2 : "" } END { print n }' "$HERDR_ORG_ROOT/sessions.tsv")
 [ -n "$name" ] || exit 0
-answer=$(mktemp "${TMPDIR:-/tmp}/org-name-keep.XXXXXX") || exit 0
+answer=$(mktemp "${TMPDIR:-/tmp}/org-name-keep.XXXXXX") || answer=$(mktemp /tmp/org-name-keep.XXXXXX) || exit 0
 trap 'rm -f "$answer"' EXIT
 
 ask() {

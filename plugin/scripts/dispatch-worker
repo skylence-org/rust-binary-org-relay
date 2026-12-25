@@ -16,10 +16,11 @@
 #   unless repeated on the relaunch.
 #
 # With no --direction, placement is automatic and beside the orchestrator: the
-# first worker splits its pane RIGHT (it keeps 0.4 of the width and its full
-# height), later workers only split worker panes. The rule is place_pane in
-# pane-lib.sh. An explicit --direction forces a legacy split of the current pane
-# and skips the layout logic.
+# first worker splits its pane RIGHT (it keeps 0.4 of the width, at least 80
+# columns, and its full height; under 160 columns the worker goes below it), later
+# workers only split worker panes. The rule is place_pane in pane-lib.sh, one
+# dispatch at a time in a workspace. An explicit --direction forces a legacy split
+# of the current pane and skips the layout logic.
 #
 # Lane kind is claude (L11). The doctrinal defaults are filled in when you
 # did not pass them, so silence at dispatch cannot resolve to whatever the box
@@ -344,7 +345,7 @@ HERDR="${HERDR_BIN_PATH:-herdr}"
 NAME=""
 KIND="claude"
 CWD=""
-DIR=""   # empty = auto layout (down below orchestrator, then right, rows of 2)
+DIR=""   # empty = place_pane (pane-lib.sh) says which pane is split, and how
 TODO=""
 PROMPT=""
 TIMEOUT="20000"
@@ -430,6 +431,21 @@ sess_lock() {
     sleep 0.1
   done
 }
+# Placement is one at a time in a workspace: two dispatches that read the same layout
+# both split the orchestrator. The lock is held for place_pane, the split and the
+# label, never for a start. A holder that stays for 3 s was killed and its lock is
+# removed; after 6 s the dispatch goes on without one.
+place_lock() {
+  lk_i=0; lk_same=0; lk_by=""
+  until ( set -C; echo $$ >"$PLACE_LOCK" ) 2>/dev/null; do
+    lk_now=$(cat "$PLACE_LOCK" 2>/dev/null) || lk_now=""
+    if [ "$lk_now" = "$lk_by" ]; then lk_same=$((lk_same + 1)); else lk_by=$lk_now; lk_same=0; fi
+    [ "$lk_same" -ne 30 ] || rm -f "$PLACE_LOCK" 2>/dev/null || true
+    lk_i=$((lk_i + 1)); [ "$lk_i" -lt 60 ] || return 0
+    sleep 0.1
+  done
+}
+place_unlock() { [ "$(cat "$PLACE_LOCK" 2>/dev/null)" != $$ ] || rm -f "$PLACE_LOCK" || true; }
 # Field $2 of the line of session $1, or nothing. Ids compare in lower case.
 sess_get() {
   [ -f "$SESS" ] || return 0
@@ -652,6 +668,9 @@ if [ "${#NAME}" -gt 32 ] || ! printf '%s' "$NAME" | LC_ALL=C grep -qE '^[a-z][a-
   echo "dispatch-worker: too long? trim the SLUG and keep any i<issue-nr>- prefix (the issue number is what must survive, L18)." >&2
   exit 2
 fi
+case "$NAME" in
+  orch*) [ -n "$PARK" ] || { echo "dispatch-worker: --name '$NAME' is refused: names that start with orch are for conductors, and placement takes no pane with that label for a worker. Nothing was split or started." >&2; exit 2; } ;;
+esac
 [ "${HERDR_ENV:-}" = "1" ] || {
   echo "dispatch-worker: HERDR_ENV!=1, run inside a Herdr-managed pane" >&2
   exit 1
@@ -661,6 +680,7 @@ fi
   exit 1
 }
 HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-${HERDR_PANE_ID%%:*}}
+PLACE_LOCK="${HERDR_ORG_ROOT:-}/place-${HERDR_PANE_ID%%:*}.lock"   # place_lock
 [ "$KIND" = "claude" ] || {
   echo "dispatch-worker: --kind $KIND is not dispatchable: the pointer rides the launch arguments and only the claude CLI takes one; nothing is ever typed into a composer (L11)." >&2
   exit 2
@@ -1339,6 +1359,7 @@ release_claim() {
   "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
 }
 on_exit() {
+  place_unlock
   stop_start
   [ -z "$START_LOG" ] || rm -f "$START_LOG"
   [ "$STARTED" -eq 1 ] || settle_session failed
@@ -1453,9 +1474,10 @@ START_LOG=$(mktemp) || {
 claim_todo
 ATTEMPT=1
 while :; do
+  place_lock
   at=$HERDR_PANE_ID; dir=$DIR; ratio=""
   [ -n "$DIR" ] || read -r at dir ratio <<EOF
-$(place_pane "$HERDR_PANE_ID" "$HERDR_WORKSPACE_ID")
+$(place_pane "$HERDR_PANE_ID")
 EOF
   split_json=$($HERDR pane split --pane "$at" --direction "$dir" ${ratio:+--ratio "$ratio"} --no-focus "$@") || split_json=""
   pane_id=$(printf '%s\n' "$split_json" | jq -r '.result.pane.pane_id // empty' 2>/dev/null) || pane_id=""
@@ -1468,6 +1490,7 @@ EOF
   # Labelled before the start, which can take a while: place_pane of the next
   # dispatch knows a worker by its label.
   $HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
+  place_unlock
 
   # A freshly split pane's shell needs a beat before `agent start` accepts it
   # (agent_pane_busy: "not an available shell"; hit live 2026-07-28). Retry with

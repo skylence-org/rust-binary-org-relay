@@ -446,15 +446,16 @@ case "\$1 \$2" in
 esac
 EOF
 chmod +x "$tmp/bin/herdr-keep"; mkdir "$tmp/keep.d"
-keep() { # keep <case name> <herdr calls expected, ;-joined> <session id> [KEEP]
+keep() { # keep <case name> <herdr calls expected, ;-joined> <session id> [KEEP] [TMPDIR]
   : > "$tmp/keep.log"; t0=$(date +%s)
-  out=$(printf '{"session_id":"%s"}' "$3" | TMPDIR="$tmp/keep.d" KEEP="${4:-}" HERDR_ORG_ROOT="$tmp/org" HERDR_PANE_ID=p2 HERDR_BIN_PATH="$tmp/bin/herdr-keep" sh "$keephook" 2>&1); rc=$?
+  out=$(printf '{"session_id":"%s"}' "$3" | TMPDIR="${5:-$tmp/keep.d}" KEEP="${4:-}" HERDR_ORG_ROOT="$tmp/org" HERDR_PANE_ID=p2 HERDR_BIN_PATH="$tmp/bin/herdr-keep" sh "$keephook" 2>&1); rc=$?
   took=$(($(date +%s) - t0)); calls=$(tr '\n' ';' < "$tmp/keep.log"); left=$(ls "$tmp/keep.d")
   if [ "$rc" = 0 ] && [ -z "$out$left" ] && [ "$took" -le 2 ] && [ "$calls" = "$2" ]; then pass=$((pass + 1)); echo "ok   $1"; else fail=$((fail + 1)); echo "FAIL $1 (rc=$rc, $took s, calls: $calls, output: $out, files left: $left)"; fi
 }
 asked="agent get p2;agent list;"
 agents "$unnamed"; keep "(K) unnamed, its session is live in sessions.tsv: renamed" "${asked}agent rename p2 w-a;" u-1
 keep "(K) herdr refuses the rename as pending: no noise" "${asked}agent rename p2 w-a;" u-1 pending
+keep "(K) TMPDIR is not there: /tmp does" "${asked}agent rename p2 w-a;" u-1 "" "$tmp/no-such-dir"
 keep "(K) herdr hangs: back within 2 s" "agent get p2;" u-1 hang
 keep "(K) a wrapper script whose herdr hangs: back within 2 s" "agent get p2;" u-1 wrap
 keep "(K) a herdr that hangs and ignores TERM: back within 2 s" "agent get p2;" u-1 noterm
