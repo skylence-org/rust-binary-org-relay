@@ -60,6 +60,7 @@
 # HERDR_STUB_UNNAMED=1: herdr has lost the lane's name (#60), `agent get` answers to a
 # pane id only. HERDR_STUB_PENDING=N: the first N `agent get PANE` say launch_pending;
 # after them the name is gone until an `agent rename`, or stays with HERDR_STUB_IDLED=1.
+# HERDR_STUB_STATUS is the agent_status they show (default working).
 # HERDR_STUB_TREE is a file with one tab as herdr keeps it, a tree of splits: `pane
 # layout` answers its rects, and split, rename and close change it. New panes are
 # w1:w1, w1:w2, ... HERDR_STUB_LAYOUT_FAIL=1 makes `pane layout` fail; HERDR_STUB_REAP
@@ -182,7 +183,7 @@ case "$1 $2" in
           if [ "$(grep -c "^agent get $3\$" "$HERDR_STUB_LOG")" -le "$HERDR_STUB_PENDING" ]; then pend=true
           elif [ -z "${HERDR_STUB_IDLED:-}" ]; then n=$(sed -n "s/^agent rename $3 //p" "$HERDR_STUB_LOG" | tail -1); fi
         fi
-        printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s","launch_pending":%s,"name":"%s","agent_session":{"value":"%s"}}}}\n' "$3" "${HERDR_STUB_CWD:-/nonexistent}" "$pend" "$n" "${HERDR_STUB_SESSION:-}"; exit 0 ;;
+        printf '{"result":{"agent":{"agent_status":"%s","pane_id":"%s","cwd":"%s","launch_pending":%s,"name":"%s","agent_session":{"value":"%s"}}}}\n' "${HERDR_STUB_STATUS:-working}" "$3" "${HERDR_STUB_CWD:-/nonexistent}" "$pend" "$n" "${HERDR_STUB_SESSION:-}"; exit 0 ;;
     esac
     # A started agent answers from the registry (its own pane), whatever else is set.
     if reg=$(grep "^$3 " "$HERDR_STUB_LOG.agents" 2>/dev/null | tail -1) && [ -n "$reg" ]; then
@@ -1540,6 +1541,12 @@ un() { local a=(); while [ $# -gt 0 ]; do a+=("$(ag null "$1" "$2" "$3")"); shif
 lane lane-u60; BEFORE=$(now_is)
 upark() { HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$1 dw --park lane-u60 "${@:2}"; }
 upark "$(un w1:p5 idle "$UX")"; refused "U1 the unnamed agent has another session: not parked" "no agent has its session $I"
+refused "U1 its pane has an agent with another session: said, with the pane" "pane w1:p5 ('lane-u60: lane-u60') has an agent with session $UX"
+printf '%s' "$ERR" | grep -q 'dispatch it fresh' && bad "U1 a second agent advised" "err=$ERR" || ok "U1 and no fresh dispatch is advised"
+upark "$(un w1:p6 idle "$UX")"; refused "U1 its pane has no agent: a fresh dispatch is advised" "no agent has its session $I; dispatch it fresh instead"
+HERDR_STUB_PANES='not json' upark "$(un w1:p5 idle "$UX")" --todo lane-u60; refused "U1 the pane list cannot be read: said" "herdr's pane list could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-u60: one")" "$(pn w1:p6 "lane-u60: two")") upark "$(un w1:p5 idle "$I")"; refused "U1 two labels, two todos: said" "its pane labels name more than one todo (one, two)"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "zz: zz")") upark "$(un w1:p5 idle "$I")"; refused "U1 no label" "no pane label says which todo it has"
 upark "$(un w1:p5 idle "$I" w1:p6 idle "$I")"; refused "U1 two panes with that session: not parked" "2 agents have its session $I"
 upark "$(un w1:p5 idle "$I" w9:p1 idle "$I")"; refused "U1 the second one in another workspace: not parked" "2 agents have its session $I"
 upark "$(lst agents "$(ag '"zz"' w1:p5 idle "$I")")"; refused "U1 the agent with that session has another name: not parked" "is called zz"
@@ -1559,11 +1566,24 @@ HERDR_STUB_LIST_LIVE= upark "$(un w1:p5 idle "$I")"
 # lookup has the first.
 HERDR_STUB_LATE_AT=3 HERDR_STUB_AGENTS_LATE=$(un w1:p5 working "$I") upark "$(un w1:p5 idle "$I")"
 [ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q "herdr now says 'working'" && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "U3 at work right before the close: not closed" || bad "U3 late" "rc=$RC err=$ERR"
+HERDR_STUB_LATE_AT=3 HERDR_STUB_AGENTS_LATE=$(un w1:p5 idle "$UX") upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q "herdr now says 'unlisted'" && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "U3 another session right before the close (/clear): not closed" || bad "U3 clear" "rc=$RC err=$ERR"
 # The resume: herdr gives up the pending launch, and the name with it, during the call.
 HERDR_STUB_PENDING=2 dw --resume lane-u60
 [ $RC -eq 0 ] && [ "$(grep -E '^agent (get|rename) w1:p9' "$HERDR_STUB_LOG" | cut -d' ' -f2 | tr '\n' ' ')" = "get get get rename " ] && grep -qx 'agent rename w1:p9 lane-u60' "$HERDR_STUB_LOG" && ok "U4 --resume: named again once the launch is no longer pending" || bad "U4 resume" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 HERDR_STUB_PENDING=1 HERDR_STUB_IDLED=1 dw --resume lane-u60
 [ $RC -eq 0 ] && [ "$(grep -c '^agent get w1:p9' "$HERDR_STUB_LOG")" = 2 ] && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && ok "U4 --resume: the first turn ended in time and the name stayed: no rename" || bad "U4 idled" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_PENDING=99 HERDR_STUB_STATUS=blocked dw --resume lane-u60 --timeout 4000
+[ $RC -eq 0 ] && [ "$(grep -c '^agent get w1:p9' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && ! printf '%s' "$ERR" | grep -q WARNING && ok "U4 --resume: blocked on a question: no wait, no warning" || bad "U4 blocked" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+# Killed in the wait: the todo has the line all the same.
+resumed() { sh "$PLUGIN/scripts/board" get lane-u60 | grep -c '^\[RESUMED: w1:p9\] lane-u60, session '; }
+r0=$(resumed); : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents"
+HERDR_STUB_PENDING=99 sh "$DW" --resume lane-u60 >/dev/null 2>&1 & p=$!
+i=0; while ! grep -q '^agent get w1:p9' "$HERDR_STUB_LOG" && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+kill "$p"; wait "$p" 2>/dev/null; RC=$?
+[ $RC -ne 0 ] && [ "$(resumed)" = $((r0 + 1)) ] && ok "U4 --resume killed in the wait: [RESUMED] is on the todo" || bad "U4 killed" "rc=$RC before=$r0 now=$(resumed)"
+HERDR_STUB_PENDING=99 dw --name lane-u61 --prompt hi --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! grep -q '^agent get w1:' "$HERDR_STUB_LOG" && ok "U4 a fresh start with a pending launch does not wait" || bad "U4 fresh" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 # --relaunch finds its pane with the same helper.
 HERDR_STUB_SESSION=$I HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$(un w1:p5 working "$I") dw --relaunch lane-u60 --model sonnet --keep-tier x --no-gauge
 [ $RC -eq 0 ] && grep -qx 'pane close w1:p5' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = closed ] && ok "U5 --relaunch of an unnamed lane: its own pane is reaped" || bad "U5 relaunch" "rc=$RC err=$ERR"
