@@ -22,22 +22,89 @@ pane_agent() {
 # TRUST. The caller defines how its pane is reached:
 #   read_frame     prints the visible frame, or nothing
 #   send_key KEY   sends one key
-trust_dialog_up() {
-  case "$1" in *"trust this folder"*|*"one you trust"*) return 0 ;; esac
-  return 1
+#
+# Every wording it knows, one a line: <title row>|<the row that trusts>. Both
+# must be the whole row, a title that ends in * only its start. Claude Code
+# 2.1.358 asks about the repository in a repo and about the folder elsewhere.
+# Left out on purpose, because their Yes gives more than the lane folder: "Trust
+# this repository and your home folder?" and "Trust every worktree listed in this
+# folder, now or later?".
+TRUST_WORDINGS='Quick safety check:*|Yes, I trust this folder
+Trust this folder?|Yes, I trust this folder
+Trust this repository?|Yes, I trust this repository'
+# awk functions over that list, for trust_scan and dispatch-worker's frame_seen.
+# trust_title(row): the number of the wording whose title the row is, else 0.
+TRUST_AWK='
+  function trust_load(   i, p, w) {
+    trust_n = split(ENVIRON["TRUST_WORDINGS"], w, "\n")
+    for (i = 1; i <= trust_n; i++) { p = index(w[i], "|"); trust_t[i] = substr(w[i], 1, p - 1); trust_y[i] = substr(w[i], p + 1) }
+  }
+  function trust_title(r,   i, l) {
+    gsub(/^[ \t]+|[ \t\r]+$/, "", r)
+    for (i = 1; i <= trust_n; i++) {
+      l = length(trust_t[i])
+      if (r == trust_t[i] || (substr(trust_t[i], l) == "*" && index(r, substr(trust_t[i], 1, l - 1)) == 1)) return i
+    }
+    return 0
+  }'
+# What the frame shows, as "<known|unknown|none>TAB<selected row: yes|no|none>TAB
+# <key from No toward Yes: up|down>TAB<title of an unknown dialog>". known: a
+# title of the list with one of its option rows below it (a low pane draws only
+# the selected one); any row that starts with "No, " is one, but only "No, exit"
+# is reported as no. unknown: a "No, exit" row and the word trust, but no known
+# title; its title is the first row below the last rule, else the first row that
+# says trust. Text that only mentions a row is not that row.
+# yes needs the last cursor row of the frame to be the whole listed row of the
+# last dialog. So a known dialog turns unknown, and that row is quoted, when below
+# its title comes a row that starts with "Trust " or another "Yes, " row under the
+# cursor, or below its options a question that says trust, a second "No, exit",
+# any other row under the cursor, or a line that goes on from its Yes row. A
+# selected listed row whose title is out of view is unknown too, and is quoted
+# itself.
+trust_scan() {
+  printf '%s\n' "$1" | TRUST_WORDINGS=$TRUST_WORDINGS awk "$TRUST_AWK"'
+    function start(i) { t = i; y = n = opt = 0; sel = "none"; bad = lone = goes_on = "" }
+    function unknown(quote) { start(0); bad = quote }
+    # The word, not a part of a path or a name (/code/x-trust).
+    function says_trust(r) { return r ~ /(^|[^A-Za-z0-9_\/.~-])[Tt]rust/ }
+    BEGIN { trust_load(); start(0) }
+    {
+      r = $0; gsub(/^[ \t]+|[ \t\r]+$/, "", r)
+      if (r == "") { goes_on = ""; next }
+      if (index(r, "───") == 1) { start(0); first = said = ""; rule = 1; next }
+      if (i = trust_title(r)) { start(i); next }
+      if (first == "") first = r
+      if (said == "" && r ~ /[Tt]rust/) said = r
+      on = index(r, "❯") == 1
+      if (on) { sub(/^❯[ \t]*/, "", r); sel = "none"; lone = "" }
+      sub(/^[0-9]+\.[ \t]*/, "", r)
+      if (r == "No, exit") {
+        if (t && n) unknown(r)
+        n = NR; opt = 1; if (on && t) sel = "no"
+      } else if (t && r == trust_y[t]) { y = NR; opt = 1; goes_on = r; if (on) sel = "yes"; next }
+      else if (t && index(r, "No, ") == 1) opt = 1
+      else if (r ~ /^[Ee]nter to confirm/ || index(r, "Trusting:") == 1) goes_on = ""
+      else if (t && (index(r, "Trust ") == 1 || (on && index(r, "Yes, ") == 1))) unknown(r)
+      else if (t && opt && (on || (says_trust(r) && r ~ /\?$/))) unknown(r)
+      else if (t && goes_on != "") unknown(goes_on)
+      else if (on && !t) for (i = 1; i <= trust_n; i++) if (r == trust_y[i]) lone = r
+      goes_on = ""
+    }
+    END {
+      if (t && opt) printf "known\t%s\t%s\t\n", sel, (y && n && y < n) ? "up" : "down"
+      else {
+        quote = bad != "" ? bad : (n && said != "") ? (rule ? first : said) : lone
+        printf "%s\tnone\tdown\t%s\n", (quote == "" ? "none" : "unknown"), quote
+      }
+    }'
 }
+trust_dialog_up() { case "$(trust_scan "$1")" in known*) return 0 ;; esac; return 1; }
+# The title row of a trust dialog that is not in the list, or nothing.
+trust_unknown() { trust_scan "$1" | awk -F '\t' '$1 == "unknown" { print $4 }'; }
 # Which trust option the frame shows as selected: yes | no | none.
-trust_sel() {
-  if printf '%s\n' "$1" | grep -q '❯.*Yes, I trust this folder'; then echo yes
-  elif printf '%s\n' "$1" | grep -q '❯.*No, exit'; then echo no
-  else echo none; fi
-}
+trust_sel() { trust_scan "$1" | cut -f2; }
 # The key that moves a selected No toward Yes: up when Yes is listed above No.
-trust_key() {
-  y=$(printf '%s\n' "$1" | grep -n 'Yes, I trust this folder' | head -1 | cut -d: -f1)
-  n=$(printf '%s\n' "$1" | grep -n 'No, exit' | head -1 | cut -d: -f1)
-  if [ -n "$y" ] && [ -n "$n" ] && [ "$y" -lt "$n" ]; then echo up; else echo down; fi
-}
+trust_key() { trust_scan "$1" | cut -f3; }
 # A SETTLED frame: two identical consecutive reads 0.5 s apart (review M1: a
 # TUI stalled over 3 s queues both moves, and a read between them can show a
 # transient ❯ Yes whose enter would land on No). Never settled within ~3 s

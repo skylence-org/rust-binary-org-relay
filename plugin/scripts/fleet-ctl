@@ -23,8 +23,9 @@
 # batches of 8 fresh orchestrators: workspace create, conduct launch (with
 # --orient, which hands claude the orchestrator pointer as its first prompt), the
 # folder-trust dialog when Claude Code has not seen this folder before (answered
-# by the rules of dispatch-worker --accept-trust, pane-lib.sh: enter only on a
-# selected "Yes, I trust this folder"), a wait of up to 60 s for herdr to list
+# by the rules of dispatch-worker --accept-trust, pane-lib.sh: enter only on the
+# selected row that trusts, no key on a wording that is not in its list), a wait
+# of up to 60 s for herdr to list
 # the agent, agent rename. spawn stops once the
 # orchestrator reaches a settled state (idle, blocked or done): ORIENT complete,
 # self-identified, standing by. It does NOT send a task: the
@@ -32,7 +33,8 @@
 # handed off as a separate `herdr agent prompt` call after spawn returns.
 #
 # spawn exits 1, with one line on stderr that names the pane, when the launch
-# line could not be typed, when the trust dialog was not answered, when herdr
+# line could not be typed, when the trust dialog was not answered or is one that
+# pane-lib.sh does not know (its title is quoted), when herdr
 # lists no agent in the pane, when its agent list cannot be read, and when the
 # rename fails. The pane then stays open. When the list cannot be read before the
 # start, spawn exits 1 and creates nothing: only a list that was read can say
@@ -117,6 +119,14 @@ spawn_failed() {
   exit 1
 }
 
+# refuse_unknown FRAME: fails with its title when it shows a trust dialog that
+# pane-lib.sh does not know, and a settled frame says so too.
+refuse_unknown() {
+  [ -n "$(trust_unknown "$1")" ] || return 0
+  title=$(trust_unknown "$(settled_frame)")
+  [ -z "$title" ] || spawn_failed "this looks like a trust dialog of Claude Code that spawn does not know: \"$title\". No key was sent to it"
+}
+
 # require_agent SECS: returns once herdr lists an agent in the pane whose status
 # it knows, and answers the trust dialog when that is what the pane shows. herdr
 # lists a starting claude as unknown, and as blocked once the dialog is up.
@@ -126,17 +136,23 @@ require_agent() {
   while :; do
     st=$(pane_agent "$PANE")
     case "$st" in working\|*) return 0 ;; esac
-    if [ "$TRUST" = none ] && trust_dialog_up "$(read_frame)"; then
+    if [ "$TRUST" = none ]; then frame=$(read_frame); else frame=""; fi
+    if trust_dialog_up "$frame"; then
       answer_trust
-      [ "$TRUST" = accepted ] || spawn_failed "Claude Code's folder-trust dialog is up and \"Yes, I trust this folder\" never settled as the selected row after $moves move key(s), so enter was NOT sent"
+      [ "$TRUST" = accepted ] || spawn_failed "Claude Code's folder-trust dialog is up and the row that trusts (\"Yes, I trust ...\") never settled as the selected row after $moves move key(s), so enter was NOT sent"
       $HERDR agent wait "$PANE" --until working --timeout 15000 >/dev/null 2>&1 || true
       tries=0
       continue
     fi
+    refuse_unknown "$frame"
     case "$st" in
       none|unknown|unknown\|*) ;;
       blocked\|*)
-        if [ "$TRUST" = accepted ] && trust_dialog_up "$(read_frame)"; then spawn_failed "Claude Code's folder-trust dialog is still up after enter went to \"Yes, I trust this folder\""; fi
+        if [ "$TRUST" = accepted ]; then
+          frame=$(read_frame)
+          if trust_dialog_up "$frame"; then spawn_failed "Claude Code's folder-trust dialog is still up after enter went to the row that trusts"; fi
+          refuse_unknown "$frame"   # a second dialog, behind the accepted one
+        fi
         return 0 ;;
       *) return 0 ;;
     esac

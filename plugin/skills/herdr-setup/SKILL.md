@@ -324,7 +324,7 @@ Also remember a split worker pane does NOT inherit the requesting pane's environ
 
 ## S3b Pre-trust the operator's repos (operator runs it, never an agent)
 
-The first `conduct` (or `fleet-ctl spawn`) in a repo Claude Code has not seen yet stops on its folder-trust prompt ("Is this a project you created or one you trust?"). Claude Code keys trust on the git repo root, a parent folder's trust does not reach the repos inside it, and no flag or setting skips the prompt (Claude Code docs, checked at 2.1.346). The documented manual route is `projects["<repo root>"].hasTrustDialogAccepted = true` in `~/.claude.json`, and `trust-repos` (on `PATH` from S3) writes exactly that:
+The first `conduct` (or `fleet-ctl spawn`) in a repo Claude Code has not seen yet stops on its folder-trust prompt ("Trust this repository?" with the row "Yes, I trust this repository", or "Trust this folder?" with "Yes, I trust this folder"; before 2.1.358 "Is this a project you created or one you trust?"). Claude Code keys trust on the git repo root, a parent folder's trust does not reach the repos inside it, and no flag or setting skips the prompt (Claude Code docs, checked at 2.1.346). The documented manual route is `projects["<repo root>"].hasTrustDialogAccepted = true` in `~/.claude.json`, and `trust-repos` (on `PATH` from S3) writes exactly that:
 
 ```bash
 trust-repos <root>/*      # repos laid out as <root>/<org>/<repo>

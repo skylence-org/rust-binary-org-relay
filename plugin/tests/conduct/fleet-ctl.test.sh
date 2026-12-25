@@ -26,8 +26,10 @@ LOG="$TMP/log"
 # preselected row, never redraws on every read, deaf ignores enter. Any move key
 # goes to the other row, enter on Yes starts the agent, enter on No ends it. It is
 # drawn from pane read STUB_DIALOG_AT on (default 1); until then the agent's
-# status is unknown, as measured on herdr 0.9.5. STUB_TALK: the started agent's
-# own text names the dialog.
+# status is unknown, as measured on herdr 0.9.5. STUB_FRAME is another frame with
+# No selected, STUB_YES its row that trusts. STUB_NEXT is the frame of a dialog that
+# comes up once the first one was accepted. STUB_TALK: the started agent's own text
+# names the dialog.
 cat >"$TMP/bin/herdr" <<'EOF'
 #!/bin/sh
 { for a in "$@"; do printf '[%s]' "$a"; done; echo; } >>"$STUB_LOG"
@@ -55,7 +57,7 @@ case "$1 $2" in
     fi
     if ran && [ -n "${STUB_LIST_FAIL:-}" ]; then echo 'herdr socket not reachable' >&2; exit 1; fi
     if ran && { [ "$(screen)" = gone ] || { [ -n "${STUB_EXITS:-}" ] && grep -q '^settled' "$STUB_LOG"; }; }; then echo '{"result":{"agents":[]}}'; exit 0; fi
-    case $(screen) in started) st=working ;; starting) st=unknown ;; *) st=blocked ;; esac
+    case $(screen) in started) st=working; [ -z "${STUB_NEXT:-}" ] || st=blocked ;; starting) st=unknown ;; *) st=blocked ;; esac
     ! grep -q '^settled' "$STUB_LOG" || st=idle
     if listed; then echo '{"result":{"agents":[{"name":null,"pane_id":"w9:p1","agent_status":"'$st'"}]}}'; else cat "$STUB_AGENTS"; fi ;;
   "agent rename")
@@ -65,8 +67,9 @@ case "$1 $2" in
   "pane read")
     case $(screen) in
       no) cat "$STUB_FRAME" ;;
-      yes) sed 's/❯ No, exit/❯ Yes, I trust this folder/' "$STUB_FRAME" ;;
-      started) [ -z "${STUB_TALK:-}" ] || echo 'todo i19: spawn presses enter on "Yes, I trust this folder"' ;;
+      yes) sed -e 's/^   Yes, .*/   No, exit/' -e "s/❯ No, exit/❯ ${STUB_YES:-Yes, I trust this folder}/" "$STUB_FRAME" ;;
+      started) [ -z "${STUB_NEXT:-}" ] || cat "$STUB_NEXT"
+        [ -z "${STUB_TALK:-}" ] || echo 'todo i19: spawn presses enter on "Yes, I trust this folder"' ;;
     esac
     [ "${STUB_TRUST:-}" != never ] || grep -c . "$STUB_LOG" ;;
   "workspace create")
@@ -169,6 +172,25 @@ failed 'enter was NOT sent' && [ -z "$(keys)" ] \
 spawn STUB_TRUST=deaf
 failed 'still up after enter' && [ "$(keys)" = "down enter " ] \
   && ok "trust dialog that stays up after enter: exit 1, no second enter" || bad "trust deaf" "rc=$RC keys=$(keys) out=$OUT"
+# The dialog of Claude Code 2.1.358 (rust-binary-org-relay#57); the frames are described in dispatch.test.sh.
+FX="$HERE/../jev/fixtures"
+for pair in "frame-trust-folder-358-short:Yes, I trust this folder" "frame-trust-repo-358:Yes, I trust this repository"; do
+  fx=${pair%%:*}
+  spawn STUB_TRUST=no STUB_FRAME="$FX/$fx.txt" STUB_YES="${pair#*:}"
+  [ "$RC" -eq 0 ] && [ "$(keys)" = "down enter " ] && [ "$(field .name)" = orch-demo ] \
+    && ok "$fx, No preselected: down, then enter on Yes" || bad "$fx, no" "rc=$RC keys=$(keys) out=$OUT"
+  spawn STUB_TRUST=yes STUB_FRAME="$FX/$fx.txt" STUB_YES="${pair#*:}"
+  [ "$RC" -eq 0 ] && [ "$(keys)" = "enter " ] \
+    && ok "$fx, Yes preselected: enter only" || bad "$fx, yes" "rc=$RC keys=$(keys) out=$OUT"
+done
+# Built from strings of the binary, not captured (dispatch.test.sh).
+sed -e 's/Trust this repository?/Trust this repository and your home folder?/' -e 's/Yes, I trust this repository/& and my home folder/' "$FX/frame-trust-repo-358.txt" >"$TMP/home.txt"
+spawn STUB_TRUST=no STUB_FRAME="$TMP/home.txt"
+failed 'does not know: "Trust this repository and your home folder?"' && [ -z "$(keys)" ] \
+  && ok "a trust dialog spawn does not know: no key, exit 1, the title is quoted" || bad "unknown dialog" "rc=$RC keys=$(keys) out=$OUT"
+spawn STUB_TRUST=yes STUB_FRAME="$FX/frame-trust-repo-358.txt" STUB_YES='Yes, I trust this repository' STUB_NEXT="$TMP/home.txt"
+failed 'does not know: "Trust this repository and your home folder?"' && [ "$(keys)" = "enter " ] \
+  && ok "an unknown trust dialog after an accepted one: no further key, exit 1, the title is quoted" || bad "unknown after accepted" "rc=$RC keys=$(keys) out=$OUT"
 spawn STUB_TALK=1
 [ "$RC" -eq 0 ] && [ -z "$(keys)" ] && [ "$(field .name)" = orch-demo ] \
   && ok "a settled conductor whose text names the dialog: no key, no failure" || bad "trust talk" "rc=$RC keys=$(keys) out=$OUT"

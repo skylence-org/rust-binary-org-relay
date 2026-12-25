@@ -26,7 +26,9 @@ skill is missing from `plugin/skills/` or a top-level `skills/` comes back.
 `tests/conduct` pressure-tests the skill text on a live model (`--self-test`
 runs stubbed in CI).
 
-**Release:** bump `version` in Cargo.toml, merge, push tag `v<version>`. The
+**Release:** bump `version` in Cargo.toml, start `ci.yml` by hand on the branch
+(and `release.yml` when `Cargo.lock`, `build.rs` or `release.yml` changed: nothing
+starts them on a pull request), merge, push tag `v<version>`. The
 Release workflow builds `org-relay-darwin-arm64`, `org-relay-darwin-x64`,
 `org-relay-linux-x64` and `org-relay-linux-arm64` (static musl) and, from
 1.9.5, `org-relay-windows-x64.exe` (static C runtime), checks each reports a

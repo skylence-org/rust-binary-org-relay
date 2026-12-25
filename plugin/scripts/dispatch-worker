@@ -277,12 +277,17 @@
 # After the launch, dispatch-worker waits up to 15s for the agent to reach
 # working and reports submit=launch-arg|launch-arg-unconfirmed in the JSON
 # summary; unconfirmed means read the pane, then reap and re-dispatch (L11).
-# FOLDER TRUST: a lane tree Claude Code has never seen opens on its "Quick
-# safety check ... one you trust?" dialog (trust is per directory; a parent's
-# entry does not inherit). The summary then reports state=trust-prompt and
+# FOLDER TRUST: a lane tree Claude Code has never seen opens on its trust dialog
+# ("Trust this folder?", "Trust this repository?", or the older "Quick safety
+# check ... one you trust?"; the wordings are the list in pane-lib.sh). Trust is
+# per directory; a parent's entry does not inherit. A trust dialog that is not in
+# the list gets no key, with or without --accept-trust: state=trust-prompt,
+# trust=unknown, exit 3, and stderr quotes its title. For a dialog that is in
+# the list the summary reports state=trust-prompt and
 # trust=prompt. --accept-trust answers it with content-free keys only, the
 # one L11 exception besides esc, chosen from the frame: `enter` ONLY while the
-# frame shows "❯ ... Yes, I trust this folder"; while "❯ ... No, exit" is
+# frame shows the listed row that trusts ("❯ Yes, I trust this folder" or "❯ Yes,
+# I trust this repository") as selected; while "❯ No, exit" is
 # selected, the key that moves toward Yes (`up` when Yes is listed above No,
 # else `down`), and when the selection does not move, ONE retry with the
 # opposite key (it covers a lost key, an unsupported key name, and a list that
@@ -293,7 +298,10 @@
 # (review M1), and enter is never sent after the second, flipped move: a
 # settled Yes then can be the first key's repaint with the flipped key still
 # queued (review M1-r2). Reports trust=accepted once enter went to a selected
-# Yes, and trust=unconfirmed when it never did (enter not sent).
+# Yes, and trust=unconfirmed when it never did (enter not sent). When the agent
+# does not reach working after that enter, the frame is read once more: a trust
+# dialog that is up then gets no further key, state=trust-prompt, exit 3, with
+# trust=unknown (not in the list) or trust=unconfirmed (stderr says enter was sent).
 # agent_not_ready (herdr 0.9.5): herdr refuses the start at once while the
 # dialog is up. The pane is kept and this same trust path runs on it.
 # The default pointer carries the exact board command for the lane
@@ -1327,18 +1335,19 @@ trap 'exit 130' INT TERM
 # row and every row below it are the TUI, whatever the pointer names.
 frame_seen() {
   fs_typed=$(printf 'claude %s %s' "$START_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
-  printf '%s\n' "$1" | DW_TYPED=$fs_typed awk '
-    function shape(r) {
+  printf '%s\n' "$1" | DW_TYPED=$fs_typed TRUST_WORDINGS=$TRUST_WORDINGS awk "$TRUST_AWK"'
+    function shape(r,   i) {
       sub(/^[ \t]+/, "", r)
       if (index(r, "? for shortcuts") == 1) return 1
       if (index(r, "⏵⏵ bypass permissions on") == 1 || index(r, "⏵⏵ accept edits on") == 1 || index(r, "⏸ plan mode on") == 1) return 1
-      if (index(r, "Quick safety check:") == 1 || index(r, "Enter to confirm · Esc to cancel") == 1) return 1
-      if (index(r, "❯ Yes, I trust this folder") == 1 || index(r, "❯ No, exit") == 1) return 1
+      if (trust_title(r) || index(r, "Enter to confirm · Esc to cancel") == 1 || index(r, "enter to confirm · esc to cancel") == 1) return 1
+      for (i = 1; i <= trust_n; i++) if (index(r, "❯ " trust_y[i]) == 1) return 1
+      if (index(r, "❯ No, exit") == 1) return 1
       if (index(r, "esc to interrupt") && r ~ /^(✻|✽|✶|✳|✢|·|\*) /) return 1
       if ((index(r, "Welcome to Claude Code") || r ~ /Claude Code v[0-9]/) && r ~ /^(│|╭|▐|▗|▘|▝|▛|▜|✻)/) return 1
       return 0
     }
-    BEGIN { t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0; n = 0 }
+    BEGIN { trust_load(); t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0; n = 0 }
     { L[++n] = $0 }
     END {
       # marketplace#31: with no launch row in view, a row inside the typed
@@ -1613,11 +1622,24 @@ read_frame() { $HERDR agent read "$NAME" --source visible --lines 40 --format te
 send_key() { $HERDR agent send-keys "$NAME" "$1" >/dev/null 2>&1 || true; }
 if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
   SUBMIT="launch-arg-unconfirmed"
-  if trust_dialog_up "$(read_frame)"; then
+  frame=$(read_frame)
+  UNKNOWN_TITLE=$(trust_unknown "$frame")
+  if [ -n "$UNKNOWN_TITLE" ]; then
+    TRUST="unknown"
+  elif trust_dialog_up "$frame"; then
     TRUST="prompt"
     if [ "$ACCEPT_TRUST" -eq 1 ]; then
       answer_trust
-      if [ "$TRUST" = accepted ] && $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then SUBMIT="launch-arg"; fi
+      if [ "$TRUST" = accepted ]; then
+        if $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
+          SUBMIT="launch-arg"
+        else
+          frame=$(read_frame)
+          UNKNOWN_TITLE=$(trust_unknown "$frame")
+          if [ -n "$UNKNOWN_TITLE" ]; then TRUST="unknown"
+          elif trust_dialog_up "$frame"; then TRUST="unconfirmed"; STILL_UP=1; fi
+        fi
+      fi
     fi
   fi
 fi
@@ -1626,16 +1648,22 @@ fi
 # send landed.
 state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || echo unknown)
 case "$TRUST" in
+  unknown)
+    state="trust-prompt"
+    echo "dispatch-worker: $NAME is parked on what looks like a trust dialog of Claude Code that this script does not know: \"$UNKNOWN_TITLE\". No key was sent to it, and --accept-trust does not answer it. Read the pane (herdr agent read $NAME --source visible) and decide by hand; a new wording is one line in TRUST_WORDINGS, pane-lib.sh." >&2
+    ;;
   prompt)
     state="trust-prompt"
     echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
     ;;
   unconfirmed)
     state="trust-prompt"
-    if [ "${FLIP_YES:-0}" -eq 1 ]; then
-      echo "dispatch-worker: --accept-trust: the frame settled on \"Yes, I trust this folder\" only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
+    if [ "${STILL_UP:-0}" -eq 1 ]; then
+      echo "dispatch-worker: --accept-trust: enter was sent to the selected row that trusts, and a trust dialog is still up: the same one, or a second one. No further key was sent. Read the pane (herdr agent read $NAME --source visible) and decide by hand." >&2
+    elif [ "${FLIP_YES:-0}" -eq 1 ]; then
+      echo "dispatch-worker: --accept-trust: the frame settled on the row that trusts (\"Yes, I trust ...\") only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
     else
-      echo "dispatch-worker: --accept-trust: after ${moves:-0} move key(s) the frame never showed the selected \"Yes, I trust this folder\" line, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
+      echo "dispatch-worker: --accept-trust: after ${moves:-0} move key(s) the frame never showed the row that trusts (\"Yes, I trust ...\") as selected, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
     fi
     ;;
 esac
