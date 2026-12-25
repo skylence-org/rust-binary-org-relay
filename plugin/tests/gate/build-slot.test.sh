@@ -100,7 +100,7 @@ runs=$(grep -c '^cargo check' "$CARGO_LOG")
 
 # --help is an option, not a command to queue for the slot with.
 out=$($BS_SH "$BS" --help 2>&1); RC=$?
-[ $RC -eq 0 ] && printf '%s' "$out" | grep -q '^usage: build-slot' && [ ! -e "$BUILD_SLOT_LOCK" ] && ok "--help prints the usage and takes no slot" || bad "help" "rc=$RC out=$out"
+[ $RC -eq 0 ] && printf '%s' "$out" | grep -q '^usage: build-slot.*--quick' && [ ! -e "$BUILD_SLOT_LOCK" ] && ok "--help prints the usage and takes no slot" || bad "help" "rc=$RC out=$out"
 
 # --priority (marketplace #21): a reason is required and nothing is queued when
 # it is missing or wrong; a lane check is never a priority build.
@@ -116,7 +116,27 @@ refused "a path" --priority ../x cargo check
 refused "a second line" --priority $'a\n../x' cargo check
 refused "--priority before --worker-check" --priority x --worker-check --lane i59-p cargo check
 refused "--priority after --worker-check" --worker-check --lane i59-p --priority x cargo check
+# --quick goes with neither of them.
+notquick() { # ARGS...
+  bs "$@"
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && [ ! -e "$BUILD_SLOT_QUEUE" ] && [ ! -e "$BUILD_SLOT_MARKERS/skylence-build-worker-i60-q-r1" ] && printf '%s' "$ERR" | grep -q '^build-slot: --quick is not for' && ok "refused (exit 2, nothing queued): $*" || bad "refuse $*" "rc=$RC err=$ERR"
+}
+notquick --quick --priority x cargo check
+notquick --priority x --quick cargo check
+notquick --quick --worker-check --lane i60-q cargo check
+notquick --worker-check --lane i60-q --quick cargo check
+# The two settings of --quick are numbers of seconds.
+notnumber() { # NAME VALUE
+  export "$1=$2"; bs --quick cargo check; unset "$1"
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && [ ! -e "$BUILD_SLOT_QUEUE" ] && printf '%s' "$ERR" | grep -q "^build-slot: $1 " && ok "refused (exit 2, nothing queued): $1='$2'" || bad "refuse $1=$2" "rc=$RC err=$ERR"
+}
+for v in abc 1h -1 '1 2' 0900 86401 99999999999999999999; do notnumber BUILD_SLOT_QUICK_HEAD "$v"; done
+for v in abc 1h -1 099; do notnumber BUILD_SLOT_QUICK_CAP "$v"; done
 unset BUILD_SLOT_QUEUE
+BUILD_SLOT_QUICK_HEAD=86400 BUILD_SLOT_QUICK_CAP=0 bs --quick cargo check
+[ $RC -eq 0 ] && grep -q '^cargo check$' "$CARGO_LOG" && ok "BUILD_SLOT_QUICK_HEAD=86400 and BUILD_SLOT_QUICK_CAP=0 are accepted" || bad "limits" "rc=$RC err=$ERR"
+CARGO_RC=7 bs --quick cargo check
+[ $RC -eq 7 ] && grep -q '^cargo check$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && [ ! -e "$BUILD_SLOT_LOCK" ] && [ -z "$ERR" ] && ok "--quick: the command runs under the lock, its exit code is build-slot's" || bad "quick run" "rc=$RC err=$ERR"
 bs --priority release-0.7.1 cargo build --release
 [ $RC -eq 0 ] && grep -q '^cargo build --release$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && printf '%s' "$ERR" | grep -q 'priority.*release-0\.7\.1' && ok "--priority with a reason: the command runs under the lock, one line says why" || bad "priority run" "rc=$RC err=$ERR"
 echo
