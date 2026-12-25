@@ -1,6 +1,7 @@
 # pane-lib.sh: what dispatch-worker and fleet-ctl both need to know about a
-# pane: herdr's own view of it, and Claude Code's folder-trust dialog. Sourced,
-# never run; the caller sets $HERDR and may run under set -eu.
+# pane: herdr's own view of it, where a new one goes, and Claude Code's
+# folder-trust dialog. Sourced, never run; the caller sets $HERDR and may run
+# under set -eu.
 
 # herdr's own view of a pane (#21), from `herdr agent list`: prints
 # "<agent_status>|<name>" when an agent is listed there (name empty when herdr
@@ -14,6 +15,48 @@ pane_agent() {
           | if . == null then "none" else "\(.agent_status // "unknown")|\(.name // "")" end)
     end' 2>/dev/null) || pa_out=""
   echo "${pa_out:-unknown}"
+}
+
+# Where the next worker pane goes (operator order 2026-12-25): place_pane ORCH_PANE
+# prints "<pane to split> <right|down> [<ratio>]". The ratio is the share the split
+# pane keeps (measured on herdr 0.9.5), none is herdr's half. Workers go beside the
+# orchestrator, so it stays readable:
+#   no worker    the orchestrator right, it keeps 0.4 of its width but at least 80
+#                columns; below it only when it has under 160, it keeps 0.6 of the height
+#   workers      never the orchestrator: the widest worker right while both halves
+#                have 80 columns, else the tallest worker down
+#   no layout    the last worker down; no worker: the orchestrator right
+#   no list      (or one without the orchestrator's pane) no label says who is a
+#                worker: the largest other pane of the layout, by the same 80 columns
+# A worker is a pane in the orchestrator's own tab with the label dispatch-worker
+# sets, "<name>: <todo>" or "<name>" (orch* is not one, and no lane gets such a name).
+# There is no state file: a reaped pane is gone from the next layout.
+place_pane() {
+  pl_list=$($HERDR pane list 2>/dev/null) || pl_list=""
+  pl_lay=$($HERDR pane layout --pane "$1" 2>/dev/null) || pl_lay=""
+  jq -rn --arg o "$1" --arg list "$pl_list" --arg lay "$pl_lay" '
+    def parsed: try fromjson catch null;
+    [$list | parsed | .result?.panes[]?] as $panes
+    | [$lay | parsed | .result?.layout?.panes[]? | select(.rect.width and .rect.height)
+       | {key: .pane_id, value: .rect}] | from_entries as $rect
+    | ([$panes[] | select(.pane_id == $o)] | .[0]) as $me
+    | [$panes[] | select($me and .pane_id != $o)
+       | select((.label // "") | test("^[a-z][a-z0-9_-]*(: |$)") and (test("^orch") | not))
+       | select(if $rect[$o] then $rect[.pane_id] else .tab_id == $me.tab_id end)
+       | {id: .pane_id, w: $rect[.pane_id].width, h: $rect[.pane_id].height}] as $workers
+    | [$rect | select($me == null and .[$o]) | to_entries[] | select(.key != $o)
+       | {id: .key, w: .value.width, h: .value.height}] as $others
+    | if $others != [] then
+        $others | max_by(.w * .h) | "\(.id) \(if .w >= 160 then "right" else "down" end)"
+      elif $workers == [] then
+        ($rect[$o].width // 200) as $w
+        | if $w >= 200 then "\($o) right 0.4"
+          elif $w >= 160 then "\($o) right \((800000 / $w | ceil) / 10000)"
+          else "\($o) down 0.6" end
+      elif $rect[$o] then
+        ($workers | max_by([.w, .h])) as $widest
+        | if $widest.w >= 160 then "\($widest.id) right" else "\($workers | max_by([.h, .w]) | .id) down" end
+      else "\($workers[-1].id) down" end' 2>/dev/null || echo "$1 right 0.4"
 }
 
 # The folder-trust dialog. One implementation for both scripts

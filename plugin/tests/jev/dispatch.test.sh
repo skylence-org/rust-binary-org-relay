@@ -55,7 +55,17 @@
 # registry are under one lock, so simultaneous calls keep both right (#35).
 # HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
 # HERDR_STUB_LIST_LIVE=1 takes the agents of closed panes out of `agent list`.
-# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on.
+# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on
+# (HERDR_STUB_LATE_AT: from another one on).
+# HERDR_STUB_UNNAMED=1: herdr has lost the lane's name (#60), `agent get` answers to a
+# pane id only. HERDR_STUB_PENDING=N: the first N `agent get PANE` say launch_pending;
+# after them the name is gone until an `agent rename`, or stays with HERDR_STUB_IDLED=1.
+# HERDR_STUB_STATUS is the agent_status they show (default working).
+# HERDR_STUB_TREE is a file with one tab as herdr keeps it, a tree of splits: `pane
+# layout` answers its rects, and split, rename and close change it. New panes are
+# w1:w1, w1:w2, ... HERDR_STUB_LAYOUT_FAIL=1 makes `pane layout` fail, and
+# HERDR_STUB_LIST_FAIL=1 `pane list`; HERDR_STUB_REAP is a pane that goes during the
+# first `agent start`. HERDR_STUB_LOG.held names a placement lock held at a start.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -94,6 +104,29 @@ lock() { until ( set -C; : >"$HERDR_STUB_LOG.lock" ) 2>/dev/null; do sleep 0.02;
 unlock() { rm -f "$HERDR_STUB_LOG.lock"; }
 if [ "$1 $2" = "pane split" ]; then lock; echo "$*" >>"$HERDR_STUB_LOG"; splits=$(grep -c '^pane split' "$HERDR_STUB_LOG"); unlock
 else echo "$*" >>"$HERDR_STUB_LOG"; fi
+if [ -n "${HERDR_STUB_TREE:-}" ]; then
+  tree() { jq -c -L "$(dirname "$HERDR_STUB_LOG")" "$@" "$HERDR_STUB_TREE"; }
+  change() { lock; tree "$@" >"$HERDR_STUB_TREE.t" && mv "$HERDR_STUB_TREE.t" "$HERDR_STUB_TREE"; new=$(tree '{result: {pane: {pane_id: "w1:w\(.n)"}}}'); unlock; }
+  opt() { printf '%s\n' "$args" | sed -n "s/.* --$1 \([^ ]*\).*/\1/p"; }
+  args="$*"
+  case "$1 $2" in
+    "pane layout"|"pane split")
+      tree -e --arg p "$(opt pane)" 'include "tree"; any(rects[]; .pane_id == $p)' >/dev/null || { echo '{"error":{"code":"pane_not_found"}}' >&2; exit 1; } ;;
+  esac
+  case "$1 $2" in
+    "pane layout") [ -z "${HERDR_STUB_LAYOUT_FAIL:-}" ] || { echo 'layout refused' >&2; exit 1; }; tree 'include "tree"; {result: {layout: {panes: rects}}}'; exit ;;
+    "pane list")
+      [ -z "${HERDR_STUB_LIST_FAIL:-}" ] || { echo 'list refused' >&2; exit 1; }
+      case "$(opt workspace)" in ""|"${HERDR_PANE_ID%%:*}") ;; *) echo '{"result":{"panes":[]}}'; exit ;; esac
+      tree 'include "tree"; {result: {panes: (rows + .other)}}'; exit ;;
+    "pane split")
+      r=$(opt ratio); change --arg p "$(opt pane)" --arg d "$(opt direction)" --argjson r "${r:-0.5}" 'include "tree"; split($p; $d; $r)'
+      echo "$new"; exit ;;
+    "pane rename") p=$3; shift 3; change --arg p "$p" --arg l "$*" '.labels[$p] = $l'; exit ;;
+    "pane close")  change --arg p "$3" 'include "tree"; reap($p)' ;;
+    "agent start") ls "$HERDR_ORG_ROOT"/place-*.lock >"$HERDR_STUB_LOG.held" 2>/dev/null; [ -z "${HERDR_STUB_REAP:-}" ] || [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" -gt 1 ] || change --arg p "$HERDR_STUB_REAP" 'include "tree"; reap($p)' ;;
+  esac
+fi
 case "$1 $2" in
   "pane list")   if [ -n "${HERDR_STUB_PANES:-}" ]; then echo "$HERDR_STUB_PANES"; else echo '{"result":{"panes":[]}}'; fi ;;
   "pane split")  [ -n "${HERDR_STUB_SPLIT_FAIL:-}" ] && { echo 'split refused' >&2; exit 1; }; printf '{"result":{"pane":{"pane_id":"w1:p%X"}}}\n' $((8 + splits)) ;;
@@ -129,7 +162,7 @@ case "$1 $2" in
     esac
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge "${HERDR_STUB_LATE_AT:-2}" ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}${HERDR_STUB_TRUST_NEXT:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_TRUST_NEXT:-}" ] && grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && { cat "$HERDR_STUB_TRUST_NEXT"; exit 0; }
@@ -149,10 +182,21 @@ case "$1 $2" in
     elif [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
   "agent get")
     [ -n "${HERDR_STUB_AGENT_FAIL:-}" ] && { echo 'error: herdr socket not reachable' >&2; exit 1; }
+    # By pane id (#60): the name herdr has for it, and launch_pending while it waits for the first idle.
+    case "$3" in
+      *:*)
+        n=$(sed -n "s/ $3\$//p" "$HERDR_STUB_LOG.agents" 2>/dev/null | tail -1); pend=false
+        if [ -n "${HERDR_STUB_PENDING:-}" ]; then
+          if [ "$(grep -c "^agent get $3\$" "$HERDR_STUB_LOG")" -le "$HERDR_STUB_PENDING" ]; then pend=true
+          elif [ -z "${HERDR_STUB_IDLED:-}" ]; then n=$(sed -n "s/^agent rename $3 //p" "$HERDR_STUB_LOG" | tail -1); fi
+        fi
+        printf '{"result":{"agent":{"agent_status":"%s","pane_id":"%s","cwd":"%s","launch_pending":%s,"name":"%s","agent_session":{"value":"%s"}}}}\n' "${HERDR_STUB_STATUS:-working}" "$3" "${HERDR_STUB_CWD:-/nonexistent}" "$pend" "$n" "${HERDR_STUB_SESSION:-}"; exit 0 ;;
+    esac
     # A started agent answers from the registry (its own pane), whatever else is set.
     if reg=$(grep "^$3 " "$HERDR_STUB_LOG.agents" 2>/dev/null | tail -1) && [ -n "$reg" ]; then
       printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s"}}}\n' "${reg#* }" "${HERDR_STUB_CWD:-/nonexistent}"; exit 0
     fi
+    [ -z "${HERDR_STUB_UNNAMED:-}" ] || { echo '{"error":{"code":"agent_not_found","message":"agent target '"$3"' not found"},"id":"cli:agent:get"}'; exit 1; }
     # Gone between a `pane close` and the next `agent start` (the relaunch).
     if [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG"; then
       echo '{"error":{"code":"agent_not_found","message":"agent target lane-a not found"},"id":"cli:agent:get"}'; exit 1
@@ -164,6 +208,19 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$STUBBIN/herdr"
+# The split tree of HERDR_STUB_TREE. Sizes as measured on herdr 0.9.5: the ratio is the
+# share the split pane keeps, rounded half up, and there is no border column.
+cat >"$TMP/tree.jq" <<'EOF'
+def rects($x; $y; $w; $h):
+  if .id then [{pane_id: .id, rect: {x: $x, y: $y, width: $w, height: $h}}]
+  elif .dir == "right" then (($w * .ratio + 0.5) | floor) as $k | (.a | rects($x; $y; $k; $h)) + (.b | rects($x + $k; $y; $w - $k; $h))
+  else (($h * .ratio + 0.5) | floor) as $k | (.a | rects($x; $y; $w; $k)) + (.b | rects($x; $y + $k; $w; $h - $k)) end;
+def rects: . as $s | .tree | rects(0; 0; $s.w; $s.h);
+def rows: .labels as $l | rects | map({pane_id, tab_id: "w1:t1", label: $l[.pane_id]});
+def split($p; $d; $r): .n += 1 | "w1:w\(.n)" as $new
+  | .tree |= walk(if type == "object" and .id == $p then {dir: $d, ratio: $r, a: ., b: {id: $new}} else . end);
+def reap($p): .tree |= walk(if type == "object" and .dir then (if .a.id == $p then .b elif .b.id == $p then .a else . end) else . end);
+EOF
 # board wrapper (#29, #31), put first on PATH per call. BOARD_STUB_FAIL is a comma list:
 # get makes every `board get` fail, get-once only the first one (marker file),
 # get-late every one after an `agent start`,
@@ -1132,11 +1189,10 @@ HERDR_PANE_ID= dw --name lane-p --todo lane-p --no-gauge -- --permission-mode by
 [ $RC -ne 0 ] && printf '%s' "$ERR" | grep -q 'HERDR_PANE_ID' && ! grep -q '^pane split' "$HERDR_STUB_LOG" && ! grep -q '^agent start' "$HERDR_STUB_LOG" && ok "empty HERDR_PANE_ID: refused before any split, naming the fix" || bad "pane guard" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 HERDR_PANE_ID= dw --name lane-p --todo lane-p --direction right --no-gauge -- --permission-mode bypassPermissions
 [ $RC -ne 0 ] && ! grep -q '^pane split' "$HERDR_STUB_LOG" && ok "empty HERDR_PANE_ID with --direction: refused too (no --current split)" || bad "pane guard direction" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
-# The worker list is read from the caller's own workspace even when
-# HERDR_WORKSPACE_ID is not exported: the workspace is the pane id's prefix.
+# Placement is about the tab of the caller's pane, with or without HERDR_WORKSPACE_ID.
 unset HERDR_WORKSPACE_ID
 HERDR_PANE_ID=wq9:p1 dw --name lane-p --todo lane-p --no-gauge -- --permission-mode bypassPermissions
-grep -q '^pane list --workspace wq9$' "$HERDR_STUB_LOG" && grep -q '^pane split --pane wq9:p1 ' "$HERDR_STUB_LOG" && ok "workspace taken from the pane id: pane list and split stay in it" || bad "workspace scope" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+grep -q '^pane layout --pane wq9:p1$' "$HERDR_STUB_LOG" && grep -q '^pane split --pane wq9:p1 ' "$HERDR_STUB_LOG" && ok "placement asks for the layout of the caller's pane and splits there" || bad "workspace scope" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
 echo "--- a session id per start (marketplace#20 A) ---------------------------"
 SESS="$HERDR_ORG_ROOT/sessions.tsv"
 bd create lane-s --title "s" --body-file "$TMP/brief.md"
@@ -1485,7 +1541,168 @@ dw --resume $T; not_back "B7 no session in the comments: refused" "--session UUI
 dw --resume $T --name bare; not_back "B7 the same with --name" "--session UUID"
 todo others; uid; said $U rev-others; BEFORE=$(now_is)
 dw --resume $T --name others; not_back "B7 sessions of others only: refused" "--session UUID"
+echo "--- a name that herdr lost (#60) ----------------------------------------"
+# un [PANE STATUS UUID]...: the agent list, every agent in it without a name.
+un() { local a=(); while [ $# -gt 0 ]; do a+=("$(ag null "$1" "$2" "$3")"); shift 3; done; lst agents "${a[@]}"; }
+lane lane-u60; BEFORE=$(now_is)
+upark() { HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$1 dw --park lane-u60 "${@:2}"; }
+upark "$(un w1:p5 idle "$UX")"; refused "U1 the unnamed agent has another session: not parked" "no agent has its session $I"
+refused "U1 its pane has an agent with another session: said, with the pane" "pane w1:p5 ('lane-u60: lane-u60') has an agent with session $UX"
+printf '%s' "$ERR" | grep -q 'dispatch it fresh' && bad "U1 a second agent advised" "err=$ERR" || ok "U1 and no fresh dispatch is advised"
+upark "$(un w1:p6 idle "$UX")"; refused "U1 its pane has no agent: a fresh dispatch is advised" "no agent has its session $I; dispatch it fresh instead"
+HERDR_STUB_PANES='not json' upark "$(un w1:p5 idle "$UX")" --todo lane-u60; refused "U1 the pane list cannot be read: said" "herdr's pane list could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-u60: one")" "$(pn w1:p6 "lane-u60: two")") upark "$(un w1:p5 idle "$I")"; refused "U1 two labels, two todos: said" "its pane labels name more than one todo (one, two)"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "zz: zz")") upark "$(un w1:p5 idle "$I")"; refused "U1 no label" "no pane label says which todo it has"
+upark "$(un w1:p5 idle "$I" w1:p6 idle "$I")"; refused "U1 two panes with that session: not parked" "2 agents have its session $I"
+upark "$(un w1:p5 idle "$I" w9:p1 idle "$I")"; refused "U1 the second one in another workspace: not parked" "2 agents have its session $I"
+upark "$(lst agents "$(ag '"zz"' w1:p5 idle "$I")")"; refused "U1 the agent with that session has another name: not parked" "is called zz"
+upark "$(un w1:p5 working "$I")"; refused "U2 unnamed but working: not parked" "herdr lists it as working"
+upark 'not json'; refused "U2 the list cannot be read: not parked" "could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p6 "zz: zz")") upark "$(un w9:p1 idle "$I")" --todo lane-u60; refused "U2 its pane is in another workspace: not parked" "pane w9:p1 is not in this workspace"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "zz: zz")") upark "$(un w1:p5 idle "$I")" --todo lane-u60; refused "U2 its pane has the label of another lane: not parked" "is labelled 'zz: zz'"
+PATH="$TMP/curlbin:$PATH" ORG_RELAY_PORT=7999 CURL_OUT='{"awaiting":["lane-u60"]}' upark "$(un w1:p5 idle "$I")"; refused "U2 unnamed with a live relay_await: not parked" "relay_await"
+bd set-status lane-u60 blocked; BEFORE=$(now_is)
+upark "$(un w1:p5 idle "$I")"; refused "U2 the todo is not in progress: not parked" "todo lane-u60 is blocked"
+bd set-status lane-u60 in_progress
+upark "$(un w1:p5 idle "$I" w1:p6 idle "$UX")" --why "waits on review"
+if [ $RC -eq 0 ] && [ "$(grep '^pane close' "$HERDR_STUB_LOG")" = "pane close w1:p5" ] && [ "$(tsv "$I" 7)" = parked ] && sh "$PLUGIN/scripts/board" get lane-u60 | grep -qxF "[PARKED-SESSION: uuid=$I name=lane-u60 cwd=$RLANE] waits on review" && printf '%s' "$ERR" | grep -qF "pane w1:p5 has its session $I"; then ok "U3 the one unnamed agent with the lane's session: parked, and said"; else bad "U3 park" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+HERDR_STUB_LIST_LIVE= upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'does not say that lane-u60 is gone' && ok "U3 herdr still lists its session after the close: exit 1, said" || bad "U3 session stays" "rc=$RC err=$ERR"
+# At work by the read right before the close. That is the third list read here: the
+# lookup has the first.
+HERDR_STUB_LATE_AT=3 HERDR_STUB_AGENTS_LATE=$(un w1:p5 working "$I") upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q "herdr now says 'working'" && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "U3 at work right before the close: not closed" || bad "U3 late" "rc=$RC err=$ERR"
+HERDR_STUB_LATE_AT=3 HERDR_STUB_AGENTS_LATE=$(un w1:p5 idle "$UX") upark "$(un w1:p5 idle "$I")"
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q "herdr now says 'unlisted'" && ! grep -q '^pane close' "$HERDR_STUB_LOG" && ok "U3 another session right before the close (/clear): not closed" || bad "U3 clear" "rc=$RC err=$ERR"
+# The resume: herdr gives up the pending launch, and the name with it, during the call.
+HERDR_STUB_PENDING=2 dw --resume lane-u60
+[ $RC -eq 0 ] && [ "$(grep -E '^agent (get|rename) w1:p9' "$HERDR_STUB_LOG" | cut -d' ' -f2 | tr '\n' ' ')" = "get get get rename " ] && grep -qx 'agent rename w1:p9 lane-u60' "$HERDR_STUB_LOG" && ok "U4 --resume: named again once the launch is no longer pending" || bad "U4 resume" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_PENDING=1 HERDR_STUB_IDLED=1 dw --resume lane-u60
+[ $RC -eq 0 ] && [ "$(grep -c '^agent get w1:p9' "$HERDR_STUB_LOG")" = 2 ] && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && ok "U4 --resume: the first turn ended in time and the name stayed: no rename" || bad "U4 idled" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_PENDING=99 HERDR_STUB_STATUS=blocked dw --resume lane-u60 --timeout 4000
+[ $RC -eq 0 ] && [ "$(grep -c '^agent get w1:p9' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^agent rename' "$HERDR_STUB_LOG" && ! printf '%s' "$ERR" | grep -q WARNING && ok "U4 --resume: blocked on a question: no wait, no warning" || bad "U4 blocked" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+# Killed in the wait: the todo has the line all the same.
+resumed() { sh "$PLUGIN/scripts/board" get lane-u60 | grep -c '^\[RESUMED: w1:p9\] lane-u60, session '; }
+r0=$(resumed); : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents"
+HERDR_STUB_PENDING=99 sh "$DW" --resume lane-u60 >/dev/null 2>&1 & p=$!
+i=0; while ! grep -q '^agent get w1:p9' "$HERDR_STUB_LOG" && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+kill "$p"; wait "$p" 2>/dev/null; RC=$?
+[ $RC -ne 0 ] && [ "$(resumed)" = $((r0 + 1)) ] && ok "U4 --resume killed in the wait: [RESUMED] is on the todo" || bad "U4 killed" "rc=$RC before=$r0 now=$(resumed)"
+HERDR_STUB_PENDING=99 dw --name lane-u61 --prompt hi --no-gauge -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && ! grep -q '^agent get w1:' "$HERDR_STUB_LOG" && ok "U4 a fresh start with a pending launch does not wait" || bad "U4 fresh" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+# --relaunch finds its pane with the same helper.
+HERDR_STUB_SESSION=$I HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$(un w1:p5 working "$I") dw --relaunch lane-u60 --model sonnet --keep-tier x --no-gauge
+[ $RC -eq 0 ] && grep -qx 'pane close w1:p5' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = closed ] && ok "U5 --relaunch of an unnamed lane: its own pane is reaped" || bad "U5 relaunch" "rc=$RC err=$ERR"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
+echo "--- placement: beside the orchestrator (operator order 2026-12-25) ------"
+ORC=$HERDR_PANE_ID
+export HERDR_STUB_TREE="$TMP/tree.json"
+# tab W H [SPLIT...]: a tab with the orchestrator alone, then one worker for each
+# PANE:DIRECTION[:RATIO], where PANE is o or the number of a worker.
+tab() {
+  jq -n --arg o "$ORC" --argjson w "$1" --argjson h "$2" '{w: $w, h: $h, n: 0, labels: {($o): "orchestrator: x"}, other: [], tree: {id: $o}}' >"$HERDR_STUB_TREE"
+  shift 2; k=0
+  for s in "$@"; do
+    k=$((k + 1)); at=${s%%:*}; s=${s#*:}; r=${s#*:}; [ "$r" != "$s" ] || r=0.5
+    [ "$at" = o ] && at=$ORC || at="w1:w$at"
+    "$STUBBIN/herdr" pane split --pane "$at" --direction "${s%%:*}" --ratio "$r" --no-focus >/dev/null
+    "$STUBBIN/herdr" pane rename "w1:w$k" "old-$k: old-$k"
+  done
+}
+FOUR="o:right:0.4 1:right 2:down 1:down"   # what the rule makes of 326x185 with four workers
+first() { printf '%s\n' "$FOUR" | cut -d' ' -f"1-$1"; }
+# splits: where the panes of the last call went, "o right 0.4;w1 right;".
+splits() { sed -n 's/^pane split --pane \([^ ]*\) --direction \([a-z]*\)\( --ratio \([^ ]*\)\)\{0,1\} --no-focus.*/\1 \2 \4/p' "$HERDR_STUB_LOG" | sed -e "s/^$ORC /o /" -e 's/^w1://' -e 's/ $//' | tr '\n' ';'; }
+size() { "$STUBBIN/herdr" pane layout --pane "$ORC" | jq -r --arg p "$1" '.result.layout.panes[] | select(.pane_id == $p) | "\(.rect.width)x\(.rect.height)"'; }
+go() { dw --name "$@" --prompt hi --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions; }
+# went LABEL SPLITS: the last call was good and split exactly there.
+went() { if [ $RC -eq 0 ] && [ "$(splits)" = "$2" ]; then ok "$1: $2"; else bad "$1" "rc=$RC want=$2 got=$(splits) err=$ERR"; fi; }
+
+tab 326 185; n=0
+for want in "o right 0.4;" "w1 right;" "w2 down;" "w1 down;" "w2 down;"; do
+  n=$((n + 1)); go "new-$n"; went "L1 326 columns, worker $n" "$want"
+done
+[ "$(size "$ORC")" = 130x185 ] && ok "L1 with five workers the orchestrator has 130 columns and its full height" || bad "L1 orchestrator" "$(size "$ORC")"
+# One of 2, 3 and 4 workers reaped, the next one comes.
+while read -r n gone want; do
+  # shellcheck disable=SC2046
+  tab 326 185 $(first "$n"); "$STUBBIN/herdr" pane close "w1:w$gone"
+  go next; went "L2 $n workers, w$gone reaped" "$want;"
+done <<'EOF'
+2 1 w2 right
+2 2 w1 right
+3 1 w2 right
+3 2 w3 down
+3 3 w2 down
+4 1 w4 down
+4 2 w3 down
+4 3 w2 down
+4 4 w1 down
+EOF
+tab 326 185 $(first 2); "$STUBBIN/herdr" pane close w1:w1; "$STUBBIN/herdr" pane close w1:w2
+go next; went "L2 every worker reaped: a first worker again" "o right 0.4;"
+# Too narrow for two panes of 80 columns beside each other.
+tab 150 185; n=0
+for want in "o down 0.6;" "w1 down;" "w2 down;"; do n=$((n + 1)); go "new-$n"; went "L3 150 columns, worker $n" "$want"; done
+[ "$(size "$ORC")" = 150x111 ] && ok "L3 150 columns: the orchestrator is split once and keeps 0.6 of the height" || bad "L3 orchestrator" "$(size "$ORC")"
+tab 159 185; go next; went "L3 159 columns: no room for two of 80" "o down 0.6;"
+tab 160 185; go next; went "L3 160 columns: beside, both have 80" "o right 0.5;"
+tab 199 185; go next; went "L3 199 columns: 0.4 of it is under 80, it keeps 80" "o right 0.4021;"
+[ "$(size "$ORC") $(size w1:w1)" = "80x185 119x185" ] && ok "L3 199 columns: 80 and 119" || bad "L3 199 sizes" "$(size "$ORC") $(size w1:w1)"
+tab 200 185; go next; went "L3 200 columns: 0.4 of it is 80" "o right 0.4;"
+tab 180 185 o:down:0.6; go next; went "L3 180 columns: the workers' row has room for two" "w1 right;"
+# The layout cannot be read.
+tab 326 185 $(first 2); HERDR_STUB_LAYOUT_FAIL=1 go next; went "L4 no layout, two workers: a worker is split" "w2 down;"
+tab 326 185; HERDR_STUB_LAYOUT_FAIL=1 go next; went "L4 no layout, no worker" "o right 0.4;"
+# Only the orchestrator's own tab counts.
+far() { jq -c '.other = [{pane_id: "w1:far", tab_id: "w1:t2", label: "far: far"}]' "$HERDR_STUB_TREE" >"$TMP/far.json" && mv "$TMP/far.json" "$HERDR_STUB_TREE"; }
+tab 326 185; far; go next; went "L5 a worker in another tab is not counted" "o right 0.4;"
+tab 326 185; far; HERDR_STUB_LAYOUT_FAIL=1 go next; went "L5 the same without a layout" "o right 0.4;"
+tab 326 185; "$STUBBIN/herdr" pane split --pane "$ORC" --direction right --no-focus >/dev/null
+go next; went "L5 a pane without a lane label is not a worker, and the orchestrator's own width counts" "o right 0.4908;"
+[ "$(size "$ORC")" = 80x185 ] && ok "L5 it keeps 80 of its 163 columns and its full height" || bad "L5 size" "$(size "$ORC")"
+# The pane list fails, or does not have the caller's pane: the layout says who is there.
+tab 326 185 $(first 1); HERDR_STUB_LIST_FAIL=1 go next; went "L5 no pane list, one other pane: that one" "w1 right;"
+tab 326 185 $(first 3); HERDR_STUB_LIST_FAIL=1 go next; went "L5 no pane list, three other panes: the largest" "w1 down;"
+tab 326 185; HERDR_STUB_LIST_FAIL=1 go next; went "L5 no pane list, the orchestrator alone" "o right 0.4;"
+tab 326 185 $(first 2); HERDR_WORKSPACE_ID=w7 go next; went "L5 HERDR_WORKSPACE_ID of another workspace" "w2 down;"
+tab 326 185 $(first 2); HERDR_PANE_ID=w1:gone go next
+[ $RC -eq 1 ] && [ "$(splits)" = "gone right 0.4;" ] && ok "L5 the caller's pane is gone: no other pane is split" || bad "L5 gone" "rc=$RC got=$(splits)"
+# --direction keeps its meaning.
+tab 326 185 $(first 1); go next --direction down; went "L6 --direction splits the caller's pane, without a ratio" "o down;"
+# Every path that opens a pane.
+bd create lane-place --title "q" --body-file "$TMP/brief.md"; bd set-owner lane-place lane-place; bd set-status lane-place in_progress
+UQ=dddddddd-4444-4444-8444-444444444444
+bd comment lane-place "session: $UQ name=lane-place cwd=$RLANE"; transcript "$UQ" lane-place
+tab 326 185 $(first 2); dw --resume lane-place; went "L7 --resume" "w2 down;"
+tab 326 185 $(first 2); dw --name lane-place --todo lane-place --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; went "L7 --replacer" "w2 down;"
+tab 326 185 $(first 3); "$STUBBIN/herdr" pane rename w1:w3 "lane-place: lane-place"
+HERDR_STUB_AGENT_PANE=w1:w3 HERDR_STUB_CWD="$RLANE" dw --relaunch lane-place --model sonnet --keep-tier x --no-gauge; went "L7 --relaunch: placed after the reap" "w2 down;"
+tab 326 185 $(first 2); HERDR_STUB_START=timeout-once HERDR_STUB_REAP=w1:w2 go next
+went "L7 the retry looks again: w2 went during the first start" "w2 down;w1 right;"
+# Dispatches side by side: the label is there before the start, which can take 20 s.
+tab 326 185; go next
+awk '/^pane rename w1:w1 next$/ { l = 1 } /^agent start/ { exit !l }' "$HERDR_STUB_LOG" && ok "L8 the pane is labelled before the start: the next dispatch counts it" || bad "L8 label" "log=$(cat "$HERDR_STUB_LOG")"
+[ ! -s "$HERDR_STUB_LOG.held" ] && ok "L8 no placement lock is held during the start" || bad "L8 held" "$(cat "$HERDR_STUB_LOG.held")"
+# Two at the same moment: one places its pane after the other.
+wrong=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  tab 326 185; : >"$HERDR_STUB_LOG"; pids=""
+  for l in par-a par-b; do sh "$DW" --name "$l" --prompt hi --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions >/dev/null 2>&1 & pids="$pids $!"; done; wait $pids
+  [ "$(splits) $(size "$ORC")" = "o right 0.4;w1 right; 130x185" ] || wrong="$wrong [$i: $(splits) $(size "$ORC")]"
+done
+[ -z "$wrong" ] && ok "L9 two dispatches at the same moment, ten times: the orchestrator is split once" || bad "L9 side by side" "$wrong"
+PLOCK="$HERDR_ORG_ROOT/place-${ORC%%:*}.lock"
+echo 999999 >"$PLOCK"; tab 326 185; go next; went "L9 the lock of a killed dispatch does not block" "o right 0.4;"
+[ ! -e "$PLOCK" ] && ok "L9 and it is gone" || bad "L9 stale lock" "$(cat "$PLOCK")"
+mkdir "$PLOCK"; tab 326 185; go next; went "L9 no lock to be had: the dispatch goes on without it" "o right 0.4;"; rmdir "$PLOCK"
+unset HERDR_STUB_TREE
+HERDR_STUB_SPLIT_FAIL=1 go next
+[ $RC -eq 1 ] && [ ! -e "$PLOCK" ] && ok "L9 a refused split leaves no lock" || bad "L9 refused split" "rc=$RC err=$ERR"
+# orch* is the name of a conductor, and place_pane takes no pane with that label for a worker.
+for a in "--name orch-fix --prompt hi" "--relaunch orch-fix --model sonnet --keep-tier x"; do
+  dw $a --no-gauge; [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF "'orch-fix'" && printf '%s' "$ERR" | grep -q 'conductor' && [ ! -s "$HERDR_STUB_LOG" ] && ok "L10 $a: refused before any herdr call" || bad "L10 $a" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+done
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
