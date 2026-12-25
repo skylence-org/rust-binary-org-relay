@@ -73,6 +73,14 @@ marker="/tmp/claude-herdr-org-lanes-$sid"
 backlog=""; me=""; my_ws=""; covered=""; agents_json=""
 relay_db="$HOME/.config/herdr/org-relay/relay.db"
 [ -n "${HERDR_PANE_ID:-}" ] && agents_json=$("${HERDR_BIN_PATH:-herdr}" agent list 2>/dev/null)
+# herdr can lose the name of a lane that still works (#60); sessions.tsv has it, by the
+# session id. Without this the lane would read as gone, and so as done.
+if [ -n "$agents_json" ] && [ -f "${HERDR_ORG_ROOT:-}/sessions.tsv" ]; then
+  named=$(printf '%s' "$agents_json" | jq -c --rawfile tsv "$HERDR_ORG_ROOT/sessions.tsv" '
+    ($tsv | split("\n") | map(split("\t") | select(length > 2) | {key: .[2], value: .[1]}) | from_entries) as $name
+    | .result.agents[]? |= (if (.name // "") == "" then .name = $name[.agent_session.value // ""] else . end)' 2>/dev/null) \
+    && [ -n "$named" ] && agents_json=$named
+fi
 # This pane's own agent: who "me" is, and which workspace "this workspace" is
 # when HERDR_WORKSPACE_ID is not in the env (review M3: an unset id must not
 # widen the liveness view to every workspace on the box).
