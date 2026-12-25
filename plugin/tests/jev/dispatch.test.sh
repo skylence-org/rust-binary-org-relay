@@ -24,7 +24,8 @@
 # JSON) | nopane (agent_pane_not_found JSON) | namenf (agent_name_not_found:
 # the agent came up, so NOT a usage error) | notready (agent_not_ready, the
 # trust dialog is up). The three usage shapes are the real ones captured on
-# herdr 0.9.5 (#23).
+# herdr 0.9.5 (#23). busy-once: the first call finds no shell prompt yet
+# (agent_pane_busy), the next one starts.
 # HERDR_STUB_CLOSE_FAIL=1 makes every `pane close` fail (review I2); set to a
 # pane id, only that pane's close fails (review I2-r2: the relaunch's old
 # pane still closes).
@@ -48,6 +49,9 @@
 # `agent start` until HERDR_STUB_LOG.release exists, then fails like `bad`, so a test
 # can run a second dispatch while the first one waits. The split counter and the
 # registry are under one lock, so simultaneous calls keep both right (#35).
+# HERDR_STUB_SESSION is the agent_session.value `agent get` reports.
+# HERDR_STUB_LIST_LIVE=1 takes the agents of closed panes out of `agent list`.
+# HERDR_STUB_AGENTS_LATE is the `agent list` JSON from the second read of a call on.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -69,6 +73,8 @@ unset TYPESAFE_API_KEY JEV_DISABLE CLAUDE_CODE_SESSION_ID HERDR_WORKSPACE_ID HER
 export JEV_AUDIT_FILE="$TMP/audit.jsonl"
 # No settle polling and frame files inside the temp dir (#21).
 export DISPATCH_SETTLE_SECS=0 DISPATCH_FRAME_DIR="$TMP"
+# --park asks the relay daemon: never the live one of this box.
+export ORG_RELAY_PORT=1
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
@@ -92,6 +98,7 @@ case "$1 $2" in
     n=$(grep -c '^agent start' "$HERDR_STUB_LOG")
     case "${HERDR_STUB_START:-}" in
       timeout-once) [ "$n" -le 1 ] && { echo 'error: timed out waiting for agent startup' >&2; exit 1; } ;;
+      busy-once) [ "$n" -le 1 ] && { echo '{"error":{"code":"agent_pane_busy","message":"pane is not an available shell"}}' >&2; exit 1; } ;;
       slow) sleep 2 ;;
       hang) echo $$ >"$HERDR_STUB_LOG.startpid"; exec sleep 60 ;;
       timeout) echo 'error: timed out waiting for agent startup' >&2; exit 1 ;;
@@ -108,12 +115,17 @@ case "$1 $2" in
       stolen) board set-owner lane-a thief >/dev/null 2>&1; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
       # The start blocks until the test releases it, then fails.
       hold) i=0; while [ ! -e "$HERDR_STUB_LOG.release" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; echo 'unsupported interactive agent kind: nope' >&2; exit 2 ;;
+      # Is the id on lane-s and in sessions.tsv when the start begins?
+      filedcheck) i=$(echo "$*" | sed -n 's/.* --session-id \([^ ]*\).*/\1/p'); echo "$(board get lane-s | grep -c "^session: $i ") $(grep -c "	$i	" "$HERDR_ORG_ROOT/sessions.tsv")" >"$HERDR_STUB_LOG.filed" ;;
+      # The start blocks until the test releases it, then succeeds; the name belongs to another agent.
+      holdok) i=0; while [ ! -e "$HERDR_STUB_LOG.release" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done ;;
+      taken) echo '{"error":{"code":"agent_name_taken","message":"agent name is already in use"}}' >&2; exit 1 ;;
       # Same as orchacts, for the replacer lane.
       orchactsr) board set-status lane-r verified >/dev/null 2>&1; board set-owner lane-r "" >/dev/null 2>&1 ;;
     esac
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
-  "agent list")  [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
+  "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
     [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { echo 'idle prompt'; exit 0; }
@@ -137,7 +149,7 @@ case "$1 $2" in
     if [ -z "${HERDR_STUB_AGENT_LIVE:-}" ] && awk '/^pane close/ { c = NR } /^agent start/ { s = NR } END { exit !(c > s) }' "$HERDR_STUB_LOG"; then
       echo '{"error":{"code":"agent_not_found","message":"agent target lane-a not found"},"id":"cli:agent:get"}'; exit 1
     fi
-    printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s"}}}\n' "${HERDR_STUB_AGENT_PANE:-w1:p5}" "${HERDR_STUB_CWD:-/nonexistent}" ;;
+    printf '{"result":{"agent":{"agent_status":"working","pane_id":"%s","cwd":"%s","agent_session":{"value":"%s"}}}}\n' "${HERDR_STUB_AGENT_PANE:-w1:p5}" "${HERDR_STUB_CWD:-/nonexistent}" "${HERDR_STUB_SESSION:-}" ;;
   "pane rename") exit 0 ;;
   "pane read")   printf '%s' "${HERDR_STUB_PANE_FRAME:-}" ;;
   *)             exit 0 ;;
@@ -386,7 +398,8 @@ EOF
 )
 dw --name lane-a --no-gauge --prompt 'you own todo m6-probe-lane. It'"'"'s a probe: "quoted" $HOME & | ; chars, board get m6-probe-lane.' -- --model sonnet --effort medium --permission-mode bypassPermissions
 tb=$(printf '%s' "$TYPED" | wc -c | tr -d ' ')
-[ $RC -eq 0 ] && [ "$tb" = 173 ] && printf '%s' "$OUT" | jq -e --argjson t "$tb" '.launch_bytes == $t' >/dev/null && ok "launch_len equals the live-captured herdr typed line (173 bytes, review M6)" || bad "typed line pin" "rc=$RC tb=$tb out=$OUT"
+# The capture is older than ` --session-id <uuid>` (marketplace#20), which costs 50 bytes.
+[ $RC -eq 0 ] && [ "$tb" = 173 ] && printf '%s' "$OUT" | jq -e --argjson t "$((tb + 50))" '.launch_bytes == $t' >/dev/null && ok "launch_len equals the live-captured herdr typed line (173 bytes, review M6) plus 50 for the session id" || bad "typed line pin" "rc=$RC tb=$tb out=$OUT"
 np=$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')
 DISPATCH_LAUNCH_MAX=300 dw --name lane-a --todo lane-a --no-gauge --prompt "$(printf 'x%.0s' $(seq 1 400))" -- --permission-mode bypassPermissions
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'custom --prompt over budget is refused' && ! grep -q 'pane split' "$HERDR_STUB_LOG" && [ "$(sh "$PLUGIN/scripts/board" get lane-a | grep -c 'POINTER\]')" = "$np" ] && ok "over-budget custom --prompt WITH a todo: refused, nothing filed as [POINTER] (review M3)" || bad "budget prompt todo" "rc=$RC err=$ERR"
@@ -433,12 +446,13 @@ if [ $RC -eq 3 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! g
 # echo, never the TUI. P1: restore output interleaved into the echo, the
 # continuation row starting with "? for shortcuts".
 P29="you own todo lane-a: check the ? for shortcuts footer and the esc to interrupt spinner"
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+S29=29292929-2929-4929-8929-292929292929
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high --session-id $S29 'you own todo lane-a: check the" 'Restored session: Fri Oct 31 09:12:44 CET 2026' " ? for shortcuts footer and the esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --session-id $S29 --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, Restored session, no agent]**'; then ok "#29 F6 P1 interleaved echo, row starting with a footer phrase: bare shell, closed + retried once"; else bad "#29 F6 P1 interleaved" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # P2: soft wrap with the trailing space trimmed, so the joined rows lose a
 # space and the quoted-pointer cut misses.
-HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --permission-mode bypassPermissions
+HERDR_STUB_PANE_FRAME="$(printf '%s\n' "xve@mac mkt % claude --permission-mode bypassPermissions --model sonnet --effort high --session-id $S29 'you own todo lane-a: check the ? for" "shortcuts footer and the" "esc to interrupt spinner'" 'xve@mac mkt % ')" HERDR_STUB_START=timeout-once dw --name lane-a --todo lane-a --no-gauge --prompt "$P29" -- --session-id $S29 --permission-mode bypassPermissions
 rt=$(lastc 'DISPATCH-RETRY')
 if [ $RC -eq 0 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 2 ] && [ "$(grep -c '^pane close w1:p9' "$HERDR_STUB_LOG")" = 1 ] && printf '%s' "$rt" | grep -qF '**[DISPATCH-RETRY: w1:p9, bare shell, no agent]**'; then ok "#29 F6 P2 trimmed soft wrap, row starting with esc to interrupt: bare shell, closed + retried once"; else bad "#29 F6 P2 trimmed wrap" "rc=$RC err=$ERR rt=$rt log=$(cat "$HERDR_STUB_LOG")"; fi
 # REAL FRAMES (marketplace#29), captured 2026-12-01 from herdr 0.7.5
@@ -940,7 +954,8 @@ S=$(startline)
 bd create lane-e4 --title "e4" --body-file "$TMP/brief.md"
 printf '**[BOUNCE 2/3]**\nDIGEST\n- fix F2\n' | bd comment lane-e4 --stdin
 printf '**[BOUNCE 4 / ESCALATION]**\nDIGEST\n- tier-up\n' | bd comment lane-e4 --stdin
-dw --name lane-e4 --todo lane-e4 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
+# The long temp paths put this pointer near the 900-byte budget, which is not the subject here.
+DISPATCH_LAUNCH_MAX=1000 dw --name lane-e4 --todo lane-e4 --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions
 S=$(startline)
 [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.bounce == 4' >/dev/null && printf '%s' "$S" | grep -qF '[BOUNCE 4 / ESCALATION]' && ! printf '%s' "$S" | grep -qF '4/3' && ok "round 4: the pointer names the [BOUNCE 4 / ESCALATION] comment, never 4/3" || bad "escalation" "rc=$RC out=$OUT start=$S"
 # Parity: dispatch-worker's round is tier-gauge's round, same todo.
@@ -1027,6 +1042,355 @@ HERDR_PANE_ID= dw --name lane-p --todo lane-p --direction right --no-gauge -- --
 unset HERDR_WORKSPACE_ID
 HERDR_PANE_ID=wq9:p1 dw --name lane-p --todo lane-p --no-gauge -- --permission-mode bypassPermissions
 grep -q '^pane list --workspace wq9$' "$HERDR_STUB_LOG" && grep -q '^pane split --pane wq9:p1 ' "$HERDR_STUB_LOG" && ok "workspace taken from the pane id: pane list and split stay in it" || bad "workspace scope" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+echo "--- a session id per start (marketplace#20 A) ---------------------------"
+SESS="$HERDR_ORG_ROOT/sessions.tsv"
+bd create lane-s --title "s" --body-file "$TMP/brief.md"
+UU='[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'
+U1=11111111-1111-4111-8111-111111111111; U2=22222222-2222-4222-8222-222222222222
+# Field $2 of the line of session $1; the ids started, in order; the ids on lane-s, in order.
+tsv() { awk -F'\t' -v u="$1" -v f="$2" '$3 == u { print $f }' "$SESS"; }
+started() { grep '^agent start' "$HERDR_STUB_LOG" | sed -n 's/.* --session-id \([^ ]*\).*/\1/p'; }
+filed() { sh "$PLUGIN/scripts/board" get lane-s | sed -n 's/^session: \([^ ]*\) .*/\1/p'; }
+ds() { dw --name lane-s --todo lane-s --cwd "$RLANE" --no-gauge "$@"; }
+n0=$(wc -l <"$SESS" | tr -d ' ')
+ds -- --permission-mode bypassPermissions
+sid=$(printf '%s' "$OUT" | jq -r .session)
+if [ $RC -eq 0 ] && printf '%s' "$sid" | grep -qE "^$UU$" && [ "$(started)" = "$sid" ] && sh "$PLUGIN/scripts/board" get lane-s | grep -qxF "session: $sid name=lane-s cwd=$RLANE"; then ok "S1 a start gets its own --session-id, in the JSON and as the session: line on the todo"; else bad "S1 session id" "rc=$RC out=$OUT err=$ERR log=$(cat "$HERDR_STUB_LOG")"; fi
+row=$(awk -F'\t' -v u="$sid" '$3 == u' "$SESS")
+if [ "$(wc -l <"$SESS" | tr -d ' ')" = "$((n0 + 1))" ] && printf '%s\n' "$row" | grep -qE "^lane-s	lane-s	$sid	$RLANE	w1:p9	[0-9-]{10}T[0-9:]{8}Z	live	--permission-mode bypassPermissions --model sonnet --effort high$"; then ok "S1 one line in sessions.tsv: slug, name, uuid, cwd, pane, started, state live, args"; else bad "S1 tsv" "row=$row"; fi
+# S2: the caller's own session flags win.
+for a in "--session-id $U1" "--session-id=$U1"; do
+  ds -- $a --permission-mode bypassPermissions
+  if [ $RC -eq 0 ] && [ "$(started)" = "$U1" ] && printf '%s' "$OUT" | jq -e --arg u "$U1" '.session == $u' >/dev/null; then ok "S2 an agent arg $a wins"; else bad "S2 $a" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+done
+ds -- --resume "$U2" --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ -z "$(started)" ] && grep -q "^agent start .* --resume $U2 " "$HERDR_STUB_LOG" && printf '%s' "$OUT" | jq -e --arg u "$U2" '.session == $u' >/dev/null && [ "$(filed | tail -1)" = "$U2" ]; then ok "S2 an agent arg --resume wins: no id added, the resumed one is filed"; else bad "S2 resume arg" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+n0=$(filed | wc -l)
+ds -- --continue --permission-mode bypassPermissions
+if [ $RC -eq 0 ] && [ -z "$(started)" ] && printf '%s' "$OUT" | jq -e '.session == ""' >/dev/null && [ "$(filed | wc -l)" = "$n0" ]; then ok "S2 --continue: no id added (claude refuses the pair), none claimed"; else bad "S2 continue" "rc=$RC out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+# S3: no generator. Linux always has the /proc one.
+mkdir -p "$TMP/noid"; printf '#!/bin/sh\nexit 1\n' >"$TMP/noid/uuidgen"; chmod +x "$TMP/noid/uuidgen"
+PATH="$TMP/noid:$PATH" ds -- --permission-mode bypassPermissions
+if [ -r /proc/sys/kernel/random/uuid ]; then
+  [ $RC -eq 0 ] && started | grep -qE "^$UU$" && ok "S3 no uuidgen: the id comes from /proc" || bad "S3 proc" "rc=$RC err=$ERR log=$(cat "$HERDR_STUB_LOG")"
+else
+  [ $RC -eq 0 ] && [ -z "$(started)" ] && printf '%s' "$OUT" | jq -e '.session == ""' >/dev/null && printf '%s' "$ERR" | grep -q 'starts without a session id' && ok "S3 no id source: started without one, stderr says so" || bad "S3 none" "rc=$RC out=$OUT err=$ERR"
+fi
+# S4: every start its own id, a failed one marked, the last one on the todo the live one.
+for how in timeout-once busy-once; do
+  HERDR_STUB_START=$how ds -- --permission-mode bypassPermissions
+  a=$(started | sed -n 1p); b=$(started | sed -n 2p)
+  if [ $RC -eq 0 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$(tsv "$a" 7) $(tsv "$b" 7)" = "failed live" ] && [ "$(filed | tail -2 | tr '\n' ' ')" = "$a $b " ] && printf '%s' "$OUT" | jq -e --arg u "$b" '.session == $u' >/dev/null; then ok "S4 $how: two starts, two ids, the first failed, the second live"; else bad "S4 $how" "rc=$RC a=$a($(tsv "$a" 7)) b=$b($(tsv "$b" 7)) err=$ERR"; fi
+done
+HERDR_STUB_START=timeout-once ds -- --session-id "$U1" --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(started | sed -n 1p)" = "$U1" ] && [ "$(started | sed -n 2p)" != "$U1" ] && ok "S4 the caller's id is used for the first start only" || bad "S4 own id retry" "rc=$RC log=$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_START=bad ds -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(tsv "$(started)" 7)" = failed ] && ok "S4 a start that failed is failed in sessions.tsv" || bad "S4 bad" "rc=$RC state=$(tsv "$(started)" 7)"
+HERDR_STUB_AGENTS_FAIL=1 HERDR_STUB_START=timeout ds -- --permission-mode bypassPermissions
+[ $RC -eq 1 ] && [ "$(tsv "$(started)" 7)" = unknown ] && ok "S4 herdr cannot say whether it started: unknown, not failed" || bad "S4 unknown" "rc=$RC state=$(tsv "$(started)" 7)"
+# S5: a relaunch is a new session, and the reaped one is closed.
+ds -- --permission-mode bypassPermissions; a=$(started)
+HERDR_STUB_SESSION=$a HERDR_STUB_CWD="$RLANE" HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-s: lane-s"}]}}' dw --relaunch lane-s --model sonnet --keep-tier x --no-gauge
+b=$(started)
+[ $RC -eq 0 ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$(tsv "$a" 7) $(tsv "$b" 7)" = "closed live" ] && ok "S5 --relaunch: a new id, the old session is closed" || bad "S5 relaunch" "rc=$RC a=$(tsv "$a" 7) b=$(tsv "$b" 7) err=$ERR"
+# S6: dispatches side by side lose no line and no state.
+n0=$(wc -l <"$SESS" | tr -d ' '); : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents"; pids=""
+for i in 1 2 3 4 5 6; do sh "$DW" --name "par-$i" --prompt hi --no-gauge -- --permission-mode bypassPermissions >/dev/null 2>&1 & pids="$pids $!"; done; wait $pids
+[ "$(wc -l <"$SESS" | tr -d ' ')" = "$((n0 + 6))" ] && [ "$(grep -cE '^-	par-[1-6]	.*	live	' "$SESS")" = 6 ] && [ ! -e "$SESS.lock" ] && ok "S6 six dispatches at once: six lines, all live, no lock left" || bad "S6 parallel" "$(tail -6 "$SESS")"
+: >"$SESS.lock"
+ds -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(tsv "$(started)" 7)" = live ] && [ ! -e "$SESS.lock" ] && ok "S6 the lock of a killed writer is removed" || bad "S6 stale lock" "rc=$RC err=$ERR"
+echo "--- --park (marketplace#20 B) -------------------------------------------"
+# A worker and a reviewer in one lane tree, each with its own todo (the incident
+# of 2026-12-24). HERDR_STUB_LIST_LIVE=1: a pane that closed leaves the agent list.
+bd create lane-w --title "w" --body-file "$TMP/brief.md"; bd create rev-w --title "rw" --body-file "$TMP/brief.md"
+bd set-owner lane-w lane-w; bd set-status lane-w in_progress; bd set-owner rev-w rev-w; bd set-status rev-w in_progress
+UW=aaaaaaaa-1111-4111-8111-111111111111; UR=bbbbbbbb-2222-4222-8222-222222222222; UX=cccccccc-3333-4333-8333-333333333333
+bd comment lane-w "session: $UW name=lane-w cwd=$RLANE"; bd comment rev-w "session: $UR name=rev-w cwd=$RLANE"
+export HERDR_STUB_CWD="$RLANE" HERDR_STUB_LIST_LIVE=1
+W5='{"pane_id":"w1:p5","label":"lane-w: lane-w"}'; W6='{"pane_id":"w1:p6","label":"rev-w: rev-w"}'
+export HERDR_STUB_PANES="{\"result\":{\"panes\":[$W5,$W6]}}"
+# agents STATUS UUID: lane-w in w1:p5 with these, next to an idle rev-w.
+agents() { printf '{"result":{"agents":[{"name":"rev-w","pane_id":"w1:p6","agent_status":"idle","agent_session":{"value":"%s"}},{"name":"lane-w","pane_id":"w1:p5","agent_status":"%s","agent_session":%s}]}}' "$UR" "$1" "$([ -z "${2:-}" ] && echo null || printf '{"value":"%s"}' "$2")"; }
+wtodo() { sh "$PLUGIN/scripts/board" get lane-w; }
+now_is() { wtodo; cat "$SESS"; }
+# refused LABEL TEXT: the last call exited 2, said TEXT, and changed nothing since BEFORE.
+refused() {
+  if [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF -- "$2" && [ "$(now_is)" = "$BEFORE" ] && ! grep -qE '^(pane close|pane split|agent start)' "$HERDR_STUB_LOG"; then ok "$1"; else bad "$1" "rc=$RC err=$ERR out=$OUT log=$(cat "$HERDR_STUB_LOG")"; fi
+}
+BEFORE=$(now_is)
+for st in working unknown; do
+  HERDR_STUB_AGENTS=$(agents $st $UW) dw --park lane-w; refused "P1 an agent listed as $st is not parked" "herdr lists it as $st"
+done
+HERDR_STUB_AGENTS_FAIL=1 dw --park lane-w; refused "P2 agent list fails: not parked" "could not be read"
+HERDR_STUB_AGENTS='not json' dw --park lane-w; refused "P2 agent list is no JSON: not parked" "could not be read"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[]}}" dw --park lane-w; refused "P2 the list does not have the agent in that pane: not parked" "has no lane-w in pane w1:p5"
+HERDR_PANE_ID=w1:p5 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P3 the caller's own pane is not parked" "own pane"
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"other: other"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P4 a pane without this lane's label is not parked" "carries no 'lane-w: <todo>' label"
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --todo lane-w; refused "P4 a pane with no label is not parked, --todo or not" "is labelled ''"
+HERDR_STUB_PANES="{\"result\":{\"panes\":[$W6]}}" HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P4 a pane of another workspace is not parked" "not in this workspace"
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --cwd "$RLANE"; refused "P4 --cwd does not stand in for the label" "takes only"
+HERDR_STUB_AGENTS=$(agents idle) dw --park lane-w; refused "P5 herdr has no session id: not proven" "herdr says 'none'"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w; refused "P5 herdr's id is not the one on the todo: not proven" "says '$UR'"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w --session "$UX"; refused "P5 --session with an id neither of them names" "neither of the two"
+for st in verified complete; do
+  bd set-status lane-w $st; BEFORE=$(now_is)
+  HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P6 a $st todo is reaped, not parked" "is $st"
+done
+bd set-status lane-w in_progress
+bd create lane-n --title "n" --body-file "$TMP/brief.md"; BEFORE=$(now_is)
+HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-w: lane-n"}]}}' HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; refused "P7 no session: line on the todo: not proven" "says 'none'"
+# The good case: the worker goes, the reviewer in the same tree stays.
+meta() { sh "$PLUGIN/scripts/board" get "$1" --json | jq -c '{status,owner}'; }
+m0=$(meta lane-w)
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w --why "waits on review"
+if [ $RC -eq 0 ] && wtodo | grep -qxF "[PARKED-SESSION: uuid=$UW name=lane-w cwd=$RLANE] waits on review" && [ "$(tsv $UW 7)" = parked ] && [ "$(grep '^pane close' "$HERDR_STUB_LOG")" = "pane close w1:p5" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.parked == true and .session == $u' >/dev/null; then ok "P8 an idle worker is parked: line on the todo, state parked, its own pane closed, status and owner kept"; else bad "P8 park" "rc=$RC out=$OUT err=$ERR state=$(tsv $UW 7) log=$(cat "$HERDR_STUB_LOG")"; fi
+[ "$(grep -nE '^(agent list|pane close)' "$HERDR_STUB_LOG" | tail -1 | cut -d: -f2-)" = "agent list" ] && ok "P8 herdr is asked after the close whether the name is gone" || bad "P8 check" "$(cat "$HERDR_STUB_LOG")"
+HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$(agents done $UW) dw --park rev-w
+[ $RC -eq 0 ] && [ "$(tsv $UR 7)" = parked ] && sh "$PLUGIN/scripts/board" get rev-w | grep -q "^\[PARKED-SESSION: uuid=$UR name=rev-w " && ok "P8 the reviewer of the same tree is parked with its own session" || bad "P8 reviewer" "rc=$RC err=$ERR"
+HERDR_STUB_AGENTS=$(agents idle $UR) dw --park lane-w --session "$UW"
+[ $RC -eq 0 ] && wtodo | grep '^\[PARKED-SESSION' | tail -1 | grep -q "uuid=$UW " && ok "P9 --session names one of the two: parked with that one" || bad "P9 session" "rc=$RC err=$ERR"
+HERDR_STUB_CLOSE_FAIL=1 HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'pane close w1:p5 failed.*NOT parked' && [ "$(tsv $UW 7)" = park-failed ] && wtodo | grep -q 'PARK-FAILED: w1:p5' && ok "P10 a pane that does not close: exit 1, said, state park-failed" || bad "P10 close fail" "rc=$RC err=$ERR state=$(tsv $UW 7)"
+HERDR_STUB_LIST_LIVE= HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+[ $RC -eq 1 ] && printf '%s' "$ERR" | grep -q 'does not say that lane-w is gone' && [ "$(tsv $UW 7)" = park-failed ] && ok "P10 herdr keeps the name after the close: exit 1, said, state park-failed" || bad "P10 name stays" "rc=$RC err=$ERR state=$(tsv $UW 7)"
+echo "--- --resume (marketplace#20 C) -----------------------------------------"
+export HERDR_STUB_CWD="$RLANE" HERDR_STUB_LIST_LIVE=1 HERDR_STUB_PANES="{\"result\":{\"panes\":[$W5,$W6]}}"
+TR="$HOME/.claude/projects/-lane"; mkdir -p "$TR"
+# transcript UUID TODO [LEAD]: what the session's first prompt was.
+transcript() { printf '{"type":"user","message":{"content":"%s %s. Read the brief"}}\n{"message":{"model":"claude-opus-5-6"},"effort":"high"}\n{"message":{"model":"claude-haiku-5-5"},"effort":"low"}\n{"text":"you own todo other-lane"}\n' "${3:-you own todo}" "$2" >"$TR/$1.jsonl"; }
+start1() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
+# not_back LABEL TEXT: refused as above, and the message names the other way.
+not_back() { refused "$1" "$2"; printf '%s' "$ERR" | grep -q -- '--replacer .*--todo ' || bad "$1: the way out" "err=$ERR"; }
+# not_live LABEL TEXT: refused because somebody is live: the way out is that agent, no --replacer.
+not_live() { refused "$1" "$2"; printf '%s' "$ERR" | grep -q 'park or reap that agent first$' && ! printf '%s' "$ERR" | grep -q -- '--replacer' || bad "$1: the way out" "err=$ERR"; }
+transcript $UW lane-w; bd set-status lane-w in_progress
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w; BEFORE=$(now_is)
+HERDR_STUB_AGENTS=$(agents idle $UX) dw --resume lane-w; not_live "R1 the name is live: refused" "lane-w is live in pane w1:p5"
+HERDR_STUB_AGENTS="{\"result\":{\"agents\":[{\"name\":\"zz\",\"pane_id\":\"w1:p7\",\"agent_session\":{\"value\":\"$UW\"}}]}}" dw --resume lane-w; not_live "R1 the session is live under another name: refused" "$UW is live in pane w1:p7"
+HERDR_STUB_AGENTS_FAIL=1 dw --resume lane-w; not_back "R1 agent list fails: refused" "could not be read"
+dw --resume lane-w --model opus; not_back "R1 a model of its own: refused" "drop those flags"
+dw --resume no-such; not_back "R1 no such todo: refused" "no such todo"
+dw --resume lane-n; not_back "R1 a todo without a session: refused" "name no session"
+mv "$TR/$UW.jsonl" "$TMP/tr"; dw --resume lane-w; not_back "R2 no transcript: refused" "has no transcript"
+transcript $UW lane-x; dw --resume lane-w; not_back "R2 the transcript's first pointer names another todo: refused" "belongs to todo lane-x"
+transcript $UW lane-x "you are the REPLACER for todo"; dw --resume lane-w; not_back "R2 a replacer's pointer for another todo: refused" "belongs to todo lane-x"
+mv "$TMP/tr" "$TR/$UW.jsonl"
+mv "$RLANE" "$RLANE.gone"; dw --resume lane-w; mv "$RLANE.gone" "$RLANE"; not_back "R2 the lane tree is missing: refused" "is missing"
+for st in verified complete; do
+  bd set-status lane-w $st; BEFORE=$(now_is); dw --resume lane-w; not_back "R2 a $st todo: refused" "is $st"
+done
+bd set-status lane-w in_progress
+# The good case. lane-w has a line in sessions.tsv from --park only, so no args:
+# the last model and effort come from the transcript.
+dw --resume lane-w; S=$(start1)
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and your relay_inbox(agent="lane-w"), and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
+if grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE --env HERDR_ORG_ROOT=$HERDR_ORG_ROOT --env PATH=.* --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1" && grep -q '^pane rename w1:p9 lane-w: lane-w$' "$HERDR_STUB_LOG" && wtodo | grep -q '^\[RESUMED: w1:p9\]' && [ "$(tsv $UW 7) $(tsv $UW 5)" = "live w1:p9" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.session == $u and .pane_id == "w1:p9"' >/dev/null; then ok "R3 same tree, env and label, [RESUMED: w1:p9] filed, state live in the new pane"; else bad "R3 bookkeeping" "out=$OUT row=$(awk -v u=$UW '$3 == u' "$SESS") log=$(cat "$HERDR_STUB_LOG")"; fi
+dw --resume lane-w --prompt "the review is in"
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW the review is in$" && ok "R3 --prompt replaces the default prompt" || bad "R3 prompt" "rc=$RC err=$ERR start=$(start1)"
+# R4: a start that fails leaves the session resumable; a failed newer start is no session.
+bd comment lane-w "session: $UX name=lane-w cwd=$RLANE"; printf 'lane-w\tlane-w\t%s\t%s\tw1:p9\t-\tfailed\t\n' "$UX" "$RLANE" >>"$SESS"
+HERDR_STUB_AGENTS=$(agents idle $UW) dw --park lane-w
+HERDR_STUB_START=bad dw --resume lane-w
+[ $RC -eq 1 ] && [ "$(tsv $UW 7)" = parked ] && ok "R4 the resume does not start: state parked again" || bad "R4 failed resume" "rc=$RC state=$(tsv $UW 7) err=$ERR"
+dw --resume lane-w
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW " && ok "R4 the next --resume works, and an id whose start failed is passed over" || bad "R4 again" "rc=$RC err=$ERR start=$(start1)"
+# R5: agents started here, whole circle, one tree, the reviewer the newest: each
+# --resume brings back its own (binary-skyline i1482, i1501). Above-default tiers
+# need no second reason.
+bd create lane-v --title "v" --body-file "$TMP/brief.md"; bd create rev-v --title "rv" --body-file "$TMP/brief.md"
+dw --name lane-v --todo lane-v --cwd "$RLANE" --no-gauge --upgrade-reason "hard" -- --permission-mode acceptEdits --model opus --effort xhigh --advisor opus; V=$(started)
+dw --name rev-v --todo rev-v --cwd "$RLANE" --no-gauge --keep-tier "small" -- --permission-mode bypassPermissions --model sonnet; R=$(started)
+transcript "$V" lane-v; transcript "$R" rev-v
+export HERDR_STUB_PANES='{"result":{"panes":[{"pane_id":"w1:p5","label":"lane-v: lane-v"},{"pane_id":"w1:p6","label":"rev-v: rev-v"}]}}'
+AGV="{\"result\":{\"agents\":[{\"name\":\"lane-v\",\"pane_id\":\"w1:p5\",\"agent_status\":\"done\",\"agent_session\":{\"value\":\"$V\"}},{\"name\":\"rev-v\",\"pane_id\":\"w1:p6\",\"agent_status\":\"idle\",\"agent_session\":{\"value\":\"$R\"}}]}}"
+HERDR_STUB_AGENTS=$AGV dw --park lane-v; r1=$RC
+HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$AGV dw --park rev-v; r2=$RC
+nm=$(sh "$PLUGIN/scripts/board" get lane-v | grep -c 'MODEL: ')
+dw --resume lane-v; r3=$RC; s3=$(start1); sp3=$(grep '^pane split' "$HERDR_STUB_LOG")
+dw --resume rev-v; r4=$RC; s4=$(start1)
+if [ "$r1$r2$r3$r4" = 0000 ] && [ "$V" != "$R" ] && printf '%s' "$s3" | grep -q "^agent start lane-v .* --permission-mode acceptEdits --model opus --effort xhigh --advisor opus --resume $V " && printf '%s' "$s4" | grep -q "^agent start rev-v .* --model sonnet --effort high --resume $R "; then ok "R5 worker and reviewer in one tree, parked and resumed: each comes back as itself, with its own args"; else bad "R5 the incident" "rcs=$r1$r2$r3$r4 V=$V R=$R s3=$s3 s4=$s4 err=$ERR"; fi
+[ "$(sh "$PLUGIN/scripts/board" get lane-v | grep -c 'MODEL: ')" = "$nm" ] && ! printf '%s' "$sp3" | grep -q DISABLE_ADVISOR && ok "R5 no second [MODEL] filing, the advisor of the lane stays on" || bad "R5 tier" "split=$sp3"
+# R6: park, resume and park again hold on to one id; a replacer's session is newer than a parked one.
+HERDR_STUB_AGENTS=$AGV dw --park lane-v; r1=$RC; dw --resume lane-v; r2=$RC
+[ "$r1$r2" = 00 ] && [ "$(awk -F'\t' '$1 == "lane-v"' "$SESS" | wc -l | tr -d ' ')" = 1 ] && start1 | grep -q -- "--resume $V " && ok "R6 a second park and resume: same id, still one line in sessions.tsv" || bad "R6 twice" "r=$r1$r2 err=$ERR"
+HERDR_STUB_AGENTS=$AGV dw --park lane-v
+dw --name lane-v --todo lane-v --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; N=$(started)
+transcript "$N" lane-v "you are the REPLACER for todo"
+dw --resume lane-v
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $N " && ok "R6 the replacer that came after the park is the one that comes back" || bad "R6 replacer" "rc=$RC N=$N err=$ERR start=$(start1)"
+echo "--- one candidate or none (marketplace#20, bounce 1) ---------------------"
+# T is the todo that now_is reads. pn PANE LABEL, ag NAME(as JSON) PANE STATUS UUID, lst panes|agents ITEM...
+now_is() { sh "$PLUGIN/scripts/board" get "$T"; cat "$SESS"; }
+pn() { printf '{"pane_id":"%s","label":"%s"}' "$1" "$2"; }
+ag() { printf '{"name":%s,"pane_id":"%s","agent_status":"%s","agent_session":{"value":"%s"}}' "$1" "$2" "$3" "$4"; }
+lst() { (IFS=,; printf '{"result":{"%s":[%s]}}' "$1" "${*:2}"); }
+# lane NAME: a fresh todo NAME with its agent, started here. The id lands in I, its pane and list entry in PL and AL.
+lane() {
+  T=$1; bd create "$T" --title t --body-file "$TMP/brief.md"
+  dw --name "$T" --todo "$T" --cwd "$RLANE" --no-gauge -- --permission-mode bypassPermissions
+  I=$(started); transcript "$I" "$T"
+  PL=$(lst panes "$(pn w1:p5 "$T: $T")"); AL=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$I")")
+  export HERDR_STUB_PANES=$PL
+}
+# Q1: a worker and a reviewer on ONE todo, both orders.
+for T in two-a two-b; do
+  bd create "$T" --title t --body-file "$TMP/brief.md"
+  who="$T rev-$T"; [ "$T" = two-a ] || who="rev-$T $T"
+  for n in $who; do
+    dw --name "$n" --todo "$T" --cwd "$RLANE" --no-gauge -- --permission-mode bypassPermissions
+    I=$(started); transcript "$I" "$T"
+    if [ "$n" = "$T" ]; then IW=$I; else IR=$I; fi
+  done
+  bd set-owner "$T" "$T"; m0=$(meta "$T")
+  HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")" "$(pn w1:p6 "rev-$T: $T")")
+  BOTH=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$IW")" "$(ag "\"rev-$T\"" w1:p6 idle "$IR")")
+  BEFORE=$(now_is)
+  HERDR_STUB_AGENTS=$BOTH dw --resume "$T"; not_back "Q1 $who on one todo, both live: refused" "more than one agent"
+  HERDR_STUB_AGENTS=$BOTH dw --park "$T"; r1=$RC
+  HERDR_STUB_AGENT_PANE=w1:p6 HERDR_STUB_AGENTS=$BOTH dw --park "rev-$T"; r2=$RC
+  [ "$r1$r2 $(tsv "$IW" 7) $(tsv "$IR" 7)" = "00 parked parked" ] && ok "Q1 $who: each is parked with its own last session: line" || bad "Q1 park $who" "rc=$r1$r2 err=$ERR"
+  BEFORE=$(now_is)
+  dw --resume "$T"; not_back "Q1 $who, both parked: refused, the worker listed" "$T ($IW, parked)"
+  printf '%s' "$ERR" | grep -qF "rev-$T ($IR, parked)" && ok "Q1 $who: the reviewer listed too" || bad "Q1 list $who" "err=$ERR"
+  dw --resume "$T" --name nobody; not_back "Q1 $who, --name of nobody on the todo: refused" "no session of nobody"
+  dw --resume "$T" --name "$T"
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start $T .* --resume $IW " && [ "$(meta "$T")" = "$m0" ] && ok "Q1 $who: --name brings back the worker" || bad "Q1 worker $who" "rc=$RC err=$ERR start=$(start1) meta=$(meta "$T")"
+  dw --resume "$T" --name "rev-$T"
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start rev-$T .* --resume $IR " && [ "$(meta "$T")" = "$m0" ] && ok "Q1 $who: --name brings back the reviewer, the owner of the todo stays" || bad "Q1 reviewer $who" "rc=$RC err=$ERR start=$(start1) meta=$(meta "$T")"
+done
+# Q2: somebody else on the todo, named or not.
+lane lane-t; HERDR_STUB_AGENTS=$AL dw --park lane-t; BEFORE=$(now_is)
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t2: lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"lane-t2"' w1:p5 working "$UX")") dw --resume lane-t; not_live "Q2 another name on the same todo: refused" "pane w1:p5 (lane-t2: lane-t)"
+HERDR_STUB_AGENTS=$(lst agents "$(ag null w1:p5 working "")") dw --resume lane-t; not_live "Q2 the lane's own pane, its agent without a name: refused" "pane w1:p5 (lane-t: lane-t)"
+HERDR_STUB_PANES='not json' dw --resume lane-t; not_back "Q2 pane list is no JSON: refused" "pane list could not be read"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "lane-t: lane-t")" "$(pn w1:p6 "zz: my-lane-t")") HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p6 working "$UX")") dw --resume lane-t
+[ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q2 an empty pane of the lane and an agent on another todo: resumed" || bad "Q2 control" "rc=$RC err=$ERR"
+# Q3: a later note that cannot be read. IB is the session it is about.
+for how in empty middle; do
+  if [ $how = empty ]; then IB=dddddddd-4444-4444-8444-444444444444; else IB=eeeeeeee-5555-4555-8555-555555555555; fi
+  lane "note-$how"; HERDR_STUB_AGENTS=$AL dw --park "$T"
+  if [ $how = empty ]; then note="session:  name=$T (replacer, bounce 1)"; else note="[ORCH] received. [PARKED-SESSION: uuid=$IB cwd=$RLANE] pane closed"; fi
+  bd comment "$T" "$note"; BEFORE=$(now_is)
+  dw --resume "$T"; not_back "Q3 $how: refused, the line quoted" "cannot be read: '$note'"
+  transcript $IB lane-x; dw --resume "$T" --session $IB; not_back "Q3 $how: --session of another todo: refused" "belongs to todo lane-x"
+  transcript $IB "$T"; dw --resume "$T" --session $IB
+  [ $RC -eq 0 ] && start1 | grep -q "^agent start $T .* --resume $IB " && ok "Q3 $how: --session $IB brings that one back" || bad "Q3 $how --session" "rc=$RC err=$ERR start=$(start1)"
+  bd comment "$T" "session: $I name=$T cwd=$RLANE"; dw --resume "$T"
+  [ $RC -eq 0 ] && start1 | grep -q -- "--resume $I " && ok "Q3 $how: a readable line after it counts again" || bad "Q3 $how later" "rc=$RC err=$ERR"
+done
+IB=ffffffff-6666-4666-8666-666666666666; UZ=99999999-7777-4777-8777-777777777777
+T=note-only; bd create $T --title t --body-file "$TMP/brief.md"; bd set-status $T in_progress; transcript $IB $T
+bd comment $T "[PARKED-SESSION: uuid=$IB cwd=$RLANE] by hand"; BEFORE=$(now_is)
+dw --resume $T; not_back "Q3 only a note without a name: refused as unreadable" "cannot be read"
+printf '%s' "$ERR" | grep -q 'name no session' && bad "Q3 only: wording" "err=$ERR" || ok "Q3 only a note without a name: not called a todo without a session"
+dw --resume $T --session nonsense; not_back "Q3 --session that is no uuid: refused" "is no uuid"
+dw --resume $T --session $IB; not_back "Q3 --session, and nothing gives the name: refused" "add --name"
+printf '{"text":"hello"}\n' >"$TR/$UZ.jsonl"; dw --resume $T --session $UZ --name lane-u; not_back "Q3 --session that neither the todo nor a pointer ties to it: refused" "nothing ties session $UZ"
+dw --resume $T --session $IB --name lane-u
+[ $RC -eq 0 ] && start1 | grep -q "^agent start lane-u .* --resume $IB " && ok "Q3 --session with --name: back" || bad "Q3 --session --name" "rc=$RC err=$ERR start=$(start1)"
+# Q5: the agent goes to work between the check and the close.
+lane lane-k
+for late in "$(lst agents "$(ag '"lane-k"' w1:p5 working "$I")")" 'not json'; do
+  HERDR_STUB_AGENTS=$AL HERDR_STUB_AGENTS_LATE=$late dw --park lane-k
+  [ $RC -eq 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = live ] && sh "$PLUGIN/scripts/board" get lane-k | tail -3 | grep -q 'PARK-FAILED: w1:p5.*nothing was closed' && ok "Q5 no longer known to be idle right before the close (${late%% *}): not closed, said, state live" || bad "Q5 late" "rc=$RC err=$ERR state=$(tsv "$I" 7) log=$(cat "$HERDR_STUB_LOG")"
+done
+# Q6: an agent that waits for a relay message is not idle, whatever herdr says.
+mkdir -p "$TMP/curlbin"
+printf '#!/bin/sh\necho "$*" >>"$CURL_LOG"\n[ -n "${CURL_OUT:-}" ] || exit 7\necho "$CURL_OUT"\n' >"$TMP/curlbin/curl"; chmod +x "$TMP/curlbin/curl"
+export CURL_LOG="$TMP/curl.log"
+rpark() { : >"$CURL_LOG"; PATH="$TMP/curlbin:$PATH" ORG_RELAY_PORT=7999 CURL_OUT=$1 HERDR_STUB_AGENTS=$AL dw --park lane-k; }
+BEFORE=$(now_is)
+rpark '{"awaiting":["orch-x","lane-k"]}'; refused "Q6 the relay has it under awaiting: not parked" "relay_await"
+grep -q -- '-m 2 http://127.0.0.1:7999/status' "$CURL_LOG" && ok "Q6 asked at ORG_RELAY_PORT, 2 s at most" || bad "Q6 call" "$(cat "$CURL_LOG")"
+rpark '{"awaiting":["orch-x","lane-k2"]}'
+[ $RC -eq 0 ] && ! printf '%s' "$ERR" | grep -q relay && ok "Q6 others wait, it does not: parked" || bad "Q6 others" "rc=$RC err=$ERR"
+for out in "" "not json"; do
+  rpark "$out"
+  [ $RC -eq 0 ] && [ "$(printf '%s\n' "$ERR" | grep -c 'relay')" = 1 ] && ok "Q6 no answer from the relay ('$out'): parked, one line on stderr" || bad "Q6 no answer '$out'" "rc=$RC err=$ERR"
+done
+dw --resume lane-k
+[ $RC -eq 0 ] && start1 | grep -q 'relay_inbox(agent="lane-k")' && ok "Q6 the default prompt of --resume names relay_inbox" || bad "Q6 prompt" "rc=$RC start=$(start1)"
+# Q9: three rules that had no test.
+HERDR_STUB_START=filedcheck ds -- --permission-mode bypassPermissions
+[ $RC -eq 0 ] && [ "$(cat "$HERDR_STUB_LOG.filed")" = "1 1" ] && ok "Q9 the id is on the todo and in sessions.tsv when the start begins" || bad "Q9 before" "rc=$RC filed=$(cat "$HERDR_STUB_LOG.filed")"
+lane lane-j; BEFORE=$(now_is)
+HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p5 idle "$I")") dw --park lane-j; refused "Q9 the list has another name in that pane: not parked" "has no lane-j in pane w1:p5"
+UE=88888888-8888-4888-8888-888888888888   # not UX: that one is failed in sessions.tsv
+T=lane-i; printf 'File it like this:\nsession: %s name=lane-i cwd=%s\n' $UE "$RLANE" >"$TMP/example.md"
+bd create $T --title t --body-file "$TMP/example.md"; bd set-status $T in_progress; bd comment $T "a comment"; transcript $UE $T; BEFORE=$(now_is)
+dw --resume $T; not_back "Q9 an example in the brief is no session of the todo (--resume)" "name no session"
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")") HERDR_STUB_AGENTS=$(lst agents "$(ag "\"$T\"" w1:p5 idle $UE)") dw --park $T; refused "Q9 an example in the brief is no session of the todo (--park)" "says 'none'"
+# Q10: ids in another case, and two --resume at once.
+lane lane-q10; bd comment lane-q10 "session: $(printf '%s' "$I" | tr a-f A-F) name=lane-q10 cwd=$RLANE"
+HERDR_STUB_AGENTS=$AL dw --park lane-q10
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && ok "Q10 an upper-case id on the todo is the lower-case one of herdr" || bad "Q10 case" "rc=$RC err=$ERR"
+HERDR_STUB_AGENTS=$(lst agents "$(ag '"zz"' w1:p7 idle "$I")") dw --resume lane-q10
+[ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'is live in pane w1:p7' && ok "Q10 the same id in lower case is live under another name: not resumed" || bad "Q10 live case" "rc=$RC err=$ERR"
+lane lane-o; HERDR_STUB_AGENTS=$AL dw --park lane-o
+dw --resume lane-o; w0=$RC
+HERDR_STUB_START=taken sh "$DW" --resume lane-o >/dev/null 2>&1; l0=$?
+[ "$w0$l0 $(tsv "$I" 7) $(tsv "$I" 5)" = "01 live w1:p9" ] && ok "Q10 a second --resume that loses the name: sessions.tsv keeps the pane of the first" || bad "Q10 loser after" "rc=$w0$l0 row=$(tsv "$I" 7) $(tsv "$I" 5)"
+HERDR_STUB_AGENTS=$AL dw --park lane-o; : >"$HERDR_STUB_LOG"; rm -f "$HERDR_STUB_LOG.agents" "$HERDR_STUB_LOG.release"
+HERDR_STUB_START=holdok sh "$DW" --resume lane-o >/dev/null 2>&1 & p=$!
+i=0; until grep -q '^agent start' "$HERDR_STUB_LOG" || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+HERDR_STUB_START=taken sh "$DW" --resume lane-o >/dev/null 2>&1; l0=$?
+: >"$HERDR_STUB_LOG.release"; wait $p; w0=$?
+[ "$w0$l0 $(tsv "$I" 7) $(tsv "$I" 5)" = "01 live w1:p9" ] && ok "Q10 the same while the first one still starts" || bad "Q10 loser during" "rc=$w0$l0 row=$(tsv "$I" 7) $(tsv "$I" 5) log=$(cat "$HERDR_STUB_LOG")"
+echo "--- bounce 2 (marketplace#20) --------------------------------------------"
+# todo NAME: a fresh in_progress todo, now T. said ID NAME: its session: line, transcript.
+# nohow ID: a transcript without a pointer. row SLUG ID STATE: a sessions.tsv line.
+todo() { T=$1; bd create "$T" --title t --body-file "$TMP/brief.md"; bd set-status "$T" in_progress; }
+said() { bd comment "$T" "session: $1 name=$2 cwd=$RLANE"; transcript "$1" "$T"; }
+nohow() { printf '{"text":"hello"}\n' >"$TR/$1.jsonl"; }
+row() { printf '%s\t%s\t%s\t%s\tw1:p5\t-\t%s\t\n' "$1" "$1" "$2" "$RLANE" "$3" >>"$SESS"; }
+back() { [ $RC -eq 0 ] && start1 | grep -q "^agent start $2 .* --resume $3 " && ok "$1" || bad "$1" "rc=$RC err=$ERR start=$(start1)"; }
+n=0
+uid() { n=$((n + 1)); U=$(printf 'abcdef%02d-0000-4000-8000-000000000000' $n); }
+# B1: the one agent the readable notes name is not called like the todo.
+for how in noname nonote failed session; do
+  todo "one-$how"; uid; IW=$U; uid; IR=$U; transcript $IW $T
+  case $how in
+    noname|session) bd comment $T "[PARKED-SESSION: uuid=$IW cwd=$RLANE] by hand" ;;
+    failed) said $IW $T; row $T $IW failed ;;
+  esac
+  said $IR rev-$T; BEFORE=$(now_is)
+  if [ $how = session ]; then dw --resume $T --session $IW; else dw --resume $T; fi
+  not_back "B1 $how: only the reviewer has a readable note: refused, named" "name is rev-$T"
+  printf '%s' "$ERR" | grep -qF -- "--name rev-$T" && ok "B1 $how: asks for --name" || bad "B1 $how --name" "err=$ERR"
+  dw --resume $T --name rev-$T; back "B1 $how: --name brings the reviewer back" rev-$T $IR
+done
+# B4: sessions.tsv knows the id as one of another todo; - is no todo.
+uid; IO=$U; nohow $IO; row lane-other $IO live
+todo mention; bd comment $T "lane-other runs as $IO, do not touch it"; BEFORE=$(now_is)
+dw --resume $T --session $IO; not_back "B4 --session of another todo's line in sessions.tsv: refused" "is of todo lane-other"
+uid; IO=$U; printf '{"type":"user","cwd":"%s","message":{"content":"hello"}}\n' "$RLANE" >"$TR/$IO.jsonl"; printf -- '-\tnotodo\t%s\t%s\tw1:p5\t-\tlive\t\n' $IO "$RLANE" >>"$SESS"
+todo notodo; bd comment $T "started by hand as $IO"
+dw --resume $T --session $IO --name notodo; back "B4 a line without a todo is no other todo" notodo $IO
+# B6: five rules that held and had no test.
+todo ownerless; uid; said $U rev-ownerless; m0=$(meta $T)
+dw --resume $T --name rev-ownerless; back "B6 a reviewer comes back to a todo without an owner" rev-ownerless $U
+[ "$(meta $T)" = "$m0" ] && ok "B6 and does not become its owner" || bad "B6 owner" "before=$m0 after=$(meta $T)"
+todo nocwd; uid; bd comment $T "session: $U name=nocwd"
+printf '{"type":"user","cwd":"%s","message":{"content":"you own todo nocwd. Read the brief"}}\n' "$RLANE" >"$TR/$U.jsonl"
+dw --resume $T; back "B6 a note without a cwd: resumed" nocwd $U
+grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE " && ok "B6 in the cwd of the transcript" || bad "B6 cwd" "log=$(cat "$HERDR_STUB_LOG")"
+todo pair; uid; said $U pair; BEFORE=$(now_is)
+dw --resume $T --session $U --name rev-pair; not_back "B6 --session of one agent with --name of another: refused" "is of pair, not of rev-pair"
+todo upper; uid; IG=$U; said $IG upper; uid; IF=$U; up=$(printf '%s' $IF | tr a-f A-F)
+bd comment $T "session: $up name=upper cwd=$RLANE"; transcript $IF $T; row upper $IF failed
+dw --resume $T; back "B6 a failed id written in upper case on the todo is passed over" upper $IG
+todo mix; uid; said $U mix; bd comment $T "session:  name=mix (replacer)"; uid; said $U rev-mix; BEFORE=$(now_is)
+dw --resume $T --name mix; not_back "B6 an unreadable line, then another agent's: still refused" "cannot be read"
+# B7: --session is a way out, and the refusal says so.
+todo nofile; uid; bd comment $T "session: $U name=nofile cwd=$RLANE"; BEFORE=$(now_is)
+dw --resume $T; not_back "B7 no transcript: refused" "--session UUID"
+todo bare; bd comment $T "a comment"; BEFORE=$(now_is)
+dw --resume $T; not_back "B7 no session in the comments: refused" "--session UUID"
+dw --resume $T --name bare; not_back "B7 the same with --name" "--session UUID"
+todo others; uid; said $U rev-others; BEFORE=$(now_is)
+dw --resume $T --name others; not_back "B7 sessions of others only: refused" "--session UUID"
+unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

@@ -1006,6 +1006,90 @@ for how in service step; do
     bad "$what" "polled=$c tickets=$tickets early=$early rc=$(cat "$Q/rc") ran=$(ran) left=$(left) err=$(cat "$Q/job.err")"
   fi
 done
+
+# 54. ps leaves out a process of the job that is alive (seen from its second
+#     answer on): no verdict, the waiter stays.
+mkdir -p "$TMP/skipps"
+cat >"$TMP/skipps/ps" <<EOF
+#!/bin/sh
+case "\$*" in *ppid=*) echo asked >>"\$Q/asked.log"; [ "\$(grep -c . "\$Q/asked.log")" = 1 ] || { $(command -v ps) "\$@" | awk -v s="\$(cat "\$Q/step.pid")" '\$1 != s'; exit 0; } ;; esac
+exec $(command -v ps) "\$@"
+EOF
+chmod +x "$TMP/skipps/ps"
+holder; scene skipped "$LIVE"
+job script "$TMP/skipps:$ABLE" "$J/Runner.Worker"; P1=$CPID
+within 25 passes "$P1" 3; c=$?
+early=$(ran)
+free; within 25 finished
+endjob
+if [ "$c" = 0 ] && [ -z "$early" ] && [ "$(cat "$Q/rc")" = 0 ] && [ "$(ran)" = "job " ] && [ -z "$(left)" ]; then
+  ok "ps leaves out a live process of the job: the waiter stays and runs"
+else
+  bad "missing row" "polled=$c early=$early rc=$(cat "$Q/rc") ran=$(ran) left=$(left) err=$(cat "$Q/job.err")"
+fi
+
+# 55, 56. The parent is watched all the same when another process on the box has a
+#     name that is not UTF-8 (the awk of macOS stops there in a UTF-8 locale), and
+#     when the awk that looks for Runner.Worker prints nothing.
+mkdir -p "$TMP/rawps" "$TMP/noawk"
+printf '#!/bin/sh\n%s "$@"\ncase "$*" in *ppid=*) printf "99999999 1 \\377\\376\\n" ;; esac\n' "$(command -v ps)" >"$TMP/rawps/ps"
+printf '#!/bin/sh\ncase "$*" in *own=*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v awk)" >"$TMP/noawk/awk"
+chmod +x "$TMP/rawps/ps" "$TMP/noawk/awk"
+for how in rawps noawk; do
+  holder; scene "$how" "$LIVE"
+  LC_ALL=en_US.UTF-8 GITHUB_ACTIONS=true step gone "$TMP/$how:$ABLE" sh -c "$NOTE"; P1=$CPID
+  within 10 passes "$P1" 1
+  drop
+  within 15 gone "$P1"; c=$?
+  kill "$P1" 2>/dev/null; free
+  if [ "$c" = 0 ] && [ -z "$(ran)" ] && [ "$(grep -c 'GitHub job' "$Q/gone.err")" = 1 ]; then
+    ok "$how: a waiter whose job is gone still leaves"
+  else
+    bad "$how" "left_in_time=$c ran=$(ran) err=$(cat "$Q/gone.err")"
+  fi
+done
+
+echo "--- an old lock whose holder is alive (PR 55 review) ---------------------"
+# 57-61. The lock is a day old, far past BUILD_SLOT_STALE. What ps says about the
+#     age of the holder decides: as old as the lock, or no answer, and it keeps
+#     the lock; clearly younger, and the pid was used again: cleared.
+mkdir -p "$TMP/etime"
+printf '#!/bin/sh\ncase "$*" in *etime=*) cat "$Q/etime"; [ -s "$Q/etime" ]; exit ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$TMP/etime/ps"
+chmod +x "$TMP/etime/ps"
+for how in "1-02:03:04 kept" "23:59:30 kept" "none kept" "05:00 cleared" "20:10:00 cleared"; do
+  set -- $how
+  holder; scene "old-$1" "$LIVE"
+  [ "$1" = none ] && : >"$Q/etime" || echo "  $1" >"$Q/etime"
+  perl -e '$t = time - 86400; utime $t, $t, @ARGV' "$Q/lock"
+  call x "$TMP/etime:$ABLE"; P1=$CPID
+  if [ "$2" = kept ]; then sleep 7; else within 20 gone "$P1"; fi
+  moves=$(grep -c . "$Q/okmv.log"); early=$(ran)
+  free; wait "$P1"; r1=$?
+  want="0 "; [ "$2" = kept ] || want="1 x "
+  if [ "$moves $early" = "$want" ] && [ "$r1" = 0 ] && [ "$(ran)" = "x " ] && [ -z "$(left)" ]; then
+    ok "a lock of a day, live holder, etime $1: $2"
+  else
+    bad "old lock, etime $1" "want=$2 moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
+  fi
+done
+# 62, 63. The waiter names the pid and age of the holder, its program and first
+#     argument without directories, and nothing after them; it says so again only
+#     while the lock is older than BUILD_SLOT_STALE (every 4 s here, not 600).
+for how in "old 1440" "young 0"; do
+  set -- $how
+  holder; scene "say-$1" "$LIVE"
+  echo "  1-02:03:04 /home/nobody/bin/sleep /home/nobody/tree/job.sh --root=/home/nobody" >"$Q/etime"
+  [ "$1" = young ] || perl -e '$t = time - 86400; utime $t, $t, @ARGV' "$Q/lock"
+  BUILD_SLOT_TEST_REPEAT=4 call x "$TMP/etime:$ABLE"; P1=$CPID
+  sleep 12
+  n=$(grep -c "waiting for $Q/lock, $2 min old (held by pid $LIVE, running for 1-02:03:04: sleep job.sh)$" "$Q/x.err")
+  free; wait "$P1"; r1=$?
+  if [ "$r1" = 0 ] && { [ "$1$n" = young1 ] || { [ "$1" = old ] && [ "$n" -ge 2 ]; }; }; then
+    ok "the waiting line names the holder, lock $1: said $n time(s)"
+  else
+    bad "waiting line, $1" "n=$n rc=$r1 err=$(cat "$Q/x.err")"
+  fi
+done
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
