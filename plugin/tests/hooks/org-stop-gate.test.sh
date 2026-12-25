@@ -407,5 +407,65 @@ sqlite3 "$db" "UPDATE messages SET consumed_at='2026-10-26T23:00:00Z' WHERE id=(
 run_gate_active >/dev/null; msg 2026-10-26T10:10:00Z gate-peer peer; out=$(run_gate)
 expect_out 1 "(X5m) newest consumed in-continuation, older kept, new message (2 -> 2): blocks" "$out"
 expect_has "RELAY BACKLOG: 2 unconsumed" "(X5m) the re-block names backlog 2" "$out"
+# (N) herdr can lose a lane's name (#60): sessions.tsv has it, by the session id.
+unnamed='{"result":{"agents":[{"pane_id":"p1","name":"orch-test","workspace_id":"w1","agent_status":"working"},{"pane_id":"p2","workspace_id":"w1","agent_status":"working","agent_session":{"value":"u-1"}}]}}'
+mkdir -p "$tmp/org"; printf 'lane-a\tw-a\tu-1\t/x\tp2\t2026-10-26T10:00:00Z\tlive\t--model opus\n' > "$tmp/org/sessions.tsv"
+run_gate_org() { (export HERDR_ORG_ROOT="$tmp/org"; run_gate); }
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$unnamed"
+expect 1 "(N) the lane's agent works without a name, its session is in sessions.tsv: in flight" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch" > "$marker"; agents "$unnamed"
+expect 1 "(N) a line without a key and an unnamed lane at work: in flight" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$(printf '%s' "$unnamed" | sed 's/u-1/u-2/')"
+expect 0 "(N) the unnamed agent has a session of nobody: the lane is done" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$(printf '%s' "$unnamed" | sed 's/u-1/U-1/')"
+expect 1 "(N) herdr has the session id in upper case, sessions.tsv in lower case: in flight" "$(run_gate_org)"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$unnamed"
+cp "$tmp/org/sessions.tsv" "$tmp/org/s"; sed 's/u-1/U-1/' "$tmp/org/s" > "$tmp/org/sessions.tsv"
+expect 1 "(N) the same the other way round: in flight" "$(run_gate_org)"
+mv "$tmp/org/s" "$tmp/org/sessions.tsv"
+reset; echo "2026-10-26T10:00:00Z dispatch lane-a w-a" > "$marker"; agents "$unnamed"; msg 2026-10-26T10:05:00Z lane-a doorbell
+expect 0 "(N) unnamed, and its [DONE] doorbell is there: done" "$(run_gate_org)"
+# (K) org-name-keep.sh: a worker takes its own name back at Stop (#60). KEEP: how the stub
+# behaves. late = the list still has the name, agent get ends the launch and it is gone.
+# hang, wrap, noterm = no answer: a plain herdr, a wrapper script with herdr as its child,
+# a herdr that ignores TERM.
+keephook="$here/../../hooks/org-name-keep.sh"
+cat > "$tmp/bin/herdr-keep" <<EOF
+#!/bin/sh
+echo "\$*" >> "$tmp/keep.log"
+case "\$KEEP" in
+  hang)   exec sleep 20 ;;
+  wrap)   sleep 20; exit 0 ;;
+  noterm) trap '' TERM; exec sleep 20 ;;
+esac
+case "\$1 \$2" in
+  "agent get")
+    jq -c --arg p "\$3" --arg k "\$KEEP" '{result: {agent: (.result.agents[] | select(.pane_id == \$p) | if \$k == "late" then del(.name) else . end)}}' "$tmp/agents.json" ;;
+  "agent list")   cat "$tmp/agents.json" ;;
+  "agent rename") [ "\$KEEP" != pending ] || { echo '{"error":{"code":"agent_launch_pending"}}'; echo refused >&2; exit 1; } ;;
+esac
+EOF
+chmod +x "$tmp/bin/herdr-keep"; mkdir "$tmp/keep.d"
+keep() { # keep <case name> <herdr calls expected, ;-joined> <session id> [KEEP] [TMPDIR]
+  : > "$tmp/keep.log"; t0=$(date +%s)
+  out=$(printf '{"session_id":"%s"}' "$3" | TMPDIR="${5:-$tmp/keep.d}" KEEP="${4:-}" HERDR_ORG_ROOT="$tmp/org" HERDR_PANE_ID=p2 HERDR_BIN_PATH="$tmp/bin/herdr-keep" sh "$keephook" 2>&1); rc=$?
+  took=$(($(date +%s) - t0)); calls=$(tr '\n' ';' < "$tmp/keep.log"); left=$(ls "$tmp/keep.d")
+  if [ "$rc" = 0 ] && [ -z "$out$left" ] && [ "$took" -le 2 ] && [ "$calls" = "$2" ]; then pass=$((pass + 1)); echo "ok   $1"; else fail=$((fail + 1)); echo "FAIL $1 (rc=$rc, $took s, calls: $calls, output: $out, files left: $left)"; fi
+}
+asked="agent get p2;agent list;"
+agents "$unnamed"; keep "(K) unnamed, its session is live in sessions.tsv: renamed" "${asked}agent rename p2 w-a;" u-1
+keep "(K) herdr refuses the rename as pending: no noise" "${asked}agent rename p2 w-a;" u-1 pending
+keep "(K) TMPDIR is not there: /tmp does" "${asked}agent rename p2 w-a;" u-1 "" "$tmp/no-such-dir"
+keep "(K) herdr hangs: back within 2 s" "agent get p2;" u-1 hang
+keep "(K) a wrapper script whose herdr hangs: back within 2 s" "agent get p2;" u-1 wrap
+keep "(K) a herdr that hangs and ignores TERM: back within 2 s" "agent get p2;" u-1 noterm
+keep "(K) a session that sessions.tsv does not have: herdr is not asked" "" u-2
+agents "$(printf '%s' "$unnamed" | sed 's/u-1/u-3/')"; keep "(K) herdr has another session in the pane: nothing" "agent get p2;" u-1
+agents "$(printf '%s' "$unnamed" | sed 's/"pane_id":"p2"/&,"name":"w-a"/')"; keep "(K) it has its name: nothing" "agent get p2;" u-1
+keep "(K) still listed with its name, but the launch is over its deadline: renamed" "${asked}agent rename p2 w-a;" u-1 late
+agents "$(printf '%s' "$unnamed" | sed 's/orch-test/w-a/')"; keep "(K) another live agent has the name: nothing" "$asked" u-1
+sed 's/live/parked/' "$tmp/org/sessions.tsv" > "$tmp/org/s" && mv "$tmp/org/s" "$tmp/org/sessions.tsv"
+agents "$unnamed"; keep "(K) its session is parked, not live: herdr is not asked" "" u-1
+grep -q 'hooks/org-name-keep.sh' "$here/../../hooks/hooks.json" && { pass=$((pass + 1)); echo "ok   (K) hooks.json runs it"; } || { fail=$((fail + 1)); echo "FAIL (K) hooks.json does not run it"; }
 echo "org-stop-gate: $pass passed, $fail failed"
 [ "$fail" = 0 ]
