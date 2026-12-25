@@ -1092,6 +1092,10 @@ for how in "old 1440" "young 0"; do
   fi
 done
 echo "--- --quick: short work goes ahead, for a bounded time -------------------"
+# At most $1 seconds for process $2, then it is killed (137).
+ends() { within "$1" gone "$2" || kill -9 "$2" 2>/dev/null; wait "$2" 2>/dev/null; }
+# A command that is killed after $1 seconds (142).
+limit() { perl -e 'alarm shift; exec @ARGV; exit 127' "$@"; }
 # 64. A quick call goes before a normal one that came earlier, a priority call
 #     before both, and two quick calls keep their own order. The ticket holds the
 #     word quick, and both waiting lines say that the call is quick.
@@ -1101,7 +1105,7 @@ call q1 "$ABLE" --quick; P2=$CPID; word=$(cat "$Q/lock.queue"/*."$P2" 2>/dev/nul
 call q2 "$ABLE" --quick; P3=$CPID
 call p1 "$ABLE" --priority release-1; P4=$CPID
 sleep 4   # q1 was first until p1 came, q2 never was
-free; wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?; wait "$P4"; r4=$?
+free; ends 60 "$P1"; r1=$?; ends 60 "$P2"; r2=$?; ends 60 "$P3"; r3=$?; ends 60 "$P4"; r4=$?
 if [ "$r1$r2$r3$r4" = 0000 ] && [ "$(ran)" = "p1 q1 q2 n1 " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
   ok "priority before quick, quick before an earlier normal call, two quick calls in arrival order"
 else
@@ -1120,7 +1124,7 @@ call old "$ABLE"; P1=$CPID
 sleep 4
 call young "$ABLE"; P2=$CPID
 BUILD_SLOT_QUICK_HEAD=3 call q "$ABLE" --quick; P3=$CPID
-free; wait "$P1" "$P2" "$P3"
+free; ends 60 "$P1"; ends 60 "$P2"; ends 60 "$P3"
 if [ "$(ran)" = "old q young " ] && [ -z "$(left)" ]; then
   ok "a quick call does not pass a normal one that has waited longer than BUILD_SLOT_QUICK_HEAD"
 else
@@ -1138,72 +1142,113 @@ BS="$OLD" call o1 "$ABLE"; P1=$CPID
 call q1 "$ABLE" --quick; P2=$CPID
 BS="$OLD" call o2 "$ABLE"; P3=$CPID
 call n1 "$ABLE"; P4=$CPID
-free; wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?; wait "$P4"; r4=$?
+free; ends 60 "$P1"; r1=$?; ends 60 "$P2"; r2=$?; ends 60 "$P3"; r3=$?; ends 60 "$P4"; r4=$?
 if [ "$r1$r2$r3$r4" = 0000 ] && [ "$(ran)" = "q1 o1 o2 n1 " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
   ok "older copies of build-slot in the queue give a quick call the same place ($what)"
 else
   bad "mixed versions ($what)" "rc=$r1$r2$r3$r4 ran=$(ran) overlap=$(grep -c . "$Q/over.log") left=$(left) err=$(cat "$Q/o1.err")"
 fi
 
-# 67-70. The cap. The watcher sleeps between its looks; this sleep notes its pid
-#     and makes a second last three, so that one left behind is seen.
-mkdir -p "$TMP/slow/my tree"
-printf '#!/bin/sh\necho $$ >>"$Q/sleeps.log"\n[ "$1" != 1 ] || set -- 3\nexec %s "$@"\n' "$(command -v sleep)" >"$TMP/slow/sleep"
-printf '#!/bin/sh\nn=0; until [ -e "$Q/go" ] || [ $n -ge 150 ]; do n=$((n + 1)); /bin/sleep 0.2; done\nexit 7\n' >"$TMP/slow/job.sh"
-chmod +x "$TMP/slow/sleep" "$TMP/slow/job.sh"
-awake() { while read -r p; do gone "$p" || echo "$p"; done <"$Q/sleeps.log"; }
-said() { grep -q 'still runs after' "$Q/q.err"; }
-QLOG="$BUILD_SLOT_MARKERS/skylence-build-quick.log"
+# 67, 68. The cap. Nothing runs beside the command, so a long one is reported when
+#     it ends, and build-slot has given the lock back by then: this date notes
+#     what it sees once the command is done. The directory has a backslash and an
+#     n in its name, which must not become two lines in the log.
+QLOG="$BUILD_SLOT_MARKERS/skylence-build-quick.$(id -u).log"
+QDIR="$TMP/end/"'my\ntree'
+mkdir -p "$QDIR"
+printf '#!/bin/sh\nif [ -e "$Q/done" ]; then [ -e "$Q/lock" ] && echo held || echo free; fi >>"$Q/date.log"\nexec %s "$@"\n' "$(command -v date)" >"$TMP/end/date"
+printf '#!/bin/sh\necho x >"$Q/started"; n=0; until [ -e "$Q/go" ] || [ $n -ge 100 ]; do n=$((n + 1)); sleep 0.2; done\n: >"$Q/done"; exit 7\n' >"$TMP/end/job.sh"
+chmod +x "$TMP/end/date" "$TMP/end/job.sh"
 quick() { # CAP: a quick job.sh with a directory and an argument, in CPID
-  rm -f "$QLOG"; : >"$Q/sleeps.log"
-  ( cd "$TMP/slow/my tree" && Q="$Q" PATH="$TMP/slow:$PATH" BUILD_SLOT_QUICK_CAP="$1" BUILD_SLOT_LOCK="$Q/lock" exec $BS_SH "$BS" --quick "$TMP/slow/job.sh" /home/nobody/part --token=x ) >/dev/null 2>"$Q/q.err" & CPID=$!
+  rm -f "$QLOG"
+  ( cd "$QDIR" && Q="$Q" PATH="$TMP/end:$PATH" BUILD_SLOT_QUICK_CAP="$1" BUILD_SLOT_LOCK="$Q/lock" exec $BS_SH "$BS" --quick "$TMP/end/job.sh" /home/nobody/part --token=x ) >/dev/null 2>"$Q/q.err" & CPID=$!
   PIDS="$PIDS $CPID"
-  within 10 test -s "$Q/sleeps.log"
+  within 10 test -s "$Q/started"
 }
 scene cap; rm -rf "$Q/lock"
-quick 2
-within 15 said; c=$?
-logged=$([ -e "$QLOG" ] && echo early); alive=$(gone "$CPID" || echo yes)
-: >"$Q/go"; wait "$CPID"; r1=$?; up=$(awake)
-if [ "$c$r1" = 07 ] && [ "$alive" = yes ] && [ "$(grep -c . "$Q/q.err")" = 1 ] && ! grep -q 'nobody\|token\|my tree' "$Q/q.err"; then
-  ok "a quick command past the cap: one line on stderr, it is not stopped, its exit code is kept"
+quick 1
+sleep 3
+beside=$(pgrep -P "$CPID" | grep -c .); early=$(cat "$Q/q.err" "$QLOG" 2>/dev/null)
+: >"$Q/go"; ends 20 "$CPID"; r1=$?
+if [ "$r1" = 7 ] && [ "$beside" = 1 ] && [ -z "$early" ] && [ -z "$(left)" ]; then
+  ok "a quick command past the cap runs to its end with nothing beside it, its exit code is kept"
 else
-  bad "cap" "said=$c rc=$r1 alive=$alive err=$(cat "$Q/q.err")"
+  bad "cap" "rc=$r1 children=$beside early=$early left=$(left)"
 fi
-if [ -z "$logged" ] && [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && grep -qE "^20[0-9-]+T[0-9:]+Z [0-9]+s pid $CPID my tree job\.sh part$" "$QLOG"; then
-  ok "and one line in the log when it ends: time, seconds, pid, directory name, program and first argument"
+if [ "$(grep -c . "$Q/q.err")" = 1 ] && grep -qE '^build-slot: this --quick command ran [0-9]+ s, more than 1 s' "$Q/q.err" && ! grep -q 'nobody\|token\|tree' "$Q/q.err" && [ "$(sort -u "$Q/date.log" 2>/dev/null)" = free ]; then
+  ok "then one line on stderr, after the lock is given back"
 else
-  bad "misclassified log" "early=$logged log=$(cat "$QLOG" 2>/dev/null)"
+  bad "cap, said" "err=$(cat "$Q/q.err") lock=$(tr '\n' ' ' <"$Q/date.log")"
 fi
-[ -s "$Q/sleeps.log" ] && [ -z "$up" ] && [ -z "$(left)" ] && ok "its watcher is gone when build-slot is" || bad "watcher after the cap" "awake=$up left=$(left)"
-
+if [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && grep -qE "^20[0-9-]+T[0-9:]+Z [0-9]+s pid $CPID my\\\\ntree job\.sh part$" "$QLOG"; then
+  ok "and one in the log of this user: time, seconds, pid, directory name, program and first argument"
+else
+  bad "misclassified log" "log=$(cat "$QLOG" 2>/dev/null)"
+fi
 scene short; rm -rf "$Q/lock"
 quick 60
-: >"$Q/go"; wait "$CPID"; r1=$?; up=$(awake)
-if [ "$r1" = 7 ] && [ -s "$Q/sleeps.log" ] && [ -z "$up" ] && [ ! -s "$Q/q.err" ] && [ ! -e "$QLOG" ] && [ -z "$(left)" ]; then
-  ok "a quick command below the cap: nothing said, nothing logged, no watcher left"
+: >"$Q/go"; ends 20 "$CPID"; r1=$?
+if [ "$r1" = 7 ] && [ ! -s "$Q/q.err" ] && [ ! -e "$QLOG" ] && [ -z "$(left)" ]; then
+  ok "a quick command below the cap: nothing said, nothing logged"
 else
-  bad "below the cap" "rc=$r1 awake=$up err=$(cat "$Q/q.err") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
+  bad "below the cap" "rc=$r1 err=$(cat "$Q/q.err") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
 fi
 
-# 71. build-slot is killed while the quick command runs: the watcher sees it at
-#     its next look (three seconds here) and ends, and nothing is said after that.
-#     On TERM build-slot waits for the command, as for any other.
-for sig in KILL TERM; do
-  scene "stopped-$sig"; rm -rf "$Q/lock"
-  quick 5
-  kill -$sig "$CPID"
-  [ "$sig" = KILL ] || : >"$Q/go"
-  wait "$CPID" 2>/dev/null
-  if [ "$sig" = KILL ]; then sleep 7; fi
-  up=$(awake); n=$(grep -c . "$Q/sleeps.log"); sleep 4; m=$(grep -c . "$Q/sleeps.log")
-  : >"$Q/go"
-  if [ "$n" -gt 0 ] && [ -z "$up" ] && [ "$n" = "$m" ] && ! said && { [ "$sig" = KILL ] || [ -z "$(left)" ]; }; then
-    ok "build-slot gets $sig: its watcher ends too"
-  else
-    bad "watcher, $sig" "awake=$up sleeps=$n,$m left=$(left) err=$(cat "$Q/q.err")"
-  fi
+# 69. A command that ends at once, 50 times: none hangs, each gives the lock back.
+#     This hung with a second process beside the command (PR 62 review, C1).
+for shell in dash sh; do
+  command -v "$shell" >/dev/null || continue
+  for c in nosuchcmd-x true; do
+    scene "atonce-$shell-$c"; rm -rf "$Q/lock"
+    want=0; [ "$c" = true ] || want=127
+    n=0; why=""
+    while [ $n -lt 50 ] && [ -z "$why" ]; do
+      n=$((n + 1))
+      BUILD_SLOT_LOCK="$Q/lock" limit 10 "$shell" "$BS" --quick "$c" >/dev/null 2>&1; r1=$?
+      [ "$r1" = "$want" ] && [ -z "$(left)" ] || why="run $n: rc=$r1 left=$(left)"
+    done
+    [ -z "$why" ] && ok "$shell, --quick $c: 50 runs end with $want and leave no lock" || bad "$shell, --quick $c" "$why"
+  done
 done
+
+# 70. TERM just after the lock is taken. A date that takes a second while the lock
+#     exists makes room for it, if there is a date between lock and command.
+mkdir -p "$TMP/slowdate"
+printf '#!/bin/sh\n[ ! -e "$Q/lock/pid" ] || sleep 1\nexec %s "$@"\n' "$(command -v date)" >"$TMP/slowdate/date"
+chmod +x "$TMP/slowdate/date"
+scene early; rm -rf "$Q/lock"
+Q="$Q" PATH="$TMP/slowdate:$PATH" BUILD_SLOT_LOCK="$Q/lock" $BS_SH "$BS" --quick sh -c '[ -e "$Q/lock/pid" ] && echo with >>"$Q/ran.log" || echo without >>"$Q/ran.log"; sleep 1' >/dev/null 2>"$Q/q.err" & W=$!
+PIDS="$PIDS $W"
+within 10 test -s "$Q/lock/pid"; sleep 0.3
+kill -TERM "$W" 2>/dev/null; ends 20 "$W"
+if [ "$(ran)" = "with " ] && [ -z "$(left)" ]; then
+  ok "TERM just after the lock is taken: the command does not run without the lock"
+else
+  bad "early TERM" "ran=$(ran) left=$(left) err=$(cat "$Q/q.err")"
+fi
+
+# 71. Something else than a file at the name of the log: /tmp is shared. Nothing
+#     is written through it, nothing hangs, and stderr says so.
+for kind in fifo symlink dangling; do
+  scene "log-$kind"; rm -rf "$Q/lock"; rm -f "$QLOG"; echo keep >"$Q/victim"
+  case $kind in fifo) mkfifo "$QLOG" ;; symlink) ln -s "$Q/victim" "$QLOG" ;; dangling) ln -s "$Q/nothing" "$QLOG" ;; esac
+  BUILD_SLOT_QUICK_CAP=0 BUILD_SLOT_LOCK="$Q/lock" limit 20 $BS_SH "$BS" --quick sh -c 'sleep 2; exit 7' >/dev/null 2>"$Q/q.err"; r1=$?
+  if [ "$r1" = 7 ] && [ "$(cat "$Q/victim")" = keep ] && [ ! -e "$Q/nothing" ] && [ "$(grep -c 'cannot log' "$Q/q.err")" = 1 ] && [ -z "$(left)" ]; then
+    ok "the log is a $kind: not written, said so, exit code kept"
+  else
+    bad "log is a $kind" "rc=$r1 victim=$(cat "$Q/victim") made=$(ls "$Q/nothing" 2>/dev/null) left=$(left) err=$(cat "$Q/q.err")"
+  fi
+  rm -f "$QLOG"
+done
+
+# 72. Nobody reads stderr any more: the exit code is still the command's.
+scene deaf; rm -rf "$Q/lock"
+{ BUILD_SLOT_QUICK_CAP=0 BUILD_SLOT_LOCK="$Q/lock" limit 20 $BS_SH "$BS" --quick sh -c 'sleep 2; exit 7' 2>&1 >/dev/null; echo $? >"$Q/rc"; } | true
+if [ "$(cat "$Q/rc")" = 7 ] && [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && [ -z "$(left)" ]; then
+  ok "stderr is closed at the other end: exit code kept, still logged"
+else
+  bad "closed stderr" "rc=$(cat "$Q/rc") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
+fi
 echo
 echo "build-slot lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

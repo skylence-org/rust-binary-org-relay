@@ -125,7 +125,16 @@ notquick --quick --priority x cargo check
 notquick --priority x --quick cargo check
 notquick --quick --worker-check --lane i60-q cargo check
 notquick --worker-check --lane i60-q --quick cargo check
+# The two settings of --quick are numbers of seconds.
+notnumber() { # NAME VALUE
+  export "$1=$2"; bs --quick cargo check; unset "$1"
+  [ $RC -eq 2 ] && [ ! -s "$CARGO_LOG" ] && [ ! -e "$BUILD_SLOT_QUEUE" ] && printf '%s' "$ERR" | grep -q "^build-slot: $1 " && ok "refused (exit 2, nothing queued): $1='$2'" || bad "refuse $1=$2" "rc=$RC err=$ERR"
+}
+for v in abc 1h -1 '1 2' 0900 86401 99999999999999999999; do notnumber BUILD_SLOT_QUICK_HEAD "$v"; done
+for v in abc 1h -1 099; do notnumber BUILD_SLOT_QUICK_CAP "$v"; done
 unset BUILD_SLOT_QUEUE
+BUILD_SLOT_QUICK_HEAD=86400 BUILD_SLOT_QUICK_CAP=0 bs --quick cargo check
+[ $RC -eq 0 ] && grep -q '^cargo check$' "$CARGO_LOG" && ok "BUILD_SLOT_QUICK_HEAD=86400 and BUILD_SLOT_QUICK_CAP=0 are accepted" || bad "limits" "rc=$RC err=$ERR"
 CARGO_RC=7 bs --quick cargo check
 [ $RC -eq 7 ] && grep -q '^cargo check$' "$CARGO_LOG" && grep -q lock-held "$CARGO_LOG" && [ ! -e "$BUILD_SLOT_LOCK" ] && [ -z "$ERR" ] && ok "--quick: the command runs under the lock, its exit code is build-slot's" || bad "quick run" "rc=$RC err=$ERR"
 bs --priority release-0.7.1 cargo build --release
