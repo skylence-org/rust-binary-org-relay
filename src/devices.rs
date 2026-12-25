@@ -31,7 +31,7 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -584,6 +584,8 @@ struct Asked {
     calls: bool,
     /// rmcp's number for the stream. Its first event tells it.
     stream: Option<u64>,
+    /// The index of the last event of that stream that came.
+    seen: u64,
     /// How many read the stream. A client that comes back for it is one more,
     /// before rmcp ends the stream of the connection it lost.
     readers: usize,
@@ -591,6 +593,17 @@ struct Asked {
     responses: usize,
     /// Whether the answer came and no response has brought it to its end.
     unread: bool,
+}
+
+impl Asked {
+    /// What a client gets that comes back with this index when there is nothing
+    /// to read any more: nothing, or that the answer is lost.
+    fn missed(&self, index: u64) -> String {
+        match self.unread && self.calls && index <= self.seen {
+            true => lost_answer(&self.id),
+            false => String::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -642,15 +655,16 @@ struct Reader {
 }
 
 impl Reader {
-    fn note_number(&mut self, event: &[u8]) {
-        if self.numbered {
-            return;
-        }
+    fn note(&mut self, event: &[u8]) {
         let event = String::from_utf8_lossy(event);
         let id = event.lines().find_map(|l| l.strip_prefix("id: "));
-        if let Some(number) = id.and_then(stream_number) {
+        if let Some((index, Some(stream))) = id.and_then(event_id) {
             self.numbered = true;
-            self.change(|asked| asked.stream = Some(number));
+            self.change(|asked| {
+                asked.stream = Some(stream);
+                // For a moment two can read it, one behind the other.
+                asked.seen = asked.seen.max(index);
+            });
         }
     }
 
@@ -713,10 +727,13 @@ impl Drop for Responding {
     }
 }
 
-/// The stream in an event id of rmcp, which is "index/stream". The standing
-/// stream of a session has no number.
-fn stream_number(event_id: &str) -> Option<u64> {
-    event_id.split_once('/')?.1.parse().ok()
+/// The index and the stream in an event id of rmcp, which is "index/stream". The
+/// standing stream of a session has no number, only an index.
+fn event_id(id: &str) -> Option<(u64, Option<u64>)> {
+    match id.split_once('/') {
+        Some((index, stream)) => Some((index.parse().ok()?, Some(stream.parse().ok()?))),
+        None => Some((id.parse().ok()?, None)),
+    }
 }
 
 /// Whether this event is the answer to the request of its stream, the last one
@@ -946,6 +963,7 @@ impl Remote {
             id: call.id.clone(),
             calls: call.calls,
             stream: None,
+            seen: 0,
             readers: 1,
             responses: 0,
             unread: false,
@@ -959,25 +977,26 @@ impl Remote {
     }
 
     /// One more reader for a stream that a client comes back for, Err with what
-    /// to answer when it has ended and the answer is lost, None when there is
-    /// nothing to say about it.
-    fn resume(self: &Arc<Self>, session: &str, last: &str) -> Option<Result<Reader, String>> {
-        let number = Some(stream_number(last)?);
+    /// to answer without rmcp. rmcp takes the stream away from who reads it
+    /// before it looks at the index. With one that never was, the stream then
+    /// ends for everybody while the call goes on, and its id would look free. So
+    /// only an event that came gets there, of a stream that is still read.
+    fn resume(self: &Arc<Self>, session: &str, index: u64, stream: u64) -> Result<Reader, String> {
         let mut all = self.asked.lock().unwrap();
-        let this = |a: &Asked| a.session == session && a.stream == number;
+        let this = |a: &Asked| a.session == session && a.stream == Some(stream);
         if let Some((key, asked)) = all.open.iter_mut().find(|(_, a)| this(a)) {
-            if asked.readers == 0 {
-                return (asked.unread && asked.calls).then(|| Err(lost_answer(&asked.id)));
+            if asked.readers == 0 || index > asked.seen {
+                return Err(asked.missed(index));
             }
             asked.readers += 1;
-            return Some(Ok(Reader {
+            return Ok(Reader {
                 remote: self.clone(),
                 key: *key,
                 numbered: true,
-            }));
+            });
         }
-        let lost = all.lost.iter().find(|a| this(a))?;
-        Some(Err(lost_answer(&lost.id)))
+        let lost = all.lost.iter().find(|a| this(a));
+        Err(lost.map_or(String::new(), |a| a.missed(index)))
     }
 
     /// One audit line at once, then at most one a minute with the count since,
@@ -1058,7 +1077,28 @@ async fn gate(
     };
     let mut reader = None;
     if let Some(session) = session.as_ref().and_then(|v| v.to_str().ok()) {
-        if let Some(call) = call {
+        // First what rmcp goes by: a GET is one whatever its body says.
+        if req.method() == Method::GET {
+            let last = req.headers().get("last-event-id");
+            if let Some(last) = last.map(|l| l.to_str().ok().and_then(event_id)) {
+                let back = match last {
+                    Some((index, Some(stream))) => remote.resume(session, index, stream).map(Some),
+                    // The standing stream: rmcp opens it as well without an index.
+                    Some((_, None)) => {
+                        req.headers_mut().remove("last-event-id");
+                        Ok(None)
+                    }
+                    None => Err(String::new()),
+                };
+                match back {
+                    Ok(more) => reader = more,
+                    Err(instead) => {
+                        let events = [(header::CONTENT_TYPE, "text/event-stream")];
+                        return (events, instead).into_response();
+                    }
+                }
+            }
+        } else if let Some(call) = call {
             reader = remote.ask(&device, session, &call);
             if reader.is_none() {
                 let why = "this id is in use: an earlier request of the session has it";
@@ -1066,15 +1106,6 @@ async fn gate(
                     "error": {"code": -32600, "message": why}});
                 let json = [(header::CONTENT_TYPE, "application/json")];
                 return (StatusCode::BAD_REQUEST, json, error.to_string()).into_response();
-            }
-        } else if let Some(last) = req.headers().get("last-event-id") {
-            match last.to_str().ok().and_then(|l| remote.resume(session, l)) {
-                Some(Ok(more)) => reader = Some(more),
-                Some(Err(lost)) => {
-                    let events = [(header::CONTENT_TYPE, "text/event-stream")];
-                    return (events, lost).into_response();
-                }
-                None => {}
             }
         }
     }
@@ -1269,7 +1300,7 @@ impl Pumped {
                     Some(Err(_)) | None => break,
                 };
                 if let Some(reader) = &mut reader {
-                    reader.note_number(&event);
+                    reader.note(&event);
                     if is_answer(&event) {
                         reader.change(|asked| asked.unread = true);
                         answer = Some(event);

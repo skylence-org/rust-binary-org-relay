@@ -1802,6 +1802,47 @@ fn an_id_in_use_is_refused_and_its_holder_goes_on() {
     );
     assert_eq!(status, 200);
     wait_for(&relay, "orch-wait@laptop");
+    // rmcp ends the holder's stream for whoever comes back for it, also with an
+    // event that never was. The id must not look free then.
+    let last = first_event(&mut held);
+    let number: u64 = last.strip_prefix("0/").unwrap().parse().unwrap();
+    let session = laptop.session.as_deref().unwrap();
+    let still_in_use = |what: &str| {
+        let refused = laptop.post(&call(json!("one"), "relay_status", json!({})));
+        assert_eq!(refused.status, 400, "{what}: {}", refused.body);
+    };
+    let other_call = call(json!("two"), "relay_status", json!({})).to_string();
+    for made_up in [
+        format!("99/{number}"),
+        format!("1/{number}"),
+        format!("0/{}", number + 1),
+        format!("0/{number}/0"),
+        format!("/{number}"),
+        "last".to_string(),
+    ] {
+        for body in ["", &other_call] {
+            let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", &made_up)];
+            let answer = laptop.http("GET", "/mcp", &headers, body);
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (200, ""),
+                "{made_up}"
+            );
+            still_in_use(&made_up);
+        }
+    }
+    // The standing stream has only an index, and no request hangs on it.
+    let bearer = format!("Bearer {LAPTOP}");
+    let headers = [
+        ("Host", HOST),
+        ("Accept", "text/event-stream"),
+        ("Authorization", &bearer),
+        ("Mcp-Session-Id", session),
+        ("Last-Event-ID", "99"),
+    ];
+    let (status, mut standing) = begin(relay.remote, "GET", "/mcp", &headers, "");
+    assert_eq!((status, first_event(&mut standing).as_str()), (200, "0"));
+    still_in_use("the standing stream");
     for tool in ["relay_status", "relay_await"] {
         let refused = laptop.post(&call(json!("one"), tool, wait.clone()));
         assert_eq!(refused.status, 400, "{tool}: {}", refused.body);
