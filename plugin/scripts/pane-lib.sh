@@ -56,9 +56,11 @@ TRUST_AWK='
 # says trust. Text that only mentions a row is not that row.
 # yes needs the last cursor row of the frame to be the whole listed row of the
 # last dialog. So a known dialog turns unknown, and that row is quoted, when below
-# its options comes a row that says trust, a second "No, exit", another row under
-# the cursor, or a line that goes on from its Yes row. A selected listed row whose
-# title is out of view is unknown too, and is quoted itself.
+# its title comes a row that starts with "Trust " or another "Yes, " row under the
+# cursor, or below its options a question that says trust, a second "No, exit",
+# any other row under the cursor, or a line that goes on from its Yes row. A
+# selected listed row whose title is out of view is unknown too, and is quoted
+# itself.
 trust_scan() {
   printf '%s\n' "$1" | TRUST_WORDINGS=$TRUST_WORDINGS awk "$TRUST_AWK"'
     function start(i) { t = i; y = n = opt = 0; sel = "none"; bad = lone = goes_on = "" }
@@ -81,8 +83,9 @@ trust_scan() {
         n = NR; opt = 1; if (on && t) sel = "no"
       } else if (t && r == trust_y[t]) { y = NR; opt = 1; goes_on = r; if (on) sel = "yes"; next }
       else if (t && index(r, "No, ") == 1) opt = 1
-      else if (r ~ /^[Ee]nter to confirm/ || index(r, "Trusting: ") == 1) goes_on = ""
-      else if (t && opt && (on || says_trust(r))) unknown(r)
+      else if (r ~ /^[Ee]nter to confirm/ || index(r, "Trusting:") == 1) goes_on = ""
+      else if (t && (index(r, "Trust ") == 1 || (on && index(r, "Yes, ") == 1))) unknown(r)
+      else if (t && opt && (on || (says_trust(r) && r ~ /\?$/))) unknown(r)
       else if (t && goes_on != "") unknown(goes_on)
       else if (on && !t) for (i = 1; i <= trust_n; i++) if (r == trust_y[i]) lone = r
       goes_on = ""

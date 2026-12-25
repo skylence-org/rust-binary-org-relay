@@ -17,6 +17,7 @@
 # (the first key processed, the flipped one still queued, review M1-r2 b).
 # HERDR_STUB_TRUST_FRAME draws that dialog from a fixture with "No, exit" selected
 # (#57); HERDR_STUB_TRUST_YES is the row that trusts, when it is not the default.
+# HERDR_STUB_TRUST_NEXT is the frame of a dialog that is up after the enter.
 # HERDR_STUB_TALK is what `agent read` shows of a worker without a dialog.
 # HERDR_STUB_LOG: the file every herdr call is appended to. HERDR_STUB_PANES
 # is the `pane list` JSON; HERDR_STUB_SPLIT_FAIL=1 makes `pane split` fail.
@@ -129,8 +130,9 @@ case "$1 $2" in
     pane=$(echo "$*" | sed -n 's/.*--pane \([^ ]*\).*/\1/p'); [ -n "$pane" ] && { lock; echo "$3 $pane" >>"$HERDR_STUB_LOG.agents"; unlock; }
     echo '{"result":{"ok":true}}' ;;
   "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
-  "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
+  "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}${HERDR_STUB_TRUST_NEXT:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
+    [ -n "${HERDR_STUB_TRUST_NEXT:-}" ] && grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && { cat "$HERDR_STUB_TRUST_NEXT"; exit 0; }
     [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { printf '%s\n' "${HERDR_STUB_TALK:-idle prompt}"; exit 0; }
     [ -n "${HERDR_STUB_TRUST_FRAME:-}" ] || echo 'Quick safety check: Is this a project you created or one you trust?'
     m=${HERDR_STUB_TRUST:-1}
@@ -321,9 +323,14 @@ printf '%s\n' "$REPOQ" '   No, exit' " ❯ $REPOY" " $HOMEQ" " ❯ $REPOY" '   a
 # Below one title: a row that goes on in the next line, and a third row selected.
 printf '%s\n' "$REPOQ" '   No, exit' " ❯ $REPOY" '   and every worktree of it' >"$TMP/longer.txt"
 printf '%s\n' "$REPOQ" '   No, exit' "   $REPOY" ' ❯ Yes, and every worktree of it' >"$TMP/third.txt"
+# Round 2: an old title without its options, above a home-folder dialog whose row is
+# cut after its first line; and a low pane with only a longer Yes row (its text is in
+# the binary, under which title is not known).
+printf '%s\n' "$REPOQ" " $HOMEQ" '   No, exit' " ❯ $REPOY" >"$TMP/bare-title.txt"
+printf '%s\n' ' Trust this folder?' ' ❯ Yes, I trust this folder and its repository' ' enter to confirm · esc to cancel' >"$TMP/longer-only.txt"
 # M1: the title is out of view. The selected listed row is all that names the dialog.
 printf '%s\n' ' Security guide' " ❯ $REPOY" ' enter to confirm · esc to cancel' >"$TMP/no-title.txt"
-for c in "two-a:$HOMEQ" "two-b:$HOMEQ" "two-c:$HOMEQ" "longer:$REPOY" 'third:Yes, and every worktree of it' "no-title:$REPOY"; do
+for c in "two-a:$HOMEQ" "two-b:$HOMEQ" "two-c:$HOMEQ" "longer:$REPOY" 'third:Yes, and every worktree of it' "no-title:$REPOY" "bare-title:$HOMEQ" 'longer-only:Yes, I trust this folder and its repository'; do
   f=${c%%:*} q=${c#*:}
   got=$(scan "$TMP/$f.txt")
   [ "$got" = "unknown|none|down|$q" ] && ok "scan of $f: unknown, quotes \"$q\"" || bad "scan $f" "$got"
@@ -340,6 +347,20 @@ printf '%s\n' "$REPOQ" ' ❯ No, continue without trusting the repository' ' ent
 got=$(scan "$TMP/no-continue.txt"); [ "$got" = 'known|none|down|' ] && ok "scan of a low pane with another No row selected: known, neither yes nor no" || bad "scan no-continue" "$got"
 tw 1 "$TMP/no-continue.txt" "$REPOY" --accept-trust
 [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "unconfirmed"' >/dev/null && [ -z "$keys" ] && ok "exit 3: --accept-trust with another No row selected: no key, trust=unconfirmed" || bad "dispatch no-continue" "rc=$RC out=$OUT keys=$keys err=$ERR"
+# The "Trusting:" row of a low pane, wrapped at a space and inside a name that says
+# trust (built; whether Claude Code wraps or cuts that row is not known).
+low() { printf '%s\n' ' Trust this folder?' ' /x/lane' ' Files here can run code without asking. Learn more' ' ❯ No, exit' ' enter to confirm · esc to cancel' "$@"; }
+low ' Trusting:' ' /x/a-long-path/lane' >"$TMP/wrap-space.txt"
+low ' Trusting: /x/a-long-path/i57-' ' trust-dialog' >"$TMP/wrap-name.txt"
+for f in wrap-space wrap-name; do
+  tw 1 "$TMP/$f.txt" 'Yes, I trust this folder' --accept-trust
+  [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted" and .submit == "launch-arg"' >/dev/null && [ "$keys" = "down enter " ] && ok "$f, a wrapped Trusting: row below the options: down, then enter" || bad "$f" "rc=$RC out=$OUT keys=$keys err=$ERR"
+done
+# A dialog that is up after the enter: a second one, or the same one still.
+HERDR_STUB_TRUST_NEXT="$TMP/home.txt" tw yes "$FX/frame-trust-repo-358.txt" "$REPOY" --accept-trust
+[ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "unknown"' >/dev/null && [ "$keys" = "enter " ] && printf '%s' "$ERR" | grep -qF "does not know: \"$HOMEQ\"" && ok "exit 3: an unknown trust dialog after an accepted one: no further key, the title is quoted" || bad "unknown after accepted" "rc=$RC out=$OUT keys=$keys err=$ERR"
+HERDR_STUB_TRUST_NEXT="$FX/frame-trust-repo-358.txt" tw yes "$FX/frame-trust-repo-358.txt" "$REPOY" --accept-trust
+[ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "unconfirmed"' >/dev/null && [ "$keys" = "enter " ] && printf '%s' "$ERR" | grep -q 'enter was sent.*trust dialog is still up' && ! printf '%s' "$ERR" | grep -q 'NOT sent' && ok "exit 3: a known trust dialog still up after the enter: no second enter, the message says enter was sent" || bad "known after accepted" "rc=$RC out=$OUT keys=$keys err=$ERR"
 # An ordinary screen: a worker that writes about the dialog, title and rows in prose.
 for talk in '⏺ The title is now "Trust this folder?" and the rows are "No, exit" and one more.' '⏺ Trust this folder? was the title; I pressed nothing on "❯ No, exit" or "Yes, I trust this folder".'; do
   HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_TALK="$(printf '%s\n' "$talk" '' '─────' '❯ ' '─────' '  ? for shortcuts')" dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions

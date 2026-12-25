@@ -298,7 +298,10 @@
 # (review M1), and enter is never sent after the second, flipped move: a
 # settled Yes then can be the first key's repaint with the flipped key still
 # queued (review M1-r2). Reports trust=accepted once enter went to a selected
-# Yes, and trust=unconfirmed when it never did (enter not sent).
+# Yes, and trust=unconfirmed when it never did (enter not sent). When the agent
+# does not reach working after that enter, the frame is read once more: a trust
+# dialog that is up then gets no further key, state=trust-prompt, exit 3, with
+# trust=unknown (not in the list) or trust=unconfirmed (stderr says enter was sent).
 # agent_not_ready (herdr 0.9.5): herdr refuses the start at once while the
 # dialog is up. The pane is kept and this same trust path runs on it.
 # The default pointer carries the exact board command for the lane
@@ -1627,7 +1630,16 @@ if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; 
     TRUST="prompt"
     if [ "$ACCEPT_TRUST" -eq 1 ]; then
       answer_trust
-      if [ "$TRUST" = accepted ] && $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then SUBMIT="launch-arg"; fi
+      if [ "$TRUST" = accepted ]; then
+        if $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
+          SUBMIT="launch-arg"
+        else
+          frame=$(read_frame)
+          UNKNOWN_TITLE=$(trust_unknown "$frame")
+          if [ -n "$UNKNOWN_TITLE" ]; then TRUST="unknown"
+          elif trust_dialog_up "$frame"; then TRUST="unconfirmed"; STILL_UP=1; fi
+        fi
+      fi
     fi
   fi
 fi
@@ -1638,7 +1650,7 @@ state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status
 case "$TRUST" in
   unknown)
     state="trust-prompt"
-    echo "dispatch-worker: $NAME is parked on what looks like a trust dialog of Claude Code that this script does not know: \"$UNKNOWN_TITLE\". No key was sent, and --accept-trust does not answer it. Read the pane (herdr agent read $NAME --source visible) and decide by hand; a new wording is one line in TRUST_WORDINGS, pane-lib.sh." >&2
+    echo "dispatch-worker: $NAME is parked on what looks like a trust dialog of Claude Code that this script does not know: \"$UNKNOWN_TITLE\". No key was sent to it, and --accept-trust does not answer it. Read the pane (herdr agent read $NAME --source visible) and decide by hand; a new wording is one line in TRUST_WORDINGS, pane-lib.sh." >&2
     ;;
   prompt)
     state="trust-prompt"
@@ -1646,7 +1658,9 @@ case "$TRUST" in
     ;;
   unconfirmed)
     state="trust-prompt"
-    if [ "${FLIP_YES:-0}" -eq 1 ]; then
+    if [ "${STILL_UP:-0}" -eq 1 ]; then
+      echo "dispatch-worker: --accept-trust: enter was sent to the selected row that trusts, and a trust dialog is still up: the same one, or a second one. No further key was sent. Read the pane (herdr agent read $NAME --source visible) and decide by hand." >&2
+    elif [ "${FLIP_YES:-0}" -eq 1 ]; then
       echo "dispatch-worker: --accept-trust: the frame settled on the row that trusts (\"Yes, I trust ...\") only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
     else
       echo "dispatch-worker: --accept-trust: after ${moves:-0} move key(s) the frame never showed the row that trusts (\"Yes, I trust ...\") as selected, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
