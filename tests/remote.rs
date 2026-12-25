@@ -1957,6 +1957,12 @@ fn a_long_id_and_a_long_progress_token_are_refused() {
     let session = [("Mcp-Session-Id", old.session.as_deref().unwrap())];
     let answer = old.http("POST", "/mcp", &session, &twice);
     assert!(!answer.body.contains(&long), "{}", answer.body);
+    // Twice an id that may be: rmcp takes no key that is there twice, so this
+    // works only with the text that the gate has written again.
+    let twice = status.replacen('{', r#"{"id":"first","#, 1);
+    let answer = old.http("POST", "/mcp", &session, &twice);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(answer.body.contains(r#""id":"short""#), "{}", answer.body);
     // No batch gets past rmcp, so no request hides in one.
     let batch = format!("[{status}]");
     assert_eq!(old.http("POST", "/mcp", &session, &batch).status, 400);
@@ -2076,31 +2082,34 @@ fn a_client_that_missed_an_answer_is_told_so() {
 fn the_last_48_missed_answers_of_a_device_are_remembered() {
     let relay = Relay::start(Some(GOOD));
     let laptop = relay.device(LAPTOP).open();
-    let session = laptop.session.as_deref().unwrap();
-    let missed: Vec<String> = (0..49)
-        .map(|id| {
-            let agent = format!("orch-{id}");
-            let args = json!({"agent": agent, "timeout_s": 60});
-            let wait = call(json!(id), "relay_await", args).to_string();
-            let mut stream = laptop.begin("POST", &wait).1;
-            let last = first_event(&mut stream);
-            wait_for(&relay, &format!("{agent}@laptop"));
-            drop(stream);
-            std::thread::sleep(Duration::from_millis(100));
-            let to = format!("{agent}@laptop");
-            relay.on_mac().send("orch-mac", &to, "x").unwrap();
-            let status = call(json!(id), "relay_status", json!({}));
-            until("the wait is over", || laptop.post(&status).status == 200);
-            last
-        })
-        .collect();
-    let told = |last: &str| {
+    let phone = relay.device(PHONE).open();
+    let miss = |client: &Client, agent: &str| {
+        let args = json!({"agent": agent, "timeout_s": 60});
+        let wait = call(json!(agent), "relay_await", args).to_string();
+        let mut stream = client.begin("POST", &wait).1;
+        let last = first_event(&mut stream);
+        wait_for(&relay, agent);
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(100));
+        relay.on_mac().send("orch-mac", agent, "x").unwrap();
+        let status = call(json!(agent), "relay_status", json!({}));
+        until("the wait is over", || client.post(&status).status == 200);
+        last
+    };
+    let told_to = |client: &Client, last: &str| {
+        let session = client.session.as_deref().unwrap();
         let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", last)];
-        let answer = laptop.http("GET", "/mcp", &headers, "");
+        let answer = client.http("GET", "/mcp", &headers, "");
         answer.body.contains("relay_inbox")
     };
+    let told = |last: &str| told_to(&laptop, last);
+    let of_phone = miss(&phone, "orch-0@phone");
+    let missed: Vec<String> = (0..49)
+        .map(|n| miss(&laptop, &format!("orch-{n}@laptop")))
+        .collect();
     assert!(!told(&missed[0]), "the oldest one makes room");
     assert!(missed[1..].iter().all(|last| told(last)));
+    assert!(told_to(&phone, &of_phone), "each device has its own 48");
     // As many of those whose answer went out, with a count of their own.
     let had: Vec<String> = (0..49)
         .map(|_| {
