@@ -1198,7 +1198,7 @@ for sig in KILL TERM; do
   if [ "$sig" = KILL ]; then sleep 7; fi
   up=$(awake); n=$(grep -c . "$Q/sleeps.log"); sleep 4; m=$(grep -c . "$Q/sleeps.log")
   : >"$Q/go"
-  if [ -z "$up" ] && [ "$n" = "$m" ] && ! said && { [ "$sig" = KILL ] || [ -z "$(left)" ]; }; then
+  if [ "$n" -gt 0 ] && [ -z "$up" ] && [ "$n" = "$m" ] && ! said && { [ "$sig" = KILL ] || [ -z "$(left)" ]; }; then
     ok "build-slot gets $sig: its watcher ends too"
   else
     bad "watcher, $sig" "awake=$up sleeps=$n,$m left=$(left) err=$(cat "$Q/q.err")"
