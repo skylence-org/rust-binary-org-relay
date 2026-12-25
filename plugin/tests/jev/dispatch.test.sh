@@ -15,6 +15,9 @@
 # reads (the read a single-read settle would act on, review M1-r2 a); hold2 =
 # no move lands until the second key, then ❯ Yes stays painted for 4 reads
 # (the first key processed, the flipped one still queued, review M1-r2 b).
+# HERDR_STUB_TRUST_FRAME draws that dialog from a fixture with "No, exit" selected
+# (#57); HERDR_STUB_TRUST_YES is the row that trusts, when it is not the default.
+# HERDR_STUB_TALK is what `agent read` shows of a worker without a dialog.
 # HERDR_STUB_LOG: the file every herdr call is appended to. HERDR_STUB_PANES
 # is the `pane list` JSON; HERDR_STUB_SPLIT_FAIL=1 makes `pane split` fail.
 # HERDR_STUB_START makes `agent start` fail: timeout-once (first call only) |
@@ -128,8 +131,8 @@ case "$1 $2" in
   "agent list")  [ -n "${HERDR_STUB_AGENTS_LATE:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -ge 2 ] && HERDR_STUB_AGENTS=$HERDR_STUB_AGENTS_LATE; [ -n "${HERDR_STUB_AGENTS_FAIL:-}" ] && { echo 'agent list failed' >&2; exit 1; }; [ -n "${HERDR_STUB_AGENTS_AFTER:-}" ] && [ "$(grep -c '^agent list' "$HERDR_STUB_LOG")" -le "$HERDR_STUB_AGENTS_AFTER" ] && { echo '{"result":{"agents":[]}}'; exit 0; }; if [ -n "${HERDR_STUB_LIST_LIVE:-}" ] && [ -z "${HERDR_STUB_CLOSE_FAIL:-}" ]; then o=${HERDR_STUB_AGENTS:-}; [ -n "$o" ] || o='{"result":{"agents":[]}}'; printf '%s' "$o" | jq -c --arg gone "$(sed -n 's/^pane close //p' "$HERDR_STUB_LOG" | tr '\n' ' ')" '.result.agents |= map(select(.pane_id as $p | ($gone | split(" ") | index($p)) == null))'; elif [ -n "${HERDR_STUB_AGENTS:-}" ]; then echo "$HERDR_STUB_AGENTS"; else echo '{"result":{"agents":[]}}'; fi ;;
   "agent wait")  [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && exit 1; [ -n "${HERDR_STUB_TRUST:-}" ] && ! grep -q 'send-keys .* enter$' "$HERDR_STUB_LOG" && exit 1; exit 0 ;;
   "agent read")
-    [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { echo 'idle prompt'; exit 0; }
-    echo 'Quick safety check: Is this a project you created or one you trust?'
+    [ -n "${HERDR_STUB_WAIT_FAIL:-}" ] && [ -z "${HERDR_STUB_TRUST:-}" ] && { printf '%s\n' "${HERDR_STUB_TALK:-idle prompt}"; exit 0; }
+    [ -n "${HERDR_STUB_TRUST_FRAME:-}" ] || echo 'Quick safety check: Is this a project you created or one you trust?'
     m=${HERDR_STUB_TRUST:-1}
     moves=$(grep -cE 'send-keys .* (up|down)$' "$HERDR_STUB_LOG")
     case "$m" in yes) need=0 ;; once) need=2 ;; stuck|flicker|late|hold2) need=999 ;; *) need=1 ;; esac
@@ -138,7 +141,10 @@ case "$1 $2" in
     if [ "$m" = flicker ] && [ "$moves" = 1 ] && [ "$since" = 1 ]; then y='❯'; n=' '; fi
     if [ "$m" = late ] && [ "$moves" = 1 ] && [ "$since" = 4 ]; then y='❯'; n=' '; fi
     if [ "$m" = hold2 ] && [ "$moves" = 2 ] && [ "$since" -le 4 ]; then y='❯'; n=' '; fi
-    if [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
+    if [ -n "${HERDR_STUB_TRUST_FRAME:-}" ]; then
+      if [ "$n" = '❯' ]; then cat "$HERDR_STUB_TRUST_FRAME"
+      else sed -e 's/^   Yes, .*/   No, exit/' -e "s/❯ No, exit/❯ ${HERDR_STUB_TRUST_YES:-Yes, I trust this folder}/" "$HERDR_STUB_TRUST_FRAME"; fi
+    elif [ "$m" = nofirst ]; then printf '%s No, exit\n%s Yes, I trust this folder\n' "$n" "$y"; else printf '%s Yes, I trust this folder\n%s No, exit\n' "$y" "$n"; fi ;;
   "agent get")
     [ -n "${HERDR_STUB_AGENT_FAIL:-}" ] && { echo 'error: herdr socket not reachable' >&2; exit 1; }
     # A started agent answers from the registry (its own pane), whatever else is set.
@@ -271,6 +277,44 @@ keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
 HERDR_STUB_TRUST=hold2 dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
 keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
 [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.trust == "unconfirmed" and .state == "trust-prompt"' >/dev/null && [ "$keys" = "up down " ] && ok "exit 3: ❯ Yes held for 4 reads after the flipped key (a queued key may follow): no enter in the pass that flipped, trust=unconfirmed (review M1-r2 b)" || bad "trust hold2" "rc=$RC out=$OUT keys=$keys"
+
+echo "--- the dialog of Claude Code 2.1.358 (#57) ----------------------------"
+# Captured 2026-12-25 from herdr 0.9.5 `pane read --source visible` in panes split
+# for the probe; paths and host redacted. A repo asks about the repository, any
+# other folder about the folder. In a pane of 7 rows only the selected row is drawn
+# (-short), which is the frame of #57.
+FX="$HERE/fixtures"
+tw() { # tw STUB_TRUST FIXTURE YES_ROW [args]: one dispatch onto that dialog
+  tw_m=$1 tw_f=$2 tw_y=$3; shift 3
+  HERDR_STUB_TRUST=$tw_m HERDR_STUB_TRUST_FRAME=$tw_f HERDR_STUB_TRUST_YES=$tw_y dw --name lane-a --todo lane-a --no-gauge "$@" -- --permission-mode bypassPermissions
+  keys=$(grep 'send-keys' "$HERDR_STUB_LOG" | awk '{print $NF}' | tr '\n' ' ')
+}
+for pair in "frame-trust-folder-358:Yes, I trust this folder" "frame-trust-folder-358-short:Yes, I trust this folder" "frame-trust-repo-358:Yes, I trust this repository"; do
+  fx=${pair%%:*} yes=${pair#*:}
+  tw 1 "$FX/$fx.txt" "$yes" --accept-trust
+  [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted" and .submit == "launch-arg"' >/dev/null && [ "$keys" = "down enter " ] && ok "$fx, No selected: down, then enter on \"$yes\"" || bad "$fx, No selected" "rc=$RC out=$OUT keys=$keys err=$ERR"
+  tw yes "$FX/$fx.txt" "$yes" --accept-trust
+  [ $RC -eq 0 ] && printf '%s' "$OUT" | jq -e '.trust == "accepted"' >/dev/null && [ "$keys" = "enter " ] && ok "$fx, Yes selected: enter only" || bad "$fx, Yes selected" "rc=$RC out=$OUT keys=$keys err=$ERR"
+  tw 1 "$FX/$fx.txt" "$yes"
+  [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "prompt"' >/dev/null && [ -z "$keys" ] && ok "exit 3: $fx without --accept-trust: state=trust-prompt, no key" || bad "$fx, no flag" "rc=$RC out=$OUT keys=$keys err=$ERR"
+done
+# BUILT, not captured: title and row are strings of the 2.1.358 binary, put into the
+# captured repository frame. A Yes there also trusts the home folder, so it stays
+# unknown on purpose, and its row starts with one the script does know.
+HOMEQ='Trust this repository and your home folder?'; HOMEY='Yes, I trust this repository and my home folder'
+sed -e "s/Trust this repository?/$HOMEQ/" -e "s/Yes, I trust this repository/$HOMEY/" "$FX/frame-trust-repo-358.txt" >"$TMP/home.txt"
+sed -n '/Trust this/,$p' "$TMP/home.txt" >"$TMP/home-norule.txt"
+for f in home home-norule; do for m in 1 yes; do
+  tw $m "$TMP/$f.txt" "$HOMEY" --accept-trust
+  [ $RC -eq 3 ] && printf '%s' "$OUT" | jq -e '.state == "trust-prompt" and .trust == "unknown"' >/dev/null && [ -z "$keys" ] && printf '%s' "$ERR" | grep -qF "does not know: \"$HOMEQ\"" && ok "exit 3: a trust dialog the script does not know ($f, stub $m): no key, the message quotes the title" || bad "unknown dialog ($f, stub $m)" "rc=$RC out=$OUT keys=$keys err=$ERR"
+done; done
+tw 1 "$TMP/home.txt" "$HOMEY"
+[ $RC -eq 3 ] && [ -z "$keys" ] && printf '%s' "$ERR" | grep -qF "does not know: \"$HOMEQ\"" && ok "exit 3: the same without --accept-trust" || bad "unknown dialog, no flag" "rc=$RC out=$OUT keys=$keys err=$ERR"
+# An ordinary screen: a worker that writes about the dialog, title and rows in prose.
+for talk in '⏺ The title is now "Trust this folder?" and the rows are "No, exit" and one more.' '⏺ Trust this folder? was the title; I pressed nothing on "❯ No, exit" or "Yes, I trust this folder".'; do
+  HERDR_STUB_WAIT_FAIL=1 HERDR_STUB_TALK="$(printf '%s\n' "$talk" '' '─────' '❯ ' '─────' '  ? for shortcuts')" dw --name lane-a --todo lane-a --no-gauge --accept-trust -- --permission-mode bypassPermissions
+  printf '%s' "$OUT" | jq -e '.trust == "none" and .state == "working"' >/dev/null && ! grep -q 'send-keys' "$HERDR_STUB_LOG" && ok "a worker's own text about the dialog is no dialog: ${talk%%[?]*}?..." || bad "ordinary screen" "rc=$RC out=$OUT err=$ERR log=$(grep send-keys "$HERDR_STUB_LOG")"
+done
 
 echo "--- explicit effort and advisor (O5, L17) -----------------------------"
 startline() { grep '^agent start' "$HERDR_STUB_LOG" | tail -1; }
@@ -470,7 +514,7 @@ done
 # P5 + the trust dialog: a live agent whose banner scrolled off (accept-edits
 # footer only), the full start, and the trust dialog with No preselected (it
 # renders only the selected row, so no "trust this folder" text).
-for fx in frame-accept-edits-visible frame-accept-edits-recent frame-trust-no; do
+for fx in frame-accept-edits-visible frame-accept-edits-recent frame-trust-no frame-trust-folder-358 frame-trust-folder-358-short frame-trust-repo-358; do
   HERDR_STUB_WAIT_FAIL=1   HERDR_STUB_PANE_FRAME="$(cat "$FX/$fx.txt")" HERDR_STUB_START=timeout dw --name lane-a --todo lane-a --no-gauge -- --permission-mode acceptEdits
   fl=$(lastc 'DISPATCH-RECOVERED')
   if [ $RC -eq 3 ] && [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" = 1 ] && ! grep -q '^pane close' "$HERDR_STUB_LOG" && printf '%s' "$fl" | grep -qF 'pane shows: agent)' && printf '%s' "$fl" | grep -qF '[DISPATCH-RECOVERED: w1:p9, timeout:frame-only]'; then ok "#29 real $fx: live agent, NOT retried, NOT closed"; else bad "#29 real $fx" "rc=$RC err=$ERR fl=$fl log=$(cat "$HERDR_STUB_LOG")"; fi

@@ -1,0 +1,6 @@
+ Trust this folder?
+ /tmp/probe/cwd
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+ enter to confirm · esc to cancel
+ Trusting: /tmp/probe/cwd
