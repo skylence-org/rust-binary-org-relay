@@ -98,8 +98,8 @@
 #   herdr lists an agent in the pane (working or idle): started. No retry, no
 #     close, exit 0 (submit=launch-arg once it is working).
 #   agent_not_ready (trust dialog): the pane stays open and the trust path
-#     below runs: --accept-trust answers the dialog and the start is
-#     re-checked; without it state=trust-prompt and the hint, exit 3.
+#     below runs: an answered dialog is re-checked; an unanswered one is
+#     state=trust-prompt and the hint, exit 3.
 #   the visible frame shows a live agent herdr does not list, or herdr lists
 #     one in another state (blocked, ...): started, unconfirmed. Pane kept,
 #     exit 3.
