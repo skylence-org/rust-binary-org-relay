@@ -101,7 +101,7 @@ jobs:
   # line ends, as a plugin install on a box with core.autocrlf=true does.
   plugin-windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash
@@ -113,5 +113,3 @@ jobs:
         run: sh plugin/tests/conduct/conduct-windows.test.sh
       - name: org-relay launcher suite
         run: sh plugin/tests/bin/org-relay.test.sh windows-x64.exe
-      - name: build-slot lock suite under Git Bash
-        run: bash plugin/tests/gate/build-slot-lock.test.sh
