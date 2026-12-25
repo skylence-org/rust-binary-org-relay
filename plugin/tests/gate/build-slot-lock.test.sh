@@ -1072,16 +1072,17 @@ for how in "1-02:03:04 kept" "23:59:30 kept" "none kept" "05:00 cleared" "20:10:
     bad "old lock, etime $1" "want=$2 moves=$moves early=$early rc=$r1 ran=$(ran) left=$(left) err=$(cat "$Q/x.err")"
   fi
 done
-# 62, 63. The waiter names the pid, age and command of the holder; it says so again
-#     only while the lock is older than BUILD_SLOT_STALE (every 4 s here, not 600).
+# 62, 63. The waiter names the pid and age of the holder, its program and first
+#     argument without directories, and nothing after them; it says so again only
+#     while the lock is older than BUILD_SLOT_STALE (every 4 s here, not 600).
 for how in "old 1440" "young 0"; do
   set -- $how
   holder; scene "say-$1" "$LIVE"
-  echo "  1-02:03:04 sleep 300" >"$Q/etime"
+  echo "  1-02:03:04 /home/nobody/bin/sleep /home/nobody/tree/job.sh --root=/home/nobody" >"$Q/etime"
   [ "$1" = young ] || perl -e '$t = time - 86400; utime $t, $t, @ARGV' "$Q/lock"
   BUILD_SLOT_TEST_REPEAT=4 call x "$TMP/etime:$ABLE"; P1=$CPID
   sleep 12
-  n=$(grep -c "waiting for $Q/lock, $2 min old (held by pid $LIVE, running for 1-02:03:04: sleep 300)" "$Q/x.err")
+  n=$(grep -c "waiting for $Q/lock, $2 min old (held by pid $LIVE, running for 1-02:03:04: sleep job.sh)$" "$Q/x.err")
   free; wait "$P1"; r1=$?
   if [ "$r1" = 0 ] && { [ "$1$n" = young1 ] || { [ "$1" = old ] && [ "$n" -ge 2 ]; }; }; then
     ok "the waiting line names the holder, lock $1: said $n time(s)"

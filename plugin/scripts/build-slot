@@ -128,7 +128,9 @@ say_waiting() {
   if [ "$announced" -ne 0 ]; then
     [ $((wnow - wmt)) -gt "$STALE" ] && [ $((wnow - said)) -ge "${BUILD_SLOT_TEST_REPEAT:-600}" ] || return 0
   fi
-  who=$(ps -o etime= -o command= -p "$1" 2>/dev/null | LC_ALL=C awk 'NF > 1 { e = $1; sub(/^ *[^ ]+ +/, ""); print "running for " e ": " substr($0, 1, 160) }')
+  # Program and first argument without their directories, nothing after them: the line
+  # ends up in the log of a GitHub job, and the arguments can name a home path.
+  who=$(ps -o etime= -o command= -p "$1" 2>/dev/null | LC_ALL=C awk 'NF > 1 { p = $2; sub(/.*\//, "", p); a = $3; sub(/.*\//, "", a); print "running for " $1 ": " substr(p (a == "" ? "" : " " a), 1, 160) }')
   echo "build-slot: waiting for $LOCK, $(((wnow - wmt) / 60)) min old (held by pid ${1:-unknown}${who:+, $who})" >&2
   announced=1; said=$wnow
 }
