@@ -2053,13 +2053,20 @@ fn a_client_that_missed_an_answer_is_told_so() {
     mail("orch-twice", "secret-body");
     told(&come_back(&last), 32);
 
-    // Who had the answer is told nothing, nor is another device.
+    // The relay got rid of the answer, but the client comes back with an event
+    // from before it: something in between has swallowed it.
     let (last, mut stream) = begin(33, "orch-here");
     mail("orch-here", "secret-body");
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     assert!(answer.contains("secret-body"), "{answer}");
-    assert!(!come_back(&last).contains("data: {"));
+    told(&come_back(&last), 33);
+    // Who comes back with the answer's own event is told nothing, nor is who
+    // makes up a later one, nor another device.
+    let own = answer.lines().rev().find_map(|l| l.strip_prefix("id: "));
+    let own = own.unwrap();
+    assert_eq!(come_back(own), "");
+    assert_eq!(come_back(&own.replacen('1', "2", 1)), "");
     let headers = [("Mcp-Session-Id", session), ("Last-Event-ID", "0/1")];
     let phone = relay.device(PHONE).http("GET", "/mcp", &headers, "");
     assert_eq!(phone.status, 404);
@@ -2094,6 +2101,16 @@ fn the_last_48_missed_answers_of_a_device_are_remembered() {
     };
     assert!(!told(&missed[0]), "the oldest one makes room");
     assert!(missed[1..].iter().all(|last| told(last)));
+    // As many of those whose answer went out, with a count of their own.
+    let had: Vec<String> = (0..49)
+        .map(|_| {
+            let answer = laptop.post(&call(json!("quick"), "relay_status", json!({})));
+            let first = answer.body.lines().find_map(|l| l.strip_prefix("id: "));
+            first.unwrap().to_string()
+        })
+        .collect();
+    assert!(!told(&had[0]), "the oldest one makes room");
+    assert!(had[1..].iter().chain(&missed[1..]).all(|last| told(last)));
 }
 
 /// The file is gone at one check and back before the connections are closed.

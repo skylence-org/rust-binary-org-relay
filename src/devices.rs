@@ -106,8 +106,9 @@ const MAX_COMMAS: usize = 1200;
 const MAX_HEAD: usize = 4096;
 /// Bytes in a JSON-RPC id and in a progress token.
 const MAX_ID: usize = 128;
-/// Calls of one device whose answer found no client, remembered by their id.
-const LOST_PER_DEVICE: usize = 48;
+/// Calls of one device that are over, remembered by their id: so many whose
+/// answer found no client, and so many others.
+const OVER_PER_DEVICE: usize = 48;
 /// Bytes that may wait for a slow client when one more event comes.
 const WAITING_BYTES: usize = 64 * 1024;
 /// Sessions of one device. One more closes its oldest: a client that restarts
@@ -584,22 +585,27 @@ struct Asked {
     calls: bool,
     /// rmcp's number for the stream. Its first event tells it.
     stream: Option<u64>,
-    /// The index of the last event of that stream that came.
+    /// The index of the last event of that stream that came; in the end that is
+    /// the answer.
     seen: u64,
     /// How many read the stream. A client that comes back for it is one more,
     /// before rmcp ends the stream of the connection it lost.
     readers: usize,
     /// How many responses to a client there are.
     responses: usize,
-    /// Whether the answer came and no response has brought it to its end.
+    /// Whether the answer came.
+    answered: bool,
+    /// Whether it came and no response has brought it to its end.
     unread: bool,
 }
 
 impl Asked {
     /// What a client gets that comes back with this index when there is nothing
-    /// to read any more: nothing, or that the answer is lost.
+    /// to read any more: that the answer is lost, if its last event is older than
+    /// that. A connection takes an answer also when nobody reads it any more, so
+    /// what the client had counts, not what was sent.
     fn missed(&self, index: u64) -> String {
-        match self.unread && self.calls && index <= self.seen {
+        match self.answered && self.calls && index < self.seen {
             true => lost_answer(&self.id),
             false => String::new(),
         }
@@ -609,9 +615,9 @@ impl Asked {
 #[derive(Default)]
 struct AskedAll {
     open: BTreeMap<u64, Asked>,
-    /// Those whose answer found no client, the last few of each device, oldest
-    /// first. The answer itself is gone.
-    lost: Vec<Asked>,
+    /// Calls that are over, the last few of each device, oldest first. The
+    /// answers themselves are gone.
+    over: Vec<Asked>,
 }
 
 impl AskedAll {
@@ -625,13 +631,15 @@ impl AskedAll {
             return;
         }
         let gone = self.open.remove(&key);
-        if let Some(asked) = gone.filter(|a| a.unread && a.calls) {
-            let own = |a: &Asked| a.device == asked.device;
-            if self.lost.iter().filter(|a| own(a)).count() >= LOST_PER_DEVICE {
-                let oldest = self.lost.iter().position(own);
-                oldest.map(|n| self.lost.remove(n));
+        if let Some(asked) = gone.filter(|a| a.answered && a.calls) {
+            // Two lists in one: the many quick calls that went well must not
+            // push out one whose answer found nobody.
+            let own = |a: &Asked| a.device == asked.device && a.unread == asked.unread;
+            if self.over.iter().filter(|a| own(a)).count() >= OVER_PER_DEVICE {
+                let oldest = self.over.iter().position(own);
+                oldest.map(|n| self.over.remove(n));
             }
-            self.lost.push(asked);
+            self.over.push(asked);
         }
     }
 }
@@ -673,15 +681,15 @@ impl Reader {
     }
 
     /// For a stream that ended without the answer: what to tell the client, if
-    /// the answer went to a connection that is gone. That one may still be at
-    /// it, for a moment.
+    /// the answer went to the connection before. That one may still be at it,
+    /// for a moment.
     async fn lost(&self) -> Option<Bytes> {
         for _ in 0..50 {
             {
                 let all = self.remote.asked.lock().unwrap();
                 let asked = all.open.get(&self.key)?;
                 if asked.readers == 1 {
-                    let lost = asked.unread && asked.calls;
+                    let lost = asked.answered && asked.calls;
                     return lost.then(|| lost_answer(&asked.id).into());
                 }
             }
@@ -966,6 +974,7 @@ impl Remote {
             seen: 0,
             readers: 1,
             responses: 0,
+            answered: false,
             unread: false,
         };
         all.open.insert(key, asked);
@@ -995,8 +1004,8 @@ impl Remote {
                 numbered: true,
             });
         }
-        let lost = all.lost.iter().find(|a| this(a));
-        Err(lost.map_or(String::new(), |a| a.missed(index)))
+        let over = all.over.iter().find(|a| this(a));
+        Err(over.map_or(String::new(), |a| a.missed(index)))
     }
 
     /// One audit line at once, then at most one a minute with the count since,
@@ -1302,7 +1311,7 @@ impl Pumped {
                 if let Some(reader) = &mut reader {
                     reader.note(&event);
                     if is_answer(&event) {
-                        reader.change(|asked| asked.unread = true);
+                        reader.change(|asked| (asked.answered, asked.unread) = (true, true));
                         answer = Some(event);
                         continue;
                     }
