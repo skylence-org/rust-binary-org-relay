@@ -1634,13 +1634,13 @@ go next; went "L5 a pane without a lane label is not a worker, and the orchestra
 # --direction keeps its meaning.
 tab 326 185 $(first 1); go next --direction down; went "L6 --direction splits the caller's pane, without a ratio" "o down;"
 # Every path that opens a pane.
-bd create lane-q --title "q" --body-file "$TMP/brief.md"; bd set-owner lane-q lane-q; bd set-status lane-q in_progress
+bd create lane-place --title "q" --body-file "$TMP/brief.md"; bd set-owner lane-place lane-place; bd set-status lane-place in_progress
 UQ=dddddddd-4444-4444-8444-444444444444
-bd comment lane-q "session: $UQ name=lane-q cwd=$RLANE"; transcript "$UQ" lane-q
-tab 326 185 $(first 2); dw --resume lane-q; went "L7 --resume" "w2 down;"
-tab 326 185 $(first 2); dw --name lane-q --todo lane-q --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; went "L7 --replacer" "w2 down;"
-tab 326 185 $(first 3); "$STUBBIN/herdr" pane rename w1:w3 "lane-q: lane-q"
-HERDR_STUB_AGENT_PANE=w1:w3 HERDR_STUB_CWD="$RLANE" dw --relaunch lane-q --model sonnet --keep-tier x --no-gauge; went "L7 --relaunch: placed after the reap" "w2 down;"
+bd comment lane-place "session: $UQ name=lane-place cwd=$RLANE"; transcript "$UQ" lane-place
+tab 326 185 $(first 2); dw --resume lane-place; went "L7 --resume" "w2 down;"
+tab 326 185 $(first 2); dw --name lane-place --todo lane-place --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; went "L7 --replacer" "w2 down;"
+tab 326 185 $(first 3); "$STUBBIN/herdr" pane rename w1:w3 "lane-place: lane-place"
+HERDR_STUB_AGENT_PANE=w1:w3 HERDR_STUB_CWD="$RLANE" dw --relaunch lane-place --model sonnet --keep-tier x --no-gauge; went "L7 --relaunch: placed after the reap" "w2 down;"
 tab 326 185 $(first 2); HERDR_STUB_START=timeout-once HERDR_STUB_REAP=w1:w2 go next
 went "L7 the retry looks again: w2 went during the first start" "w2 down;w1 right;"
 # Dispatches side by side: the label is there before the start, which can take 20 s.
