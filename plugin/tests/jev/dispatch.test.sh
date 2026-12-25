@@ -60,6 +60,10 @@
 # HERDR_STUB_UNNAMED=1: herdr has lost the lane's name (#60), `agent get` answers to a
 # pane id only. HERDR_STUB_PENDING=N: the first N `agent get PANE` say launch_pending;
 # after them the name is gone until an `agent rename`, or stays with HERDR_STUB_IDLED=1.
+# HERDR_STUB_TREE is a file with one tab as herdr keeps it, a tree of splits: `pane
+# layout` answers its rects, and split, rename and close change it. New panes are
+# w1:w1, w1:w2, ... HERDR_STUB_LAYOUT_FAIL=1 makes `pane layout` fail; HERDR_STUB_REAP
+# is a pane that goes during the first `agent start`.
 # HERDR_STUB_CWD is the cwd `agent get` reports (--relaunch). HERDR_STUB_PANE_FRAME
 # is what `pane read` prints (empty = unreadable frame).
 #
@@ -98,6 +102,23 @@ lock() { until ( set -C; : >"$HERDR_STUB_LOG.lock" ) 2>/dev/null; do sleep 0.02;
 unlock() { rm -f "$HERDR_STUB_LOG.lock"; }
 if [ "$1 $2" = "pane split" ]; then lock; echo "$*" >>"$HERDR_STUB_LOG"; splits=$(grep -c '^pane split' "$HERDR_STUB_LOG"); unlock
 else echo "$*" >>"$HERDR_STUB_LOG"; fi
+if [ -n "${HERDR_STUB_TREE:-}" ]; then
+  tree() { jq -c -L "$(dirname "$HERDR_STUB_LOG")" "$@" "$HERDR_STUB_TREE"; }
+  change() { tree "$@" >"$HERDR_STUB_TREE.t" && mv "$HERDR_STUB_TREE.t" "$HERDR_STUB_TREE"; }
+  opt() { printf '%s\n' "$args" | sed -n "s/.* --$1 \([^ ]*\).*/\1/p"; }
+  args="$*"
+  case "$1 $2" in
+    "pane layout") [ -z "${HERDR_STUB_LAYOUT_FAIL:-}" ] || { echo 'layout refused' >&2; exit 1; }; tree 'include "tree"; {result: {layout: {panes: rects}}}'; exit ;;
+    "pane list")   tree 'include "tree"; {result: {panes: (rows + .other)}}'; exit ;;
+    "pane split")
+      tree -e --arg p "$(opt pane)" 'include "tree"; any(rects[]; .pane_id == $p)' >/dev/null || { echo '{"error":{"code":"pane_not_found"}}' >&2; exit 1; }
+      r=$(opt ratio); change --arg p "$(opt pane)" --arg d "$(opt direction)" --argjson r "${r:-0.5}" 'include "tree"; split($p; $d; $r)'
+      tree '{result: {pane: {pane_id: "w1:w\(.n)"}}}'; exit ;;
+    "pane rename") p=$3; shift 3; change --arg p "$p" --arg l "$*" '.labels[$p] = $l'; exit ;;
+    "pane close")  change --arg p "$3" 'include "tree"; reap($p)' ;;
+    "agent start") [ -z "${HERDR_STUB_REAP:-}" ] || [ "$(grep -c '^agent start' "$HERDR_STUB_LOG")" -gt 1 ] || change --arg p "$HERDR_STUB_REAP" 'include "tree"; reap($p)' ;;
+  esac
+fi
 case "$1 $2" in
   "pane list")   if [ -n "${HERDR_STUB_PANES:-}" ]; then echo "$HERDR_STUB_PANES"; else echo '{"result":{"panes":[]}}'; fi ;;
   "pane split")  [ -n "${HERDR_STUB_SPLIT_FAIL:-}" ] && { echo 'split refused' >&2; exit 1; }; printf '{"result":{"pane":{"pane_id":"w1:p%X"}}}\n' $((8 + splits)) ;;
@@ -179,6 +200,19 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$STUBBIN/herdr"
+# The split tree of HERDR_STUB_TREE. Sizes as measured on herdr 0.9.5: the ratio is the
+# share the split pane keeps, rounded half up, and there is no border column.
+cat >"$TMP/tree.jq" <<'EOF'
+def rects($x; $y; $w; $h):
+  if .id then [{pane_id: .id, rect: {x: $x, y: $y, width: $w, height: $h}}]
+  elif .dir == "right" then (($w * .ratio + 0.5) | floor) as $k | (.a | rects($x; $y; $k; $h)) + (.b | rects($x + $k; $y; $w - $k; $h))
+  else (($h * .ratio + 0.5) | floor) as $k | (.a | rects($x; $y; $w; $k)) + (.b | rects($x; $y + $k; $w; $h - $k)) end;
+def rects: . as $s | .tree | rects(0; 0; $s.w; $s.h);
+def rows: .labels as $l | rects | map({pane_id, tab_id: "w1:t1", label: $l[.pane_id]});
+def split($p; $d; $r): .n += 1 | "w1:w\(.n)" as $new
+  | .tree |= walk(if type == "object" and .id == $p then {dir: $d, ratio: $r, a: ., b: {id: $new}} else . end);
+def reap($p): .tree |= walk(if type == "object" and .dir then (if .a.id == $p then .b elif .b.id == $p then .a else . end) else . end);
+EOF
 # board wrapper (#29, #31), put first on PATH per call. BOARD_STUB_FAIL is a comma list:
 # get makes every `board get` fail, get-once only the first one (marker file),
 # get-late every one after an `agent start`,
@@ -1534,6 +1568,85 @@ HERDR_STUB_PENDING=1 HERDR_STUB_IDLED=1 dw --resume lane-u60
 HERDR_STUB_SESSION=$I HERDR_STUB_UNNAMED=1 HERDR_STUB_AGENTS=$(un w1:p5 working "$I") dw --relaunch lane-u60 --model sonnet --keep-tier x --no-gauge
 [ $RC -eq 0 ] && grep -qx 'pane close w1:p5' "$HERDR_STUB_LOG" && [ "$(tsv "$I" 7)" = closed ] && ok "U5 --relaunch of an unnamed lane: its own pane is reaped" || bad "U5 relaunch" "rc=$RC err=$ERR"
 unset HERDR_STUB_CWD HERDR_STUB_PANES HERDR_STUB_LIST_LIVE
+echo "--- placement: beside the orchestrator (operator order 2026-12-25) ------"
+ORC=$HERDR_PANE_ID
+export HERDR_STUB_TREE="$TMP/tree.json"
+# tab W H [SPLIT...]: a tab with the orchestrator alone, then one worker for each
+# PANE:DIRECTION[:RATIO], where PANE is o or the number of a worker.
+tab() {
+  jq -n --arg o "$ORC" --argjson w "$1" --argjson h "$2" '{w: $w, h: $h, n: 0, labels: {($o): "orchestrator: x"}, other: [], tree: {id: $o}}' >"$HERDR_STUB_TREE"
+  shift 2; k=0
+  for s in "$@"; do
+    k=$((k + 1)); at=${s%%:*}; s=${s#*:}; r=${s#*:}; [ "$r" != "$s" ] || r=0.5
+    [ "$at" = o ] && at=$ORC || at="w1:w$at"
+    "$STUBBIN/herdr" pane split --pane "$at" --direction "${s%%:*}" --ratio "$r" --no-focus >/dev/null
+    "$STUBBIN/herdr" pane rename "w1:w$k" "old-$k: old-$k"
+  done
+}
+FOUR="o:right:0.4 1:right 2:down 1:down"   # what the rule makes of 326x185 with four workers
+first() { printf '%s\n' "$FOUR" | cut -d' ' -f"1-$1"; }
+# splits: where the panes of the last call went, "o right 0.4;w1 right;".
+splits() { sed -n 's/^pane split --pane \([^ ]*\) --direction \([a-z]*\)\( --ratio \([^ ]*\)\)\{0,1\} --no-focus.*/\1 \2 \4/p' "$HERDR_STUB_LOG" | sed -e "s/^$ORC /o /" -e 's/^w1://' -e 's/ $//' | tr '\n' ';'; }
+size() { "$STUBBIN/herdr" pane layout --pane "$ORC" | jq -r --arg p "$1" '.result.layout.panes[] | select(.pane_id == $p) | "\(.rect.width)x\(.rect.height)"'; }
+go() { dw --name "$@" --prompt hi --no-gauge --relay-to orch-x -- --permission-mode bypassPermissions; }
+# went LABEL SPLITS: the last call was good and split exactly there.
+went() { if [ $RC -eq 0 ] && [ "$(splits)" = "$2" ]; then ok "$1: $2"; else bad "$1" "rc=$RC want=$2 got=$(splits) err=$ERR"; fi; }
+
+tab 326 185; n=0
+for want in "o right 0.4;" "w1 right;" "w2 down;" "w1 down;" "w2 down;"; do
+  n=$((n + 1)); go "new-$n"; went "L1 326 columns, worker $n" "$want"
+done
+[ "$(size "$ORC")" = 130x185 ] && ok "L1 with five workers the orchestrator has 130 columns and its full height" || bad "L1 orchestrator" "$(size "$ORC")"
+# One of 2, 3 and 4 workers reaped, the next one comes.
+while read -r n gone want; do
+  # shellcheck disable=SC2046
+  tab 326 185 $(first "$n"); "$STUBBIN/herdr" pane close "w1:w$gone"
+  go next; went "L2 $n workers, w$gone reaped" "$want;"
+done <<'EOF'
+2 1 w2 right
+2 2 w1 right
+3 1 w2 right
+3 2 w3 down
+3 3 w2 down
+4 1 w4 down
+4 2 w3 down
+4 3 w2 down
+4 4 w1 down
+EOF
+tab 326 185 $(first 2); "$STUBBIN/herdr" pane close w1:w1; "$STUBBIN/herdr" pane close w1:w2
+go next; went "L2 every worker reaped: a first worker again" "o right 0.4;"
+# Too narrow for two panes of 80 columns beside each other.
+tab 150 185; n=0
+for want in "o down 0.6;" "w1 down;" "w2 down;"; do n=$((n + 1)); go "new-$n"; went "L3 150 columns, worker $n" "$want"; done
+[ "$(size "$ORC")" = 150x111 ] && ok "L3 150 columns: the orchestrator is split once and keeps 0.6 of the height" || bad "L3 orchestrator" "$(size "$ORC")"
+tab 199 185; go next; went "L3 199 columns: 0.4 of it is under 80" "o down 0.6;"
+tab 200 185; go next; went "L3 200 columns: 0.4 of it is 80" "o right 0.4;"
+tab 180 185 o:down:0.6; go next; went "L3 180 columns: the workers' row has room for two" "w1 right;"
+# The layout cannot be read.
+tab 326 185 $(first 2); HERDR_STUB_LAYOUT_FAIL=1 go next; went "L4 no layout, two workers: a worker is split" "w2 down;"
+tab 326 185; HERDR_STUB_LAYOUT_FAIL=1 go next; went "L4 no layout, no worker" "o right 0.4;"
+# Only the orchestrator's own tab counts.
+far() { jq -c '.other = [{pane_id: "w1:far", tab_id: "w1:t2", label: "far: far"}]' "$HERDR_STUB_TREE" >"$TMP/far.json" && mv "$TMP/far.json" "$HERDR_STUB_TREE"; }
+tab 326 185; far; go next; went "L5 a worker in another tab is not counted" "o right 0.4;"
+tab 326 185; far; HERDR_STUB_LAYOUT_FAIL=1 go next; went "L5 the same without a layout" "o right 0.4;"
+tab 326 185; "$STUBBIN/herdr" pane split --pane "$ORC" --direction right --no-focus >/dev/null
+go next; went "L5 a pane without a lane label is not a worker, and the orchestrator's own width counts" "o down 0.6;"
+# --direction keeps its meaning.
+tab 326 185 $(first 1); go next --direction down; went "L6 --direction splits the caller's pane, without a ratio" "o down;"
+# Every path that opens a pane.
+bd create lane-q --title "q" --body-file "$TMP/brief.md"; bd set-owner lane-q lane-q; bd set-status lane-q in_progress
+UQ=dddddddd-4444-4444-8444-444444444444
+bd comment lane-q "session: $UQ name=lane-q cwd=$RLANE"; transcript "$UQ" lane-q
+tab 326 185 $(first 2); dw --resume lane-q; went "L7 --resume" "w2 down;"
+tab 326 185 $(first 2); dw --name lane-q --todo lane-q --cwd "$RLANE" --replacer --no-gauge -- --permission-mode bypassPermissions; went "L7 --replacer" "w2 down;"
+tab 326 185 $(first 3); "$STUBBIN/herdr" pane rename w1:w3 "lane-q: lane-q"
+HERDR_STUB_AGENT_PANE=w1:w3 HERDR_STUB_CWD="$RLANE" dw --relaunch lane-q --model sonnet --keep-tier x --no-gauge; went "L7 --relaunch: placed after the reap" "w2 down;"
+tab 326 185 $(first 2); HERDR_STUB_START=timeout-once HERDR_STUB_REAP=w1:w2 go next
+went "L7 the retry looks again: w2 went during the first start" "w2 down;w1 right;"
+# Dispatches side by side: the label is there before the start, which can take 20 s.
+tab 326 185; go next
+awk '/^pane rename w1:w1 next$/ { l = 1 } /^agent start/ { exit !l }' "$HERDR_STUB_LOG" && ok "L8 the pane is labelled before the start: the next dispatch counts it" || bad "L8 label" "log=$(cat "$HERDR_STUB_LOG")"
+unset HERDR_STUB_TREE
 echo
 echo "dispatch-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

@@ -15,11 +15,11 @@
 #   args (--effort, --advisor, ...) and its waker registration are dropped
 #   unless repeated on the relaunch.
 #
-# With no --direction, placement is automatic: the first worker splits the
-# orchestrator pane DOWN, later workers split the last live worker pane
-# RIGHT, and after every 2 live workers a fresh row is seeded below the
-# orchestrator (rows of at most 2). An explicit --direction forces a legacy
-# split of the current pane and skips the layout logic.
+# With no --direction, placement is automatic and beside the orchestrator: the
+# first worker splits its pane RIGHT (it keeps 0.4 of the width and its full
+# height), later workers only split worker panes. The rule is place_pane in
+# pane-lib.sh. An explicit --direction forces a legacy split of the current pane
+# and skips the layout logic.
 #
 # Lane kind is claude (L11). The doctrinal defaults are filled in when you
 # did not pass them, so silence at dispatch cannot resolve to whatever the box
@@ -1167,39 +1167,10 @@ fi
 # Panes are launched by the herdr server and do NOT inherit this process's
 # environment (measured on herdr 0.7.5, 2026-07-28), so the board root and
 # PATH must ride the split explicitly or the worker resolves neither.
-# PLACEMENT (operator orders 2026-07-28): with no explicit --direction the
-# layout is automatic: the first worker splits the orchestrator pane DOWN;
-# later workers split the most recent live worker pane RIGHT; when the live
-# worker count is a multiple of 2 the row is full and a fresh row is seeded
-# by splitting the orchestrator DOWN again. Worker panes are recognized by
-# the '<name>: <todo>' label this script sets (bare '<name>' when the
-# dispatch had no --todo; orch* labels excluded); a
-# reaped pane drops out of the list, so the layout self-heals, no state file.
-if [ -n "$DIR" ]; then
-  set -- pane split --pane "$HERDR_PANE_ID" --direction "$DIR" --no-focus
-else
-  panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
-  sel=""
-  if [ -n "$panes_json" ]; then
-    sel=$(printf '%s\n' "$panes_json" | jq -r --arg self "${HERDR_PANE_ID:-}" '
-      [.result.panes[]
-       | select(.pane_id != $self)
-       | select((.label // "") | test("^[a-z][a-z0-9_-]*(: |$)"))
-       | select((.label // "") | test("^orch") | not)]
-      | "\(length) \(last | .pane_id // "")"' 2>/dev/null) || sel=""
-  fi
-  [ -n "$sel" ] || sel="0 "
-  n_workers=${sel%% *}
-  last_worker=${sel#* }
-  # command substitution strips the trailing space of "0 ", leaving sel="0":
-  # the suffix parse then yields last_worker="0", so clear it explicitly.
-  [ "$n_workers" -gt 0 ] 2>/dev/null || last_worker=""
-  if [ -n "$last_worker" ] && [ $((n_workers % 2)) -ne 0 ]; then
-    set -- pane split --pane "$last_worker" --direction right --no-focus
-  else
-    set -- pane split --pane "$HERDR_PANE_ID" --direction down --no-focus
-  fi
-fi
+# PLACEMENT (operator order 2026-12-25, in place of the one of 2026-07-28): beside
+# the orchestrator, by place_pane in pane-lib.sh, asked again for every split. An
+# explicit --direction splits the caller's own pane.
+set --
 if [ -n "$CWD" ]; then
   set -- "$@" --cwd "$CWD"
 elif [ -n "${PWD:-}" ]; then
@@ -1466,7 +1437,11 @@ START_LOG=$(mktemp) || {
 claim_todo
 ATTEMPT=1
 while :; do
-  split_json=$($HERDR "$@") || split_json=""
+  at=$HERDR_PANE_ID; dir=$DIR; ratio=""
+  [ -n "$DIR" ] || read -r at dir ratio <<EOF
+$(place_pane "$HERDR_PANE_ID" "$HERDR_WORKSPACE_ID")
+EOF
+  split_json=$($HERDR pane split --pane "$at" --direction "$dir" ${ratio:+--ratio "$ratio"} --no-focus "$@") || split_json=""
   pane_id=$(printf '%s\n' "$split_json" | jq -r '.result.pane.pane_id // empty' 2>/dev/null) || pane_id=""
   [ -n "$pane_id" ] || {
     [ -n "$OLD_PANE" ] && relaunch_failed "herdr pane split failed"
@@ -1474,6 +1449,9 @@ while :; do
     printf '%s\n' "$split_json" >&2
     exit 1
   }
+  # Labelled before the start, which can take a while: place_pane of the next
+  # dispatch knows a worker by its label.
+  $HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
 
   # A freshly split pane's shell needs a beat before `agent start` accepts it
   # (agent_pane_busy: "not an available shell"; hit live 2026-07-28). Retry with
@@ -1642,7 +1620,8 @@ if [ -n "$SID" ]; then
 fi
 
 # L18: label the pane too. The agent name carries sidebar identity while the
-# agent lives; the pane label outlives it, so a reaped lane stays legible.
+# agent lives; the pane label outlives it, so a reaped lane stays legible. Set
+# again after the start: whether `agent start` keeps the first one is not measured.
 $HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
 
 # org-waker (L6): a registered lane's settle, block, or death rings the
