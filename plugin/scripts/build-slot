@@ -94,7 +94,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$PPID" != 1 ]; then
 fi
 LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
 STALE="${BUILD_SLOT_STALE:-7200}"
-WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0; PRIO=""; REASON=""; QUICK=""
+WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0; PRIO=""; REASON=""; BS_QUICK=""
 USAGE="usage: build-slot [--priority REASON | --quick] <command> [args...] | build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ..."
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -103,7 +103,7 @@ while [ "$#" -gt 0 ]; do
     --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
     --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
     --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
-    --quick) QUICK=1; shift ;;
+    --quick) BS_QUICK=1; shift ;;
     -h|--help) echo "$USAGE"; echo "--quick is for work that ends within about 2 minutes: it goes before every normal call that has waited less than 2 hours. A command that ran longer than 3 minutes is not stopped, but reported at its end and logged as misclassified."; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched; a ps that does not take these options never gives a verdict."; exit 0 ;;   # it used to queue for the slot as a command
     *) break ;;
   esac
@@ -117,7 +117,7 @@ if [ -n "$PRIO" ]; then
   # tr, not grep: grep -E would accept a value with one matching line.
   case "$REASON" in ''|[._-]*) false ;; *) [ "$(printf '%s' "$REASON" | LC_ALL=C tr -cd 'A-Za-z0-9._-')" = "$REASON" ] ;; esac || { echo "build-slot: --priority takes a reason like release-0.7.1 ([A-Za-z0-9][A-Za-z0-9._-]*), got '$REASON'" >&2; exit 2; }
 fi
-if [ -n "$QUICK" ]; then
+if [ -n "$BS_QUICK" ]; then
   [ -z "$PRIO" ] || { echo "build-slot: --quick is not for --priority, which goes first already; pass one of the two" >&2; exit 2; }
   [ "$WORKER" -eq 0 ] || { echo "build-slot: --quick is not for --worker-check; a lane check keeps its normal place" >&2; exit 2; }
   # A leading zero would make it octal. The test fails for a number that is too big.
@@ -158,7 +158,7 @@ say_waiting() {
   # Program and first argument without their directories, nothing after them: the line
   # ends up in the log of a GitHub job, and the arguments can name a home path.
   who=$(ps -o etime= -o command= -p "$1" 2>/dev/null | LC_ALL=C awk 'NF > 1 { p = $2; sub(/.*\//, "", p); a = $3; sub(/.*\//, "", a); print "running for " $1 ": " substr(p (a == "" ? "" : " " a), 1, 160) }')
-  echo "build-slot: ${QUICK:+quick call, }waiting for $LOCK, $(((wnow - wmt) / 60)) min old (held by pid ${1:-unknown}${who:+, $who})" >&2
+  echo "build-slot: ${BS_QUICK:+quick call, }waiting for $LOCK, $(((wnow - wmt) / 60)) min old (held by pid ${1:-unknown}${who:+, $who})" >&2
   announced=1; said=$wnow
 }
 # Arrival order. Waiters used to race for the slot every 5 s, so who ran next
@@ -189,7 +189,7 @@ trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; t
 # normal one, and holds the word quick. No copy of this script reads a time out
 # of a name (they compare names, and age is the mtime), so older copies in the
 # queue give it the same place.
-if [ -n "$QUICK" ]; then REASON=quick; t="$QUEUE/$(($(date +%s) - $QHEAD)).$$"
+if [ -n "$BS_QUICK" ]; then REASON=quick; t="$QUEUE/$(($(date +%s) - $QHEAD)).$$"
 else t="$QUEUE/${PRIO:+0}$(date +%s).$$"; fi
 ( set -C; printf '%s' "$REASON" > "$t" ) 2>/dev/null && TICKET=$t
 [ -z "$PRIO" ] || [ -z "$TICKET" ] || echo "build-slot: queued with priority ($REASON)" >&2
@@ -351,14 +351,14 @@ while :; do
     # Test hook (marketplace #21): widen the window between the poll and the lock.
     [ -n "${BUILD_SLOT_TEST_PAUSE_BEFORE_LOCK:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_BEFORE_LOCK"
     leave_if_job_gone
-    [ -z "$QUICK" ] || start=$(date +%s)   # here, because nothing is added once the lock is taken
+    [ -z "$BS_QUICK" ] || start=$(date +%s)   # here, because nothing is added once the lock is taken
     mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null && break
   else
     # Not first: leave the lock alone, unless it is dead and the callers ahead
     # did not clear it. Queued callers used to race each other over a dead lock
     # (#23; two waiting builds ended with exit 4 on 2026-12-22 and 2026-12-23);
     # overdue and the claim keep them apart.
-    [ "$queued" -eq 1 ] || echo "build-slot: ${QUICK:+quick call, }queued behind earlier callers in $QUEUE" >&2
+    [ "$queued" -eq 1 ] || echo "build-slot: ${BS_QUICK:+quick call, }queued behind earlier callers in $QUEUE" >&2
     queued=1
     overdue || { sleep 5; continue; }
   fi
@@ -398,16 +398,20 @@ if [ -n "$MARKER" ]; then
   fi
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$MARKER"
 fi
-"$@"
+# In braces, so that the shell has read to the end before the command runs: this
+# file may be replaced meanwhile.
+{ "$@"
 rc=$?
-[ -n "$QUICK" ] || exit "$rc"
+[ -n "$BS_QUICK" ] || exit "$rc"
+# From here on no INT or TERM: the trap above would release the lock while the line
+# below is at it, and that line would then take the next caller's lock away.
+trap '' INT TERM PIPE
 # As in the trap; a function here would shadow a command of that name in "$@".
 [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
 # The slot is free. What follows may fail or take its time, the exit code stays:
 # a stderr that nobody reads any more must not end this shell either. Then bash 3.2
 # keeps the line it could not write and adds it to the next output, stdout or the
 # log. So each line has a subshell of its own, whose stdout is stderr.
-trap '' PIPE
 ran=$(($(date +%s) - start))
 [ "$ran" -gt "$QCAP" ] || exit "$rc"
 ( exec >&2; echo "build-slot: this --quick command ran $ran s, more than $QCAP s, so it was not quick; call it without --quick" )
@@ -416,4 +420,4 @@ QLOG="${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-quick.$(id -u).log"; arg=${2:-}
 what=$(printf '%s %s %s' "${PWD##*/}" "${1##*/}" "${arg##*/}" | LC_ALL=C tr -c '[:print:]' '?' | cut -c1-200)
 { [ ! -L "$QLOG" ] && { [ -f "$QLOG" ] || [ ! -e "$QLOG" ]; } &&
   ( printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${ran}s pid $$ $what" >> "$QLOG" ) 2>/dev/null; } || ( exec >&2; echo "build-slot: cannot log that in $QLOG" )
-exit "$rc"
+exit "$rc"; }
