@@ -7,6 +7,7 @@
 #
 # Run: bash plugins/herdr-agent-org/tests/gate/build-slot-lock.test.sh
 # BS_SH=dash (or bash) runs build-slot under that shell instead of sh.
+# BS_OLD=<path> is the older build-slot that queues beside a --quick call (66).
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,9 +24,9 @@ PIDS=""
 MAINPID=$$
 cleanup() { [ "$(sh -c 'echo $PPID')" = "$MAINPID" ] || return 0; for p in $PIDS; do kill "$p" 2>/dev/null; done; rm -rf "$TMP"; }
 trap cleanup EXIT
-export BUILD_SLOT_LOCK="$TMP/lock"
+export BUILD_SLOT_LOCK="$TMP/lock" BUILD_SLOT_MARKERS="$TMP/markers"
 unset GITHUB_ACTIONS   # CI sets it; the cases about a GitHub job (37 on) set it themselves
-mkdir -p "$TMP/bin"
+mkdir -p "$TMP/bin" "$BUILD_SLOT_MARKERS"
 cat >"$TMP/bin/cargo" <<'EOF'
 #!/bin/sh
 echo "cargo $*" >>"$CARGO_LOG"
@@ -1088,6 +1089,119 @@ for how in "old 1440" "young 0"; do
     ok "the waiting line names the holder, lock $1: said $n time(s)"
   else
     bad "waiting line, $1" "n=$n rc=$r1 err=$(cat "$Q/x.err")"
+  fi
+done
+echo "--- --quick: short work goes ahead, for a bounded time -------------------"
+# 64. A quick call goes before a normal one that came earlier, a priority call
+#     before both, and two quick calls keep their own order. The ticket holds the
+#     word quick, and both waiting lines say that the call is quick.
+holder; scene quick "$LIVE"
+call n1 "$ABLE"; P1=$CPID
+call q1 "$ABLE" --quick; P2=$CPID; word=$(cat "$Q/lock.queue"/*."$P2" 2>/dev/null)
+call q2 "$ABLE" --quick; P3=$CPID
+call p1 "$ABLE" --priority release-1; P4=$CPID
+sleep 4   # q1 was first until p1 came, q2 never was
+free; wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?; wait "$P4"; r4=$?
+if [ "$r1$r2$r3$r4" = 0000 ] && [ "$(ran)" = "p1 q1 q2 n1 " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "priority before quick, quick before an earlier normal call, two quick calls in arrival order"
+else
+  bad "quick order" "rc=$r1$r2$r3$r4 ran=$(ran) overlap=$(grep -c . "$Q/over.log") left=$(left) err=$(cat "$Q/q1.err")"
+fi
+if [ "$word" = quick ] && grep -q '^build-slot: quick call, waiting for ' "$Q/q1.err" && grep -q '^build-slot: quick call, queued behind ' "$Q/q2.err" && ! grep -q 'quick call' "$Q/n1.err" "$Q/p1.err"; then
+  ok "the ticket and the waiting lines of a quick call say quick, those of the others do not"
+else
+  bad "quick, said" "ticket=$word q1=$(cat "$Q/q1.err") q2=$(cat "$Q/q2.err") n1=$(cat "$Q/n1.err")"
+fi
+
+# 65. A normal call that has waited longer than the window is not overtaken, one
+#     that came later is.
+holder; scene window "$LIVE"
+call old "$ABLE"; P1=$CPID
+sleep 4
+call young "$ABLE"; P2=$CPID
+BUILD_SLOT_QUICK_HEAD=3 call q "$ABLE" --quick; P3=$CPID
+free; wait "$P1" "$P2" "$P3"
+if [ "$(ran)" = "old q young " ] && [ -z "$(left)" ]; then
+  ok "a quick call does not pass a normal one that has waited longer than BUILD_SLOT_QUICK_HEAD"
+else
+  bad "quick window" "ran=$(ran) left=$(left) err=$(cat "$Q/q.err")"
+fi
+
+# 66. Copies from before --quick wait in the same queue: same order, no overlap.
+#     BS_OLD names such a copy; otherwise it is 1.11.1 from git, or, in a checkout
+#     without that commit, this script itself.
+OLD="$TMP/build-slot-old"; what="1.11.1"
+if [ -n "${BS_OLD:-}" ]; then cp "$BS_OLD" "$OLD"; what=$BS_OLD
+elif ! git -C "$HERE" show d097e2d:plugin/scripts/build-slot >"$OLD" 2>/dev/null; then cp "$BS" "$OLD"; what="this script, 1.11.1 is not in this checkout"; fi
+holder; scene mixed "$LIVE"
+BS="$OLD" call o1 "$ABLE"; P1=$CPID
+call q1 "$ABLE" --quick; P2=$CPID
+BS="$OLD" call o2 "$ABLE"; P3=$CPID
+call n1 "$ABLE"; P4=$CPID
+free; wait "$P1"; r1=$?; wait "$P2"; r2=$?; wait "$P3"; r3=$?; wait "$P4"; r4=$?
+if [ "$r1$r2$r3$r4" = 0000 ] && [ "$(ran)" = "q1 o1 o2 n1 " ] && [ ! -s "$Q/over.log" ] && [ -z "$(left)" ]; then
+  ok "older copies of build-slot in the queue give a quick call the same place ($what)"
+else
+  bad "mixed versions ($what)" "rc=$r1$r2$r3$r4 ran=$(ran) overlap=$(grep -c . "$Q/over.log") left=$(left) err=$(cat "$Q/o1.err")"
+fi
+
+# 67-70. The cap. The watcher sleeps between its looks; this sleep notes its pid
+#     and makes a second last three, so that one left behind is seen.
+mkdir -p "$TMP/slow/my tree"
+printf '#!/bin/sh\necho $$ >>"$Q/sleeps.log"\n[ "$1" != 1 ] || set -- 3\nexec %s "$@"\n' "$(command -v sleep)" >"$TMP/slow/sleep"
+printf '#!/bin/sh\nn=0; until [ -e "$Q/go" ] || [ $n -ge 150 ]; do n=$((n + 1)); /bin/sleep 0.2; done\nexit 7\n' >"$TMP/slow/job.sh"
+chmod +x "$TMP/slow/sleep" "$TMP/slow/job.sh"
+awake() { while read -r p; do gone "$p" || echo "$p"; done <"$Q/sleeps.log"; }
+said() { grep -q 'still runs after' "$Q/q.err"; }
+QLOG="$BUILD_SLOT_MARKERS/skylence-build-quick.log"
+quick() { # CAP: a quick job.sh with a directory and an argument, in CPID
+  rm -f "$QLOG"; : >"$Q/sleeps.log"
+  ( cd "$TMP/slow/my tree" && Q="$Q" PATH="$TMP/slow:$PATH" BUILD_SLOT_QUICK_CAP="$1" BUILD_SLOT_LOCK="$Q/lock" exec $BS_SH "$BS" --quick "$TMP/slow/job.sh" /home/nobody/part --token=x ) >/dev/null 2>"$Q/q.err" & CPID=$!
+  PIDS="$PIDS $CPID"
+  within 10 test -s "$Q/sleeps.log"
+}
+scene cap; rm -rf "$Q/lock"
+quick 2
+within 15 said; c=$?
+logged=$([ -e "$QLOG" ] && echo early); alive=$(gone "$CPID" || echo yes)
+: >"$Q/go"; wait "$CPID"; r1=$?; up=$(awake)
+if [ "$c$r1" = 07 ] && [ "$alive" = yes ] && [ "$(grep -c . "$Q/q.err")" = 1 ] && ! grep -q 'nobody\|token\|my tree' "$Q/q.err"; then
+  ok "a quick command past the cap: one line on stderr, it is not stopped, its exit code is kept"
+else
+  bad "cap" "said=$c rc=$r1 alive=$alive err=$(cat "$Q/q.err")"
+fi
+if [ -z "$logged" ] && [ "$(grep -c . "$QLOG" 2>/dev/null)" = 1 ] && grep -qE "^20[0-9-]+T[0-9:]+Z [0-9]+s pid $CPID my tree job\.sh part$" "$QLOG"; then
+  ok "and one line in the log when it ends: time, seconds, pid, directory name, program and first argument"
+else
+  bad "misclassified log" "early=$logged log=$(cat "$QLOG" 2>/dev/null)"
+fi
+[ -s "$Q/sleeps.log" ] && [ -z "$up" ] && [ -z "$(left)" ] && ok "its watcher is gone when build-slot is" || bad "watcher after the cap" "awake=$up left=$(left)"
+
+scene short; rm -rf "$Q/lock"
+quick 60
+: >"$Q/go"; wait "$CPID"; r1=$?; up=$(awake)
+if [ "$r1" = 7 ] && [ -s "$Q/sleeps.log" ] && [ -z "$up" ] && [ ! -s "$Q/q.err" ] && [ ! -e "$QLOG" ] && [ -z "$(left)" ]; then
+  ok "a quick command below the cap: nothing said, nothing logged, no watcher left"
+else
+  bad "below the cap" "rc=$r1 awake=$up err=$(cat "$Q/q.err") log=$(cat "$QLOG" 2>/dev/null) left=$(left)"
+fi
+
+# 71. build-slot is killed while the quick command runs: the watcher sees it at
+#     its next look (three seconds here) and ends, and nothing is said after that.
+#     On TERM build-slot waits for the command, as for any other.
+for sig in KILL TERM; do
+  scene "stopped-$sig"; rm -rf "$Q/lock"
+  quick 5
+  kill -$sig "$CPID"
+  [ "$sig" = KILL ] || : >"$Q/go"
+  wait "$CPID" 2>/dev/null
+  if [ "$sig" = KILL ]; then sleep 7; fi
+  up=$(awake); n=$(grep -c . "$Q/sleeps.log"); sleep 4; m=$(grep -c . "$Q/sleeps.log")
+  : >"$Q/go"
+  if [ -z "$up" ] && [ "$n" = "$m" ] && ! said && { [ "$sig" = KILL ] || [ -z "$(left)" ]; }; then
+    ok "build-slot gets $sig: its watcher ends too"
+  else
+    bad "watcher, $sig" "awake=$up sleeps=$n,$m left=$(left) err=$(cat "$Q/q.err")"
   fi
 done
 echo
