@@ -2,18 +2,15 @@
 # for macOS (arm64, x64), Linux (static musl, x64, arm64) and Windows (x64,
 # static C runtime), refuses any binary that does not attest a clean build,
 # and attaches the binaries plus SHA256SUMS to a GitHub release. The
-# marketplace's relay-ctl downloads them.
+# marketplace's relay-ctl downloads them. A run started by hand
+# (workflow_dispatch) only builds and checks the five binaries: it publishes
+# nothing, also when it is started on a tag.
 name: Release
 
 on:
   push:
     tags: ['v*']
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.lock
-      - build.rs
+  workflow_dispatch:
 
 permissions:
   contents: read
