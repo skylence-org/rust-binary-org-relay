@@ -241,19 +241,20 @@ async fn main() {
         queue::db_path()
     );
     devices::start(port).await;
-    if !nudge::nudge_enabled() {
-        eprintln!("org-relay: nudge watchdog OFF (ORG_RELAY_NUDGE)");
-    } else if let Some(h) = nudge::nudge_helper() {
+    if nudge::nudge_enabled() {
+        let helper = nudge::helper_path();
         eprintln!(
             "org-relay: nudge watchdog on (poll {}s, grace {}s, cooldown {}s, helper {})",
             queue::NUDGE_POLL_S,
             queue::NUDGE_GRACE_S,
             queue::NUDGE_COOLDOWN_S,
-            h.display()
+            helper.display()
         );
-        nudge::spawn_nudge_watchdog(h);
+        nudge::spawn_nudge_watchdog(helper);
+    } else if cfg!(windows) {
+        eprintln!("org-relay: nudge watchdog OFF (Windows has no /bin/sh)");
     } else {
-        eprintln!("org-relay: nudge watchdog OFF — helper nudge-deliver not found beside the crate (set ORG_RELAY_NUDGE_HELPER)");
+        eprintln!("org-relay: nudge watchdog OFF (ORG_RELAY_NUDGE)");
     }
 
     // Retention: consumed rows are history the audit stream already carries.

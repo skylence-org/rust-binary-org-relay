@@ -768,6 +768,7 @@ fn a_device_sees_six_tools_and_gets_no_others() {
         assert!(status.get("db").is_none(), "{status}");
         assert!(status["build"].get("source_dir").is_none(), "{status}");
         assert!(status["nudge"].get("helper").is_none(), "{status}");
+        assert!(status["nudge"].get("error").is_some(), "{status}");
         assert!(laptop.call("relay_guide", json!({})).is_ok());
     }
     assert!(!relay.dir.join("relay-observability.json").exists());

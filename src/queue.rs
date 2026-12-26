@@ -1036,8 +1036,7 @@ pub fn op_sync(name: &str, args: &Value) -> Result<Value, OpError> {
                 json!({"db": db_path(), "queues": rows, "awaiting": awaiting_names(),
                       "awaiting_detail": awaiting_detail(),
                       "build": crate::build_info(),
-                      "nudge": {"enabled": crate::nudge::nudge_enabled(),
-                                "helper": crate::nudge::nudge_helper().map(|p| p.to_string_lossy().into_owned())}}),
+                      "nudge": crate::nudge::nudge_status()}),
             )
         }
         "relay_stats" => {
