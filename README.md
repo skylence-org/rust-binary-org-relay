@@ -13,7 +13,7 @@ moved here from `herdr-plugins/org-relay` in skylence-org/claudecode-jev-marketp
 `nudge-deliver`) stays in the marketplace and downloads the binary from this
 repo's GitHub releases. Every change to `src/`, `build.rs` or `plugin/` bumps
 the crate version (one version per build; the CI workflow, started by hand on
-a branch, checks it; a push to main starts CI without that check).
+a branch, checks it; a run on main skips that check).
 
 **Skills:** the herdr agent-org role skills live in
 `plugin/skills/<name>/SKILL.md` (each dir named after its frontmatter `name`),

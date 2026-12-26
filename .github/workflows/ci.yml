@@ -1,13 +1,11 @@
 name: CI
 
-# A push to main starts this. No pull request does. Start a run for a branch with
+# Runs only when started; no push and no pull request starts it. Start a run with
 #   gh workflow run ci.yml --ref <branch>
 # Each job takes one run per ref at a time and a running one is not cancelled; a
 # newer run replaces one that still waits. There is no group for the whole
-# workflow, so a slow job of one merge does not hold back the other jobs of the next.
+# workflow, so a slow job of one run does not hold back the other jobs of the next.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
