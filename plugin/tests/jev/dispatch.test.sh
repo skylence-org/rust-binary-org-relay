@@ -1809,6 +1809,15 @@ git -C "$G/good" worktree add -q "$G/stale" 2>/dev/null; rm -r "$G/stale"; mkdir
 link "$G/stale" "$G/good/.git/worktrees/gone"; tl "$G/stale"; asked "S1 an unpruned worktree path made again, the link names no worktree" "$NOCOPY"
 link "$G/stale" "$G/good/.git/worktrees/../../../other/.git"; tl "$G/stale"; asked "S2 the same, the link leads to another repo" "$NOCOPY"
 link "$G/good-wt" "$G/good/.git/worktrees/../../../other/.git"; tl "$G/good-wt"; asked "S3 a live worktree, its link rewritten to another repo" "$NOCOPY"
+# git takes the whole file as the path, drops CR and LF at its end and stops at a NUL. Two
+# links of the attacker's own, for the two readings: one to the admin folder, one to the other repo.
+A="$G/att"; mkdir "$A"; ADM="$G/good/.git/worktrees/good-wt"; OTH="$G/other/.git"
+ln -s "$ADM" "$A/l"; ln -s "$OTH" "$A/$(printf 'l\nx')"; printf 'gitdir: %s\nx\n' "$A/l" >"$G/good-wt/.git"
+tl "$G/good-wt"; asked "A1 a second line in .git" "$NOCOPY"
+ln -s "$ADM" "$A/$(printf 'c\r')"; ln -s "$OTH" "$A/c"; printf 'gitdir: %s\r\n' "$A/c" >"$G/good-wt/.git"
+tl "$G/good-wt"; asked "A2 a CR at the end of the link" "$NOCOPY"
+ln -s "$ADM" "$A/zz"; ln -s "$OTH" "$A/z"; printf 'gitdir: %s\000z\n' "$A/z" >"$G/good-wt/.git"
+tl "$G/good-wt"; asked "A3 a NUL in the link" "$NOCOPY"
 link "$G/good-wt" "$G/good/.git/worktrees/good-wt"; tl "$G/good-wt"; answered "S3 the link put right again: answered" default
 link "$G/other-wt" "$G/other/sub/.git/worktrees/other-wt"; tl "$G/other-wt"; asked "U1 a worktree of an untrusted repo, the link names a trusted subfolder of it" "$NOCOPY"
 link "$G/other-wt" "$G/other-wt2/.git/worktrees/other-wt"; tl "$G/other-wt"; asked "U2 the same, the link names a trusted sibling worktree" "$NOCOPY"
@@ -1828,6 +1837,13 @@ mkdir "$G/evil"; ln -s "$G/evil" "$G/lane"
 printf '#!/bin/sh\n[ "$1 $2" != "agent wait" ] || ln -sfn "%s" "%s"\nexec "%s" "$@"\n' "$G/good-wt" "$G/lane" "$STUBBIN/herdr" >"$TMP/swap"; chmod +x "$TMP/swap"
 HERDR_BIN_PATH="$TMP/swap" tl "$G/lane"; asked "E6 --cwd a symlink that leads to a real copy only after the start" "$G/evil $NOCOPY"
 split_in "$G/evil" && [ "$(tsv "$(started)" 4)" = "$G/evil" ] && ok "E6 the start and sessions.tsv have the folder of the start" || bad "E6 folder" "row=$(tsv "$(started)" 4) log=$(grep '^pane split' "$HERDR_STUB_LOG")"
+# No folder at the start: refused, also when a copy is there by the time of the check.
+ln -s "$G/nowhere" "$G/dang"; sed "s#$G/lane#$G/dang#" "$TMP/swap" >"$TMP/swap2"; chmod +x "$TMP/swap2"
+for d in dang none; do
+  sh "$PLUGIN/scripts/board" get lane-a | cat - "$SESS" >"$TMP/before"
+  HERDR_BIN_PATH="$TMP/swap2" tl "$G/$d"
+  [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -qF "'$G/$d' is not a folder" && [ ! -s "$HERDR_STUB_LOG" ] && sh "$PLUGIN/scripts/board" get lane-a | cat - "$SESS" | cmp -s - "$TMP/before" && ok "D --cwd $d is no folder: exit 2, nothing split, nothing filed" || bad "D $d" "rc=$RC keys=$keys out=$OUT err=$ERR"
+done
 L="$TMP/rlink"; ln -s "$RLANE" "$L"; T=lane-link; bd create $T --title "$T" --body-file "$TMP/brief.md"
 dw --name $T --todo $T --cwd "$L" --no-gauge -- --permission-mode bypassPermissions; I=$(started)
 [ $RC -eq 0 ] && split_in "$RLANE" && [ "$(tsv "$I" 4)" = "$RLANE" ] && sh "$PLUGIN/scripts/board" get $T | grep -qxF "session: $I name=$T cwd=$RLANE" && ok "E7 --cwd through a symlink: split, sessions.tsv and todo have the folder itself" || bad "E7 symlink" "rc=$RC err=$ERR row=$(tsv "$I" 4) log=$(grep '^pane split' "$HERDR_STUB_LOG")"
@@ -1845,12 +1861,13 @@ for d in "$G/evil" /nonexistent2; do
   rl /nonexistent "$d"; [ $RC -eq 2 ] && ! grep -qE '^pane (split|close)' "$HERDR_STUB_LOG" && ok "E9 $(basename "$d") is not the agent's folder: refused" || bad "E9 $d" "rc=$RC err=$ERR"
 done
 
-echo "--- a tab in the agent args (review of 1.11.4) -------------------------"
-for m in off none; do
+echo "--- a tab or newline in the agent args (review of 1.11.4) --------------"
+for m in off none newline; do
   T=lane-tab-$m; bd create $T --title "$T" --body-file "$TMP/brief.md"
-  case $m in off) flag="--code-mode off"; want="--env $CM=0 "; end="|off" ;; none) flag=""; want=""; end="" ;; esac
-  dw --name $T --todo $T --cwd "$RLANE" --no-gauge $flag -- --permission-mode bypassPermissions --append-system-prompt "$(printf 'a\ton')"; I=$(started)
-  [ "$(awk -F'\t' -v u="$I" '$3 == u' "$SESS" | cut -f7- | tr '\t' '|')" = "live|--permission-mode bypassPermissions --append-system-prompt a on --model sonnet --effort high$end" ] && ok "M3 $m: the tab is a space in sessions.tsv" || bad "M3 $m tsv" "rc=$RC err=$ERR row=$(awk -F'\t' -v u="$I" '$3 == u' "$SESS")"
+  case $m in none) flag=""; want=""; end="" ;; *) flag="--code-mode off"; want="--env $CM=0 "; end="|off" ;; esac
+  case $m in newline) arg=$(printf 'a\non') ;; *) arg=$(printf 'a\ton') ;; esac
+  dw --name $T --todo $T --cwd "$RLANE" --no-gauge $flag -- --permission-mode bypassPermissions --append-system-prompt "$arg"; I=$(started)
+  [ "$(awk -F'\t' -v u="$I" '$3 == u' "$SESS" | cut -f7- | tr '\t' '|')" = "live|--permission-mode bypassPermissions --append-system-prompt a on --model sonnet --effort high$end" ] && ok "M3 $m: one row in sessions.tsv, with a space there" || bad "M3 $m tsv" "rc=$RC err=$ERR row=$(awk -F'\t' -v u="$I" '$3 == u' "$SESS")"
   transcript "$I" $T; dw --resume $T
   [ $RC -eq 0 ] && [ "$(env_of)" = "$want" ] && ok "M3 $m: --resume has the mode of the start" || bad "M3 $m resume" "rc=$RC env=$(env_of) err=$ERR"
 done

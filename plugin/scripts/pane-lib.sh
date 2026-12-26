@@ -170,6 +170,10 @@ trusted_copy() {
     tc_src=$(toml_str source_root "$tc_mark")
   elif [ -f "$tc_dir/.git" ]; then
     tc_link=$(sed -n '1s/^gitdir: //p' "$tc_dir/.git" 2>/dev/null) || tc_link=""
+    # Only the form git writes, one line and no CR: git takes the whole file as the path,
+    # drops the line ends and stops at a NUL, so any other form can lead it elsewhere.
+    case "$tc_link" in *"$(printf '\r')"*) return 1 ;; esac
+    printf 'gitdir: %s\n' "$tc_link" | cmp -s - "$tc_dir/.git" || return 1
     case "$tc_link" in /*) ;; *) tc_link=$tc_dir/$tc_link ;; esac
     tc_adm=$(real_dir "$tc_link") || return 1
     tc_src=${tc_adm%/.git/worktrees/*}
