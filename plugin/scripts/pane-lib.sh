@@ -155,9 +155,13 @@ trust_key() { trust_scan "$1" | cut -f3; }
 # to be trusted in Claude Code's own file (read, never written), and to say itself that
 # DIR is its copy:
 #   skyrift    SOURCE/.skyrift is about SOURCE, has the source_id of the marker, and its
-#              workspaces_dir is the folder that DIR is directly in
-#   worktree   `git worktree list` of SOURCE has DIR
-# No git runs in DIR, whose config nobody has trusted yet.
+#              workspaces_dir is the folder that DIR is directly in. It has no list of its
+#              workspaces: everything put directly into that folder counts as a copy.
+#   worktree   the link leads to exactly SOURCE/.git/worktrees/ID, and the gitdir file in
+#              there leads back to DIR. A worktree deleted without a prune still has that
+#              file: its folder, made again with the same link, counts as the copy.
+# No git runs: DIR's config is not trusted yet, and GIT_DIR in the env could answer for
+# another repo.
 trusted_copy() {
   NOT_TRUSTED="$1 is not a skyrift workspace or a linked git worktree"
   tc_dir=$(real_dir "$1") || return 1
@@ -167,13 +171,15 @@ trusted_copy() {
   elif [ -f "$tc_dir/.git" ]; then
     tc_link=$(sed -n '1s/^gitdir: //p' "$tc_dir/.git" 2>/dev/null) || tc_link=""
     case "$tc_link" in /*) ;; *) tc_link=$tc_dir/$tc_link ;; esac
-    case "$tc_link" in */.git/worktrees/*) tc_src=${tc_link%/.git/worktrees/*} ;; *) return 1 ;; esac
+    tc_adm=$(real_dir "$tc_link") || return 1
+    tc_src=${tc_adm%/.git/worktrees/*}
+    [ "$tc_adm" = "$tc_src/.git/worktrees/${tc_adm##*/}" ] || return 1
   else
     return 1
   fi
   NOT_TRUSTED="its source '$tc_src' is no folder"
   tc_src=$(real_dir "$tc_src") || return 1
-  tc_cfg=${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json
+  tc_cfg=${CLAUDE_CONFIG_DIR:-${HOME:-}}/.claude.json
   NOT_TRUSTED="its source $tc_src is not trusted in $tc_cfg, or that file cannot be read"
   jq -e --arg r "$tc_src" '.projects[$r].hasTrustDialogAccepted == true' "$tc_cfg" >/dev/null 2>&1 || return 1
   NOT_TRUSTED="$tc_src does not have $tc_dir as its copy"
@@ -183,12 +189,9 @@ trusted_copy() {
       && [ "$(real_dir "$(toml_str source_root "$tc_src/.skyrift")")" = "$tc_src" ] \
       && [ "$(real_dir "$(toml_str workspaces_dir "$tc_src/.skyrift")")" = "$(dirname "$tc_dir")" ]
   else
-    git -C "$tc_src" worktree list --porcelain 2>/dev/null | (
-      while IFS= read -r tc_l; do
-        case "$tc_l" in "worktree "*) [ "$(real_dir "${tc_l#worktree }")" != "$tc_dir" ] || exit 0 ;; esac
-      done
-      exit 1
-    )
+    tc_back=$(head -1 "$tc_adm/gitdir" 2>/dev/null) || return 1
+    case "$tc_back" in /*) ;; *) tc_back=$tc_adm/$tc_back ;; esac
+    [ "$(real_dir "${tc_back%/.git}")" = "$tc_dir" ]
   fi
 }
 # The physical path of the absolute path $1, a folder; fails on anything else.
