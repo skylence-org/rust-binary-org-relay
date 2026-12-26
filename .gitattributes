@@ -1,0 +1,2 @@
+# cmd.exe reads batch files by CRLF line; an LF-only one can misparse.
+*.cmd text eol=crlf

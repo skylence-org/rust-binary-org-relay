@@ -1,0 +1,1852 @@
+#!/bin/sh
+# dispatch-worker: split a sibling pane, start a named agent, send a pointer
+# prompt, and report what the agent actually came up as.
+#
+# Usage:
+#   dispatch-worker --name NAME [--kind KIND] [--cwd PATH] [--direction right|down] \
+#                   [--todo SLUG] [--prompt TEXT] [--timeout MS] [--model M] [--relay-to ORCH] \
+#                   [--wake-target ORCH] [--beat-note TEXT] [--upgrade-reason TEXT] [--no-gauge] \
+#                   [--keep-tier TEXT] [--accept-trust|--no-accept-trust] [--code-mode on|off] \
+#                   [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
+#   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
+#                   [--todo SLUG] [--cwd PATH] [--accept-trust|--no-accept-trust] [--code-mode on|off] [-- agent-args...]
+#   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
+#   dispatch-worker --resume SLUG [--name NAME] [--session UUID] [--prompt TEXT] [--accept-trust|--no-accept-trust] [--relay-to ORCH]
+#   --relaunch carries only what is passed again and the --code-mode of the old
+#   lane: its other agent args (--effort, --advisor, ...) and its waker
+#   registration are dropped unless repeated on the relaunch.
+#
+# With no --direction, placement is automatic and beside the orchestrator: the
+# first worker splits its pane RIGHT (it keeps 0.4 of the width, at least 80
+# columns, and its full height; under 160 columns the worker goes below it), later
+# workers only split worker panes. The rule is place_pane in pane-lib.sh, one
+# dispatch at a time in a workspace. An explicit --direction forces a legacy split
+# of the current pane and skips the layout logic.
+#
+# Lane kind is claude (L11). The doctrinal defaults are filled in when you
+# did not pass them, so silence at dispatch cannot resolve to whatever the box
+# happens to be installed at (marketplace#32; 0.1.11: the box's settings.json
+# effortLevel and advisorModel leaked into lanes, [LAW-FRICTION: L17] on
+# i56-ra-channel):
+#   no --model  -> --model sonnet (--reviewer: --model opus)
+#   no --effort -> the model's own default effort (1.9.0): haiku -> medium,
+#                  sonnet, opus, fable -> high, anything else -> medium.
+#                  Measured (Anthropic, Opus/Sonnet 5.5): Sonnet at medium
+#                  scored 7-15 points below its high; Haiku at low skips
+#                  checks; Opus xhigh bought ~1 point for ~2.5x the cost.
+#   no --advisor -> the pane gets CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1, so a box
+#                   default advisorModel never reaches the lane (Claude Code has
+#                   no flag that turns the advisor OFF; --advisor <m> only turns
+#                   it on; the env var is undocumented, probed on 2.1.332)
+# Asking for anything above that default REQUIRES --upgrade-reason: a model
+# above sonnet (opus, fable; opus is the default for --reviewer), or an effort
+# above the chosen model's default. The reason is filed on the lane todo as
+# [MODEL: ...] / [EFFORT: ...] per L17.
+# --reviewer marks a reviewer lane (L10): opus at high is its default; a
+# reviewer below opus (sonnet for a small or mechanical diff) needs
+# --keep-tier "<why>", filed as [TIER-KEPT: ...].
+# An --advisor <m> in the agent args is likewise above the default (none) and
+# requires --upgrade-reason; it is filed on the lane todo as [ADVISOR: ...].
+#
+# RELAY TARGET (0.1.11): the pointer names the exact relay_send `to=` for the
+# close-out: the orchestrator's RELAY name, the agent= of its relay_await,
+# which need not be any herdr agent name (review I3: the binary-skyline
+# orchestrator pane has herdr name null). --relay-to NAME, else
+# $HERDR_ORG_RELAY_TO (exported in the pane shell at Board bootstrap). The
+# caller pane's herdr agent name is only a stderr note when it differs;
+# --wake-target is never a fallback (it is a herdr name too). Unresolved warns
+# on stderr and the pointer says "the orchestrator's relay name ... from the
+# brief" (relay 2079 went to a native session name and sat unread ~1h).
+# A relay name that resolves to nothing is REFUSED (exit 2, before any split)
+# when herdr lists a live agent named `orchestrator` in another workspace:
+# relay names are box-wide, so this worker's close-out would land in that
+# org's queue. The message names the workspace; the fix is --relay-to
+# orch-<org> (#23). With no such agent the warning above is all there is.
+#
+# LAUNCH BUDGET (0.1.11): herdr types `claude <args> '<pointer>'` into the pane
+# shell: bare `claude`, the plain args as given, the pointer single-quoted
+# with each ' as '\'' (captured live 2026-11-30, herdr 0.7.5, through zsh
+# preexec in a probe pane: 173 bytes, equal to launch_len; pinned in
+# tests/jev/dispatch.test.sh, review M6), and the macOS tty input limit is
+# 1024 bytes: a pty probe (executed 2026-11-30) delivered a typed 1023-byte
+# line plus its newline, and nothing at all for 1024, 1025 or 1100 bytes plus
+# newline.
+# Live, the ~1070-byte replacer line truncated at ~1058 with its quote
+# unclosed, identically on every attempt (lore 565), so claude never started
+# (`timed out waiting for agent startup`). Pointers name the board command
+# once, and a DEFAULT pointer whose launch line is over $DISPATCH_LAUNCH_MAX
+# bytes (default 900) is filed on the todo as a **[POINTER]** comment and a
+# short one that points at it is launched; a custom --prompt over budget, or
+# one with no --todo, is refused (exit 2, review M3). That budget is the
+# fix. A start that fails never closes a pane herdr says holds an agent
+# (herdr 0.9.5, #21): see START OUTCOMES below. The interrupt trap still
+# ends the start client and closes the pane it split, best-effort (never on
+# SIGKILL).
+#
+# START OUTCOMES (1.10.4, #21; 1.10.19, #36): `herdr agent start` waits for
+# "ready for input", but the pointer rides the launch arguments, so the worker is
+# busy from its first second and herdr would hold the call until --timeout. The
+# start therefore runs in the background while `herdr agent list` is read about
+# once a second:
+#   herdr lists the agent in this pane (by pane_id) as working: started. The start
+#     client is ended, the agent is renamed when herdr left it unnamed, exit 0.
+#     This is the normal case: no marker, no saved frame, start_note empty. idle
+#     alone does not end the wait.
+# When the start call ends by itself first, success is success, and a failure
+# (a timeout, or agent_not_ready while the folder-trust dialog is up) is judged
+# by herdr's own agent list, never by the exit code alone:
+#   herdr lists an agent in the pane (working or idle): started. No retry, no
+#     close, exit 0 (submit=launch-arg once it is working).
+#   agent_not_ready (trust dialog): the pane stays open and the trust path
+#     below runs: an answered dialog is re-checked; an unanswered one is
+#     state=trust-prompt and the hint, exit 3.
+#   the visible frame shows a live agent herdr does not list, or herdr lists
+#     one in another state (blocked, ...): started, unconfirmed. Pane kept,
+#     exit 3.
+#   herdr confirms NO agent in the pane and the frame shows none: the old
+#     path. A timed-out first attempt closes the pane and retries ONCE in a
+#     fresh split ([DISPATCH-RETRY]); a second one files [DISPATCH-FAILED].
+#   herdr cannot be asked (agent list unreadable): the pane is left open and
+#     named, nothing is retried, exit 1. A retry could start a second worker
+#     on the same todo.
+#     That holds for every start failure, not only a timeout: when herdr
+#     cannot vouch that a pane is empty, the pane stays open, whatever the
+#     start error said.
+# CLAIM TIMING (#27, #29, #31): the todo is claimed (owner, in_progress) before the
+# start, so every outcome below that ends started keeps the claim: exit 0, exit 3,
+# and exit 1 when herdr cannot be asked (STARTED=1: a worker may be running
+# there). Every other exit restores the todo's prior status and owner, unless the
+# board no longer shows this dispatch's claim, or cannot be read (one stderr line
+# then gives the prior status and owner), or herdr lists a live agent of this
+# name in a pane other than this dispatch's split. Never a blind claim: a todo
+# whose `board get` fails twice (and whose file exists, or whose `board path` is
+# empty or fails) is not claimed at all, one warning names it, and the dispatch
+# goes on unclaimed (claim it by hand). A claim whose set-status fails gives the
+# owner back at once and counts as unclaimed; "owner rolled back" is printed only
+# when that write landed, and when it fails the warning and a
+# [CLAIM-ROLLBACK-FAILED] comment on the todo say how to restore the owner (a
+# guarded command, or manual steps; see below). The restore fails CLOSED: when
+# `herdr agent get` fails with anything but agent_not_found (herdr cannot be
+# asked), the claim is kept and
+# [CLAIM-KEPT: herdr unreadable at release, verify the lane by hand] is filed; a
+# stale claim shows on the board, a todo restored under a running worker does not.
+# The [CLAIM-KEPT] note is filed only while the board still shows this dispatch's
+# claim (in_progress, owner == name); when another lane holds the todo by then, or
+# the board cannot be read, stderr says which and nothing is filed. The restore
+# command in [CLAIM-ROLLBACK-FAILED]
+# is guarded: it gives the owner back only while the owner is still this name and the status
+# is still the snapshot's. For an in_progress snapshot no command is filed (that state equals a
+# re-dispatch of the name): the comment gives manual steps instead.
+# The 10 s waits for herdr to release the name (after the --relaunch reap and
+# before the retry) warn once and file [NAME-RELEASE-TIMEOUT] naming the pane herdr
+# still binds when they give up; the dispatch goes on as before.
+# A started-but-unconfirmed pane (exit 3) still gets the post-start bookkeeping
+# (pane label, lane marker, waker, and `herdr agent
+# rename` when herdr left the agent unnamed) plus a [DISPATCH-RECOVERED] note
+# on the todo: that marker means "look at this", so it is filed on exit 3 only.
+# An exit-0 recovery (herdr lists the agent working or idle) files no marker;
+# start_note in the JSON and a stderr line carry the detail. The visible frame
+# of every start timeout is saved to a fresh mktemp file, $DISPATCH_FRAME_DIR
+# (default /tmp)/dispatch-worker-<pane>.XXXXXX (":" -> "_"), never to a fixed
+# name a pre-placed symlink could redirect; the stderr line and the board
+# filing name the actual path.
+# --timeout only bounds herdr's readiness check (default 20000, was 60000):
+# a worker that is listed working ends the wait before it, and the verdict above
+# does not depend on it, so a longer wait buys nothing.
+# After a failed start with no agent listed yet, herdr's list is polled for up to
+# $DISPATCH_SETTLE_SECS (default 10) seconds before the pane may be closed. Not
+# polled: agent_not_ready, and a usage error, which no late agent can explain.
+# herdr 0.9.5's usage errors, matched as written: the codes invalid_agent_name
+# and agent_pane_not_found (stdout JSON, rc 1) and the plain text
+# "unsupported interactive agent kind" (rc 2). An unknown agent ARGUMENT is not
+# one: herdr passes it through to claude. Every other failure, agent_name_not_found
+# and timeout included, may still be an agent that registers a beat later.
+#
+# EXIT CODES: 0 started (the JSON says submit=launch-arg or
+# launch-arg-unconfirmed), 1 failed (pane closed, or left open and named when
+# herdr could not be asked), 2 usage or refusal, 3 started but unconfirmed,
+# and always 3 when state=trust-prompt, after a herdr-successful start and
+# after agent_not_ready alike: the pane needs operator action.
+#
+# TIER GAUGE (herdr-agent-org): with --todo, the brief is measured once by
+# scripts/tier-gauge (one Jev request: work tier, risk, brief-template lint)
+# before the pane is split. A cheap tier (--model haiku) on a
+# brief the gauge reads as not mechanical is REFUSED (exit 2), the same hard
+# stop as a missing --upgrade-reason. A HARD brief on a non-top tier
+# (verdict line `upgrade=advised`) also stops before any pane exists, until
+# the orchestrator chooses: --model opus --upgrade-reason "<why>" (files
+# [MODEL: ...]) or --keep-tier "<why>" (files [TIER-KEPT: model=<m>
+# brief_tier=<tier>, <why>]).
+# The gauge never auto-upgrades. A missing template item only warns. The
+# verdict line is filed on the todo as
+# [TIER-GAUGE: ...]. Jev unavailable (no TYPESAFE_API_KEY) means ungauged and
+# the dispatch proceeds as before. --no-gauge skips it; file the L13 reason.
+# No key anywhere (env TYPESAFE_API_KEY, the key file, the macOS Keychain, the
+# places jev looks) on a gauged dispatch prints `dispatch-worker: WARNING:
+# TYPESAFE_API_KEY is not set ...` on stderr, and the [TIER-GAUGE: ...] filing
+# (and the JSON's gauge) end in reason=no-key, so an ungauged lane says why
+# (#23). JEV_DISABLE=1 and JEV_STUB_ANSWERS are deliberate, not missing keys.
+#
+# RELAUNCH (change a just-started worker's model without a composer /model):
+# --relaunch NAME reaps that lane's current pane and starts the same agent
+# name in the same lane tree (the agent's cwd unless --cwd) with the same
+# todo (its '<name>: <todo>' pane label unless --todo) and the default launch
+# pointer. --model M is shorthand for `-- --model M`; with no agent args the
+# relaunch passes --permission-mode bypassPermissions. An upgrade needs
+# --upgrade-reason ([MODEL: ...]); anything else needs --keep-tier
+# ([TIER-KEPT: model=<m> brief_tier=ungauged|<tier>, <why>]); both file [RELAUNCH: <old pane> -> <new
+# pane>, <why>]. Refused when the todo is verified/complete or the lane tree
+# is missing.
+#
+# SESSIONS (1.10.22, marketplace#20): every claude start gets its own
+# --session-id <uuid> from this script, so a killed or parked lane can come back
+# with its context. An agent arg --session-id names the id of the first start;
+# --resume, -r, --continue and -c keep the session they pick, and nothing is
+# added. No uuidgen and no /proc/sys/kernel/random/uuid: no id, one line on
+# stderr, and the start goes on without one. Before each start the script files
+# `session: <uuid> name=<agent> cwd=<lane tree>` on the todo and adds one
+# tab-separated line to $HERDR_ORG_ROOT/sessions.tsv:
+#   slug  name  uuid  cwd  pane  started(UTC)  state  args  [code mode]
+# (slug is - without --todo; cwd has its symlinks resolved, as the start has; args are
+# the agent args without --session-id, a tab or newline in them is a space; the last
+# field, on or off, is there only when --code-mode was passed).
+# state: starting, live, failed (no agent came up: never resumed), unknown (herdr
+# could not be asked), closed (reaped by --relaunch). An id is used for one start
+# only: a busy-pane retry, a retry in a fresh split and a --relaunch each get
+# their own id and line.
+#
+# PARK (1.10.22, marketplace#20): --park NAME closes the pane of an idle lane that
+# waits on something outside it, and leaves todo status, owner and lane tree
+# alone. It files
+# `[PARKED-SESSION: uuid=<id> name=<agent> cwd=<tree>] <why>`, puts the session in
+# state parked, closes the pane, and waits until herdr no longer lists the name.
+# The id has to be proven: herdr's .agent_session.value of that pane equals the
+# last `session:` line of NAME on the todo, else --session UUID says which of the
+# two it is. Never the newest file of a folder: a reviewer shares the lane tree. Refused
+# (exit 2) with nothing changed: an agent herdr does not list as idle, done or
+# blocked, one the relay daemon has under `awaiting` (it waits for a message, and
+# herdr shows it as idle; no answer from the daemon at ORG_RELAY_PORT within 2 s: one
+# line on stderr, and on), a list that cannot be read, a verified or complete todo (reap it), the
+# caller's own pane, and a pane not labelled 'NAME: <todo>' in this workspace. A
+# pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
+# todo, state park-failed. The status is read once more right before the close: an
+# agent that went to work meanwhile keeps its pane (exit 1, [PARK-FAILED], live).
+#
+# RESUME (1.10.22, marketplace#20): --resume SLUG brings the agent of that todo back
+# with its context: `claude --resume <uuid>` in the lane tree, in a split of the
+# caller's workspace, with the name, the label, the env and the agent args of the
+# first start (from sessions.tsv; without a line there, the last model and effort
+# in the transcript). The session is the last one the todo's comments name, as
+# [PARKED-SESSION] or as `session:` line, leaving out the ids whose start failed.
+# It comes back only when the todo leaves one candidate: with sessions of more than
+# one agent on it (a worker and its reviewer) --name NAME has to say which one, and
+# without --name the one agent there is has to be called SLUG. A dispatch makes the
+# agent it starts the owner of the todo, a reviewer too. --resume never changes an
+# owner: only a todo without one gets the agent that comes back, and never a
+# reviewer. Only the names rev-* and revN-* are known as reviewers. A comment line
+# after that session that starts with `session:` or holds PARKED-SESSION and cannot
+# be read (no id, no name=, in the middle of a line) may name a newer one: refused,
+# the line quoted. --session UUID says which session it is, with --name when no line
+# has a name for it; that id has to be in the comments or its transcript has to
+# start with this todo's pointer, and sessions.tsv must not have it on another todo.
+# It files [RESUMED: <pane>] and sets state live. Default prompt: read the
+# comments since you were parked and your relay_inbox, and go on. No --fork-session, so the id stays
+# valid for the next park; a resume whose start fails puts the old state back.
+# Refused (exit 2, nothing split): the name or the session is live, or a pane of the
+# workspace labelled '<anyone>: SLUG' holds an agent; the message says to park or
+# reap that agent first. The other refusals print the --replacer command: herdr's
+# lists cannot be read; the lane tree or the transcript
+# (~/.claude/projects/*/<uuid>.jsonl) is missing; the first pointer in the
+# transcript names another todo; the todo is verified or complete.
+#
+# NAME (1.11.2, #60): herdr 0.9.5 holds a started agent as launch_pending until it sees
+# it idle, and gives the launch up, name included, when --timeout runs out before that:
+# a first turn longer than --timeout ends without a name, and a rename is refused until
+# then. A resumed agent goes straight to work, so --resume stays until the launch is no
+# longer pending (--timeout + 5 s at most, 25 s by default) and names the agent again.
+# One that is blocked on a question is not waited for: herdr then sets no deadline and
+# the name stays. A fresh start does not wait. When herdr knows no agent NAME, --park
+# and --relaunch take the ONE agent without a name that has the last `session:` id of
+# NAME on the todo; that todo has to be in_progress, and all their other rules stay. No
+# such agent, two of them, or one with another name: exit 2, nothing closed.
+#
+# CODE MODE (1.11.4): --code-mode on|off sets CLAUDE_CODE_EXPERIMENTAL_CODE_MODE to 1
+# or 0 in the worker's pane, anything else is exit 2. Without the flag nothing is set
+# and the machine's setting counts. A 0 in one place wins over a 1 in another: off
+# holds against a 1 in the user settings, on does not against a 0 there. claude
+# resumes a Code Mode session only with Code Mode on, so --resume sets what the
+# session was started with and refuses the flag, and --relaunch keeps it unless the
+# flag is passed. A --replacer is a new agent: pass the flag again. On a machine where
+# nobody has confirmed Code Mode yet, claude asks before the first such session and the
+# worker stands still: submit=launch-arg-unconfirmed, and stderr names the question (by
+# the wording in Claude Code's docs, not seen live). No key is sent to it.
+#
+# A Claude lane worker also needs full-auto args, which are NOT applied for you:
+#   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
+#     -- --permission-mode bypassPermissions
+#
+# The --cwd should be the lane tree the orchestrator already created MCP-first
+# (skyline_workspace_create with an absolute from_path), not a bare checkout. One that
+# is no folder is refused: exit 2, nothing split or filed.
+#
+# Requires HERDR_ENV=1. Prints a JSON summary on stdout.
+# Also labels the new pane "<name>: <todo>" so the lane stays identifiable in
+# the sidebar after its agent is reaped (L18).
+# Board side-effects when --todo is set: set-owner and set-status in_progress,
+# made BEFORE `herdr agent start` (after a snapshot of the todo's status and
+# owner), never after it returns: a start can block for minutes, and a late write
+# set a lane the orchestrator had already verified back to in_progress (#27).
+# A dispatch that does not end started (every failure exit after the claim)
+# restores the snapshot, only while the board still shows this dispatch's claim
+# (owner == name, in_progress). Applies to a fresh dispatch, --replacer and
+# --relaunch alike; a todo already owned by name and in_progress is a no-op claim.
+# Then the upgrade filing when there is one.
+# After the launch, dispatch-worker waits up to 15s for the agent to reach
+# working and reports submit=launch-arg|launch-arg-unconfirmed in the JSON
+# summary; unconfirmed means read the pane, then reap and re-dispatch (L11).
+# FOLDER TRUST: a lane tree Claude Code has never seen opens on its trust dialog
+# ("Trust this folder?", "Trust this repository?", or the older "Quick safety
+# check ... one you trust?"; the wordings are the list in pane-lib.sh). Trust is
+# per directory; a parent's entry does not inherit. A trust dialog that is not in
+# the list gets no key, with or without --accept-trust: state=trust-prompt,
+# trust=unknown, exit 3, and stderr quotes its title. For a dialog that is in
+# the list the summary reports state=trust-prompt and
+# trust=prompt, exit 3, unless it is answered, and accepted_by says why it was:
+#   flag      --accept-trust was passed
+#   default   (1.11.4, operator request 2026-12-25) no flag was, and the lane folder is a
+#             copy of a repo that is trusted in Claude Code's own file (.claude.json in
+#             $HOME or $CLAUDE_CONFIG_DIR, only read): a skyrift workspace, or a linked git
+#             worktree (trusted_copy, pane-lib.sh). Everything put directly into a trusted
+#             repo's workspaces folder counts as its copy. So does the folder of a deleted
+#             worktree that somebody makes again: prune worktrees you delete. The branch in
+#             it is not looked at: for a lane on code from somebody else, pass
+#             --no-accept-trust.
+# --no-accept-trust: never answered. Both flags: exit 2.
+# It is answered with content-free keys only, the
+# one L11 exception besides esc, chosen from the frame: `enter` ONLY while the
+# frame shows the listed row that trusts ("❯ Yes, I trust this folder" or "❯ Yes,
+# I trust this repository") as selected; while "❯ No, exit" is
+# selected, the key that moves toward Yes (`up` when Yes is listed above No,
+# else `down`), and when the selection does not move, ONE retry with the
+# opposite key (it covers a lost key, an unsupported key name, and a list that
+# wraps; `up` as a herdr key name is by reading, `down` was used live); no key
+# at all while neither line shows as selected. At most two moves. Every
+# decision reads a SETTLED frame, two identical consecutive reads 0.5 s apart,
+# so a transient ❯ Yes painted between two queued moves never earns an enter
+# (review M1), and enter is never sent after the second, flipped move: a
+# settled Yes then can be the first key's repaint with the flipped key still
+# queued (review M1-r2). Reports trust=accepted once enter went to a selected
+# Yes, and trust=unconfirmed when it never did (enter not sent). When the agent
+# does not reach working after that enter, the frame is read once more: a trust
+# dialog that is up then gets no further key, state=trust-prompt, exit 3, with
+# trust=unknown (not in the list) or trust=unconfirmed (stderr says enter was sent).
+# agent_not_ready (herdr 0.9.5): herdr refuses the start at once while the
+# dialog is up. The pane is kept and this same trust path runs on it.
+# The default pointer carries the exact board command for the lane
+# (env HERDR_ORG_ROOT=<root> <abs>/board), so a worker's skyline-routed
+# shell, which has neither scripts/ on PATH nor HERDR_ORG_ROOT, can paste it.
+# REPLACER (marketplace#11): --replacer swaps the default pointer for the
+# replacer/bounce pointer: the lane tree's tip (git -C <cwd> rev-parse --short
+# HEAD), the exact board command, the herdr-replacer skill, and, on a bounce,
+# the round, with the order to implement ONLY that bounce comment's FIXES.
+# It needs --todo and a --cwd that is a git tree, and refuses --prompt
+# (exit 2). --bounce N (1, 2 or 3) names the round; without it the round is
+# `tier-gauge --todo <slug> --round-only`, the parser the gauge itself uses:
+# the LAST comment whose first line starts with `**[BOUNCE r/n]` or
+# `[BOUNCE 4 / ESCALATION]`, after the board's own `## Comments`. Round 4
+# points at the ESCALATION comment. No bounce comment omits the clause; a
+# failing tier-gauge or a detected round outside 1-4 warns and omits it.
+# Every other flag applies unchanged; the JSON summary adds replacer, tip,
+# bounce.
+# The lane is also appended to this session's org-stop-gate marker, so a
+# dispatch run from inside a script is not invisible to the gate.
+# With --wake-target (or HERDR_ORG_WAKER_TARGET set) and the org-waker herdr
+# plugin installed, the lane is registered so its settle, block, or death
+# rings the conductor (L6); optional --beat-note TEXT is stored with the
+# registration and appended to every wake ring as `NOTE: <text>`.
+# Absent wake-target or plugin, dispatch proceeds unregistered.
+set -eu
+
+HERDR="${HERDR_BIN_PATH:-herdr}"
+NAME=""
+KIND="claude"
+CWD=""
+DIR=""   # empty = place_pane (pane-lib.sh) says which pane is split, and how
+TODO=""
+PROMPT=""
+TIMEOUT="20000"
+UPGRADE_REASON=""
+WAKE_TARGET="${HERDR_ORG_WAKER_TARGET:-}"
+BEAT_NOTE=""
+EXTRA_ARGS=""
+NO_GAUGE=0
+TRUST_FLAG=""   # --accept-trust or --no-accept-trust; empty = trusted_copy (pane-lib.sh) decides
+TRUST_BY=""     # flag or default: why the trust dialog may be answered
+CODE_MODE=""    # on or off; empty = the machine's setting
+SETTLE_SECS="${DISPATCH_SETTLE_SECS:-10}"
+RECOVERED=""   # token: why a failed start was adopted as a started pane
+LIVE_STATUS=""
+LIVE_NAME=""
+LIVE_OK=0
+START_ERR=""
+why=""; why_txt=""; have=""; seen=""
+KEEP_TIER=""
+RELAUNCH=""
+REPLACER=0
+BOUNCE_N=""
+TIP=""
+TOP_MODEL=""
+RELAY_TO=""
+LAUNCH_MAX="${DISPATCH_LAUNCH_MAX:-900}"
+NO_ADVISOR=0
+REVIEWER=0
+SESSION=""        # the session id of the current start
+SESSION_KEEP=0    # 1: the agent args pick the session, no id is made
+SESSION_OPEN=""   # the id filed for a start whose outcome is not known yet
+PARK=""; PARK_WHY=""; SESSION_ARG=""; RESUME=""
+SESS="${HERDR_ORG_ROOT:-}/sessions.tsv"
+# pane-lib.sh is next to this script, also when it is called through a symlink.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self=$link ;;
+    *) self=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)/$link ;;
+  esac
+done
+HERE=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)
+. "$HERE/pane-lib.sh"   # pane_agent, and the folder-trust dialog (trust_dialog_up, answer_trust)
+BOARD=""
+if command -v board >/dev/null 2>&1; then
+  BOARD="board"
+elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -x "$CLAUDE_PLUGIN_ROOT/scripts/board" ]; then
+  BOARD="$CLAUDE_PLUGIN_ROOT/scripts/board"
+elif [ -x "$HERE/board" ]; then
+  BOARD="$HERE/board"
+fi
+
+usage() {
+  awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0"
+  exit 2
+}
+
+# Value following FLAG in a space-joined argument string, or empty. Both the
+# `FLAG VALUE` and the `FLAG=VALUE` forms count (review M2: `--effort=high`
+# was missed and a second --effort medium appended).
+arg_value() {
+  printf '%s\n' "$2" | awk -v f="$1" '{for(i=1;i<=NF;i++){ if($i==f && i<NF){print $(i+1); exit} if(index($i, f "=")==1){print substr($i, length(f)+2); exit} }}'
+}
+
+# SESSIONS (header).
+is_uuid() { printf '%s' "$1" | grep -qE '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'; }
+lower() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
+same_id() { [ "$(lower "$1")" = "$(lower "$2")" ]; }
+# A new lower-case uuid, or nothing.
+new_uuid() {
+  nu=$(uuidgen 2>/dev/null) || nu=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || nu=""
+  nu=$(lower "$nu")
+  if is_uuid "$nu"; then printf '%s\n' "$nu"; fi
+}
+# sessions.tsv has several writers (dispatches run side by side), and a state
+# change rewrites the file: one O_EXCL lock. It is held for milliseconds, so a
+# lock that stays for 5 s was left by a killed writer and is removed once.
+sess_lock() {
+  sl_i=0
+  until ( set -C; : >"$SESS.lock" ) 2>/dev/null; do
+    sl_i=$((sl_i + 1))
+    [ "$sl_i" -ne 50 ] || rm -f "$SESS.lock"
+    [ "$sl_i" -lt 60 ] || { echo "dispatch-worker: WARNING: $SESS cannot be written (lock $SESS.lock)" >&2; return 1; }
+    sleep 0.1
+  done
+}
+# Placement is one at a time in a workspace: two dispatches that read the same layout
+# both split the orchestrator. The lock is held for place_pane, the split and the
+# label, never for a start. A holder that stays for 3 s was killed and its lock is
+# removed; after 6 s the dispatch goes on without one.
+place_lock() {
+  lk_i=0; lk_same=0; lk_by=""
+  until ( set -C; echo $$ >"$PLACE_LOCK" ) 2>/dev/null; do
+    lk_now=$(cat "$PLACE_LOCK" 2>/dev/null) || lk_now=""
+    if [ "$lk_now" = "$lk_by" ]; then lk_same=$((lk_same + 1)); else lk_by=$lk_now; lk_same=0; fi
+    [ "$lk_same" -ne 30 ] || rm -f "$PLACE_LOCK" 2>/dev/null || true
+    lk_i=$((lk_i + 1)); [ "$lk_i" -lt 60 ] || return 0
+    sleep 0.1
+  done
+}
+place_unlock() { [ "$(cat "$PLACE_LOCK" 2>/dev/null)" != $$ ] || rm -f "$PLACE_LOCK" || true; }
+# Field $2 of the line of session $1, or nothing. Ids compare in lower case.
+sess_get() {
+  [ -f "$SESS" ] || return 0
+  awk -F'\t' -v u="$1" -v f="$2" 'tolower($3) == tolower(u) { v = $f } END { print v }' "$SESS"
+}
+# Session $1 is in state $2, in pane $3 (empty: the pane it had). Its line is
+# changed in place, or added when it has none. The args are kept for --resume.
+# With $4 the line changes only while it has that pane.
+sess_set() {
+  sess_lock || return 0
+  if [ -n "$(sess_get "$1" 3)" ]; then
+    awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" -v w="${4:-}" 'tolower($3) == tolower(u) && (w == "" || $5 == w) { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
+  else
+    ss_args=$(printf ' %s' "$EXTRA_ARGS" | tr '\t\n' '  ' | sed -E 's/ (--resume[ =]|-r )[^ ]*//; s/ (--continue|-c|--fork-session)( |$)/\2/g; s/^ //')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$ss_args" "${CODE_MODE:+$(printf '\t%s' "$CODE_MODE")}" >>"$SESS"
+  fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
+  rm -f "$SESS.lock"
+}
+# The sessions a todo names in its comments, in order, one per line: kind, uuid,
+# name, cwd, the line itself. Kind is session or parked, or bad for a line that
+# starts with `session:` or holds PARKED-SESSION and is neither: its id, name and
+# cwd are what can be found in it. An id whose start failed is left out.
+todo_sessions() {
+  ts_failed=""
+  [ ! -f "$SESS" ] || ts_failed=$(awk -F'\t' '$7 == "failed" { printf " %s ", tolower($3) }' "$SESS")
+  "$BOARD" get "$TODO" 2>/dev/null | awk -v failed="$ts_failed" '
+    { line[NR] = $0; if ($0 == "## Comments") start = NR }
+    END {
+      for (i = start + 1; start && i <= NR; i++) {
+        l = line[i]; gsub(/\t/, " ", l); all = l; kind = "bad"
+        if (l !~ /^session:/ && l !~ /PARKED-SESSION/) continue
+        id = ""; if (match(l, /[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9a-fA-F]+/) && RLENGTH == 36) id = substr(l, RSTART, RLENGTH)
+        name = ""; if (match(l, / name=[^] ]+/)) name = substr(l, RSTART + 6, RLENGTH - 6)
+        if (id != "" && name != "") {
+          if (index(l, "session: " id " ") == 1) kind = "session"
+          else if (index(l, "[PARKED-SESSION: uuid=" id " ") == 1 && l ~ /\]/) { kind = "parked"; sub(/\].*/, "", l) }
+        }
+        if (kind == "bad") { sub(/^.*PARKED-SESSION/, "", l); sub(/\].*/, "", l) }
+        else if (index(failed, " " tolower(id) " ")) continue
+        cwd = ""; if (match(l, / cwd=/)) cwd = substr(l, RSTART + 5)
+        printf "%s\t%s\t%s\t%s\t%s\n", kind, id, name, cwd, all
+      }
+    }'
+}
+# Where herdr lists an agent with the name or the session id $1: its pane, "none",
+# or "unknown" when the list cannot be read.
+name_pane() {
+  np_json=$($HERDR agent list 2>/dev/null) || { echo unknown; return 0; }
+  printf '%s' "$np_json" | jq -r --arg n "$1" '
+    if (.result.agents | type) != "array" then "unknown"
+    else ([.result.agents[] | select(.name == $n or (.agent_session.value // "" | ascii_downcase) == ($n | ascii_downcase))] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
+}
+# The id of the next start ($1, else a new one), in START_ARGS. A session the
+# agent args pick stays.
+next_session() {
+  START_ARGS=$EXTRA_ARGS
+  [ "$SESSION_KEEP" -eq 0 ] || return 0
+  SESSION=${1:-$(new_uuid)}
+  if [ -n "$SESSION" ]; then START_ARGS="$EXTRA_ARGS --session-id $SESSION"
+  else echo "dispatch-worker: no uuidgen and no /proc/sys/kernel/random/uuid: $NAME starts without a session id." >&2; fi
+}
+# On record before the start, so a dispatch that is killed leaves the id behind.
+file_session() {
+  [ -n "$SESSION" ] || return 0
+  SESSION_OPEN=$SESSION
+  SESSION_PANE=$pane_id
+  # A resumed session stays resumable when this start fails.
+  AFTER_FAILURE=failed; AFTER_PANE=""
+  [ "$SESSION_KEEP" -eq 0 ] || { AFTER_FAILURE=$(sess_get "$SESSION" 7); AFTER_FAILURE=${AFTER_FAILURE:-parked}; AFTER_PANE=$(sess_get "$SESSION" 5); }
+  sess_set "$SESSION" starting "$pane_id"
+  [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
+  "$BOARD" comment "$TODO" "session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >/dev/null 2>&1 \
+    || echo "dispatch-worker: WARNING: not filed on $TODO: session: $SESSION name=$NAME cwd=${CWD:-$PWD}" >&2
+}
+# The start behind SESSION_OPEN ended in state $1. Two --resume at once write the same
+# line: the one that started writes its own pane, and the one that failed gives the old
+# state and pane back only while the line still has the pane of its own split.
+settle_session() {
+  [ -n "$SESSION_OPEN" ] || return 0
+  if [ "$1" = failed ]; then sess_set "$SESSION_OPEN" "$AFTER_FAILURE" "$AFTER_PANE" "$SESSION_PANE"; else sess_set "$SESSION_OPEN" "$1" "$SESSION_PANE"; fi
+  SESSION_OPEN=""
+}
+
+# The doctrine's default effort for a model (1.9.0, see the header).
+model_effort() {
+  case "$1" in
+    *haiku*) echo medium ;;
+    *sonnet*|*opus*|*fable*|*mythos*) echo high ;;
+    *) echo medium ;;
+  esac
+}
+effort_rank() {
+  case "$1" in low) echo 1 ;; medium) echo 2 ;; high) echo 3 ;; xhigh) echo 4 ;; max) echo 5 ;; *) echo 0 ;; esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --name) NAME=$2; shift 2 ;;
+    --kind) KIND=$2; shift 2 ;;
+    --cwd) CWD=$2; shift 2 ;;
+    --direction) DIR=$2; shift 2 ;;
+    --todo) TODO=$2; shift 2 ;;
+    --prompt) PROMPT=$2; shift 2 ;;
+    --timeout) TIMEOUT=$2; shift 2 ;;
+    --upgrade-reason) UPGRADE_REASON=$2; shift 2 ;;
+    --keep-tier) KEEP_TIER=$2; shift 2 ;;
+    --relaunch) RELAUNCH=$2; NAME=$2; shift 2 ;;
+    --park) PARK=$2; NAME=$2; shift 2 ;;
+    --why) PARK_WHY=$2; shift 2 ;;
+    --session) SESSION_ARG=$2; shift 2 ;;
+    --resume) RESUME=$2; shift 2 ;;
+    --model) TOP_MODEL=$2; shift 2 ;;
+    --wake-target) WAKE_TARGET=$2; shift 2 ;;
+    --beat-note) BEAT_NOTE=$2; shift 2 ;;
+    --relay-to) RELAY_TO=$2; shift 2 ;;
+    --no-gauge) NO_GAUGE=1; shift ;;
+    --accept-trust|--no-accept-trust)
+      [ "${TRUST_FLAG:-$1}" = "$1" ] || { echo "dispatch-worker: --accept-trust and --no-accept-trust exclude each other." >&2; exit 2; }
+      TRUST_FLAG=$1; shift ;;
+    --code-mode)
+      case "${2:-}" in on|off) CODE_MODE=$2 ;; *) echo "dispatch-worker: --code-mode takes on or off, got '${2:-}'." >&2; exit 2 ;; esac
+      shift 2 ;;
+    --replacer) REPLACER=1; shift ;;
+    --reviewer) REVIEWER=1; shift ;;
+    --bounce) BOUNCE_N=$2; shift 2 ;;
+    --) shift; EXTRA_ARGS=$*; break ;;
+    -h|--help) usage ;;
+    *) echo "dispatch-worker: unknown arg $1" >&2; usage ;;
+  esac
+done
+# RESUME (header): who the lane was, from its todo. Before the name checks: the
+# name comes from there.
+refuse_resume() {
+  echo "dispatch-worker: --resume $RESUME: $1; nothing was split or started. Without this session the way on is a fresh agent: dispatch-worker --replacer --name ${NAME:-<name>} --todo $RESUME --cwd ${CWD:-<lane tree>}" >&2
+  exit 2
+}
+# Somebody is on the lane: a replacer is no way out, it would be one more agent.
+refuse_live() {
+  echo "dispatch-worker: --resume $RESUME: $1; nothing was split or started; park or reap that agent first" >&2
+  exit 2
+}
+# The one agent the notes name ($1), taken without --name, has to be called like the
+# todo: a reviewer whose note is the only readable one is not the lane.
+own_name() {
+  [ "$1" = "$TODO" ] || { NAME=""; refuse_resume "the one agent its comments name is $1. If that is the one to bring back, say so with --name $1"; }
+}
+if [ -n "$RESUME" ]; then
+  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$CODE_MODE" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model, effort and code mode are the lane's own; drop those flags"
+  { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
+  TODO=$RESUME
+  st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
+  case "$st" in
+    verified|complete) refuse_resume "the todo is $st, a finished lane does not come back" ;;
+    "") refuse_resume "no such todo on the board (HERDR_ORG_ROOT=$HERDR_ORG_ROOT)" ;;
+  esac
+  rows=$(todo_sessions)
+  # The agents these sessions are of, each with its last one: "NAME (id, state), ...".
+  agents=$(printf '%s\n' "$rows" | awk -F'\t' '$1 != "bad" && $3 != "" { if (!($3 in id)) order[++n] = $3; id[$3] = $2 } END { for (i = 1; i <= n; i++) print order[i], id[order[i]] }' \
+    | { sep=""; while read -r who id; do state=$(sess_get "$id" 7); printf '%s%s (%s, %s)' "$sep" "$who" "$id" "${state:-state not known}"; sep=", "; done; })
+  if [ -n "$SESSION_ARG" ]; then
+    # The operator says which session. Whose it is: the line with its id, else
+    # sessions.tsv, else --name, else the one name the todo has.
+    is_uuid "$SESSION_ARG" || refuse_resume "--session $SESSION_ARG is no uuid"
+    SESSION=$SESSION_ARG
+    last=$(printf '%s\n' "$rows" | awk -F'\t' -v u="$SESSION" 'tolower($2) == tolower(u) && ($3 != "" || l == "") { l = $0 } END { print l }')
+    on=$(sess_get "$SESSION" 1)
+    { [ -z "$on" ] || [ "$on" = - ] || [ "$on" = "$TODO" ]; } || refuse_resume "session $SESSION is of todo $on (sessions.tsv)"
+    was=$(printf '%s\n' "$last" | cut -f3); [ -n "$was" ] || was=$(sess_get "$SESSION" 2)
+    { [ -z "$NAME" ] || [ -z "$was" ] || [ "$NAME" = "$was" ]; } || refuse_resume "session $SESSION is of $was, not of $NAME"
+    NAME=${NAME:-$was}
+    if [ -z "$NAME" ]; then
+      NAME=$(printf '%s\n' "$rows" | awk -F'\t' '$3 != "" && $3 != n { n = $3; c++ } END { if (c == 1) print n }')
+      [ -z "$NAME" ] || own_name "$NAME"
+    fi
+    [ -n "$NAME" ] || refuse_resume "nothing on the todo says whose session $SESSION is; add --name NAME"
+    CWD=$(printf '%s\n' "$last" | cut -f4)
+  else
+    asked=$NAME
+    if [ -z "$NAME" ]; then
+      case "$agents" in *"), "*) refuse_resume "its comments name sessions of more than one agent: $agents. Say which one comes back with --name NAME" ;; esac
+    fi
+    # A line that cannot be read, after the last session of this agent.
+    bad=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$1 == "bad" { b = $5; next } n == "" || $3 == n { b = "" } END { print b }')
+    [ -z "$bad" ] || refuse_resume "its comments have a later session note that cannot be read: '$bad'. If you know the session, name it with --session UUID (and --name NAME when the todo does not say whose it is)"
+    last=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" 'n == "" || $3 == n { l = $0 } END { print l }')
+    other="if you know the session, name it with --session UUID"
+    [ -n "$last" ] || [ -z "$NAME" ] || [ -z "$agents" ] || refuse_resume "its comments name no session of $NAME, only of $agents; $other"
+    SESSION=$(printf '%s\n' "$last" | cut -f2); NAME=$(printf '%s\n' "$last" | cut -f3); CWD=$(printf '%s\n' "$last" | cut -f4)
+    { is_uuid "$SESSION" && [ -n "$NAME" ]; } || refuse_resume "its comments name no session ([PARKED-SESSION: uuid=... name=... cwd=...] or session: <uuid> name=... cwd=...); $other"
+    [ -n "$asked" ] || own_name "$NAME"
+  fi
+  # claude writes its ids in lower case; a note by hand may not.
+  transcript=""
+  for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$(lower "$SESSION")".jsonl; do [ ! -f "$f" ] || { transcript=$f; SESSION=$(lower "$SESSION"); }; done
+  [ -n "$transcript" ] || refuse_resume "session $SESSION has no transcript in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects; another session of the lane can be named with --session UUID"
+  # The first pointer in the transcript says whose session it is. A name that is
+  # missing there (a custom --prompt) is no proof against it.
+  whose=$(grep -m1 -oE '(you own|REPLACER for) todo [A-Za-z0-9._-]*' "$transcript" | head -1 | sed 's/.* todo //; s/[.]*$//') || whose=""
+  { [ -z "$whose" ] || [ "$whose" = "$TODO" ]; } || refuse_resume "session $SESSION belongs to todo $whose (first pointer in its transcript)"
+  { [ -n "$whose" ] || "$BOARD" get "$TODO" 2>/dev/null | sed '1,/^## Comments$/d' | grep -qiF "$SESSION"; } || refuse_resume "nothing ties session $SESSION to this todo: its transcript has no pointer, and no comment names it"
+  # A note without a cwd: the transcript has the one the session was started in.
+  [ -n "$CWD" ] || CWD=$(grep -m1 -oE '"cwd":"[^"]*"' "$transcript" | head -1 | sed 's/^"cwd":"//; s/"$//') || CWD=""
+  [ -n "$CWD" ] || CWD=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$3 == n && $4 != "" { c = $4 } END { print c }')
+  [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
+  EXTRA_ARGS=$(sess_get "$SESSION" 8)
+  CODE_MODE=$(sess_get "$SESSION" 9)
+  if [ -z "$EXTRA_ARGS" ]; then
+    # Started before sessions.tsv: the transcript has the last model and effort.
+    last_of() { grep -oE "\"$1\":\"$2\"" "$transcript" | tail -1 | sed 's/.*:"//; s/"$//'; }
+    was_model=$(last_of model 'claude-[^"]*'); was_effort=$(last_of effort '(low|medium|high|xhigh|max)')
+    EXTRA_ARGS="--permission-mode bypassPermissions${was_model:+ --model $was_model}${was_effort:+ --effort $was_effort}"
+  fi
+  EXTRA_ARGS="$EXTRA_ARGS --resume $SESSION"
+  NO_GAUGE=1
+fi
+# A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
+# the reviewer default cannot be lost by a forgotten flag (L10).
+case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
+
+[ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
+# herdr rejects a malformed agent name immediately with a clear error; catching
+# it before the pane split saves the 10-try retry loop that turned this
+# deterministic input error into a generic failure (marketplace#128).
+if [ "${#NAME}" -gt 32 ] || ! printf '%s' "$NAME" | LC_ALL=C grep -qE '^[a-z][a-z0-9_-]*$'; then
+  echo "dispatch-worker: invalid --name '$NAME' (${#NAME} chars): agent names match ^[a-z][a-z0-9_-]{0,31}$ (1-32 chars)." >&2
+  echo "dispatch-worker: too long? trim the SLUG and keep any i<issue-nr>- prefix (the issue number is what must survive, L18)." >&2
+  exit 2
+fi
+case "$NAME" in
+  orch*) [ -n "$PARK" ] || { echo "dispatch-worker: --name '$NAME' is refused: names that start with orch are for conductors, and placement takes no pane with that label for a worker. Nothing was split or started." >&2; exit 2; } ;;
+esac
+[ "${HERDR_ENV:-}" = "1" ] || {
+  echo "dispatch-worker: HERDR_ENV!=1, run inside a Herdr-managed pane" >&2
+  exit 1
+}
+[ -n "${HERDR_PANE_ID:-}" ] || {
+  echo "dispatch-worker: HERDR_PANE_ID is empty, so the new pane would land next to whatever pane herdr picks, possibly in another workspace. Run from the orchestrator's own pane, or pass HERDR_PANE_ID=<your pane id> (herdr agent list shows it) in this command's env." >&2
+  exit 1
+}
+HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-${HERDR_PANE_ID%%:*}}
+PLACE_LOCK="${HERDR_ORG_ROOT:-}/place-${HERDR_PANE_ID%%:*}.lock"   # place_lock
+[ "$KIND" = "claude" ] || {
+  echo "dispatch-worker: --kind $KIND is not dispatchable: the pointer rides the launch arguments and only the claude CLI takes one; nothing is ever typed into a composer (L11)." >&2
+  exit 2
+}
+if [ -n "$RESUME" ]; then
+  for who in "$NAME" "$SESSION"; do
+    at=$(name_pane "$who")
+    case "$at" in
+      none) ;;
+      ""|unknown) refuse_resume "herdr agent list could not be read, so nothing says that $NAME is gone" ;;
+      *) refuse_live "$who is live in pane $at" ;;
+    esac
+  done
+  # Anybody else on this todo, by the pane labels: under another name, or an agent
+  # herdr has not named (yet).
+  at=$( { $HERDR pane list --workspace "$HERDR_WORKSPACE_ID" && $HERDR agent list; } 2>/dev/null | jq -rs --arg t ": $TODO" '
+    if (.[0].result.panes | type) != "array" or (.[1].result.agents | type) != "array" then error("no lists") else
+      [.[1].result.agents[].pane_id] as $live
+      | [.[0].result.panes[] | select((.label // "") | endswith($t)) | select(.pane_id | IN($live[]))]
+      | .[0] | if . == null then "none" else "\(.pane_id) (\(.label))" end end' 2>/dev/null) || at=""
+  case "$at" in
+    none) ;;
+    "") refuse_resume "herdr's pane list could not be read, so nothing says that nobody else is on this todo" ;;
+    *) refuse_live "an agent is live in pane $at" ;;
+  esac
+fi
+if [ "$REPLACER" -eq 1 ]; then
+  [ -z "$PROMPT" ] || { echo "dispatch-worker: --replacer builds its own pointer; drop --prompt." >&2; exit 2; }
+  [ -n "$TODO" ] || { echo "dispatch-worker: --replacer needs --todo <slug> (the lane the replacer inherits)." >&2; exit 2; }
+  [ -n "$CWD" ] || [ -n "$RELAUNCH" ] || { echo "dispatch-worker: --replacer needs --cwd <lane tree> (its tip is named in the pointer)." >&2; exit 2; }
+fi
+if [ -n "$BOUNCE_N" ]; then
+  [ "$REPLACER" -eq 1 ] || { echo "dispatch-worker: --bounce only applies with --replacer." >&2; exit 2; }
+  case "$BOUNCE_N" in 1|2|3) ;; *) echo "dispatch-worker: --bounce takes 1, 2 or 3, got '$BOUNCE_N' (round 4 is the [BOUNCE 4 / ESCALATION] comment; omit --bounce and it is detected)." >&2; exit 2 ;; esac
+fi
+
+if [ -n "$TOP_MODEL" ]; then
+  [ -z "$(arg_value --model "$EXTRA_ARGS")" ] || { echo "dispatch-worker: --model given both as a flag and in the agent args" >&2; exit 2; }
+  EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $TOP_MODEL"
+fi
+
+# The pane of a live lane, for --relaunch and --park (one implementation; MODE
+# names the caller). Sets OLD_PANE, OLD_SESSION, AGENT_CWD, and TODO and CWD when
+# they were not passed; anything that is not this lane's pane is refused.
+refuse() { echo "dispatch-worker: $MODE $NAME: $1; nothing was closed." >&2; exit 2; }
+# The last `session:` id of NAME on the todo.
+last_session() { todo_sessions | awk -F'\t' -v n="$NAME" '$1 == "session" && $3 == n { u = $2 } END { print u }'; }
+# herdr knows no agent NAME: find the lane by its session (header, NAME). Sets OLD_PANE,
+# BY_SESSION and TODO, or refuses. The pane labels only say which todo to read.
+BY_SESSION=""
+unnamed_pane() {
+  labelled=""
+  gone="no live agent by that name (herdr agent get)"
+  [ -n "$TODO" ] || labelled=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null | jq -r --arg n "$NAME: " '
+    [.result.panes[]? | (.label // "") | select(startswith($n)) | ltrimstr($n)] | unique | join(", ")' 2>/dev/null) || labelled=""
+  case "$labelled" in *", "*) refuse "$gone, and its pane labels name more than one todo ($labelled); pass --todo" ;; esac
+  TODO=${TODO:-$labelled}
+  [ -n "$TODO" ] || refuse "$gone, and no pane label says which todo it has (--todo does); dispatch it fresh instead"
+  st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
+  [ "$st" = in_progress ] || refuse "$gone, and todo $TODO is ${st:-not readable}, not in_progress"
+  BY_SESSION=$(last_session)
+  is_uuid "$BY_SESSION" || refuse "$gone, and todo $TODO has no session: line of it; dispatch it fresh instead"
+  at=$($HERDR agent list 2>/dev/null | jq -r --arg u "$BY_SESSION" '
+    if (.result.agents | type) != "array" then "unreadable"
+    else [.result.agents[] | select((.agent_session.value // "" | ascii_downcase) == ($u | ascii_downcase))]
+      | if length == 0 then "none" elif length > 1 then "many \(length)"
+        elif (.[0].name // "") != "" then "named \(.[0].name)" else "pane \(.[0].pane_id)" end
+    end' 2>/dev/null) || at=""
+  case "$at" in
+    "pane "*) OLD_PANE=${at#pane } ;;
+    none)
+      # An agent in the lane's own pane (after a /clear, or an older session of the lane):
+      # a fresh dispatch would be a second one on the todo.
+      other=$( { $HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} && $HERDR agent list; } 2>/dev/null | jq -rs --arg l "$NAME: $TODO" '
+        if (.[0].result.panes | type) != "array" or (.[1].result.agents | type) != "array" then error("no lists") else
+          [.[0].result.panes[] | select(.label == $l) | .pane_id] as $own
+          | [.[1].result.agents[] | select(.pane_id | IN($own[]))] | .[0]
+          | if . == null then "none" else "pane \(.pane_id) (\($l | @sh)) has an agent with session \(.agent_session.value // "" | if . == "" then "unknown" else . end)" end end' 2>/dev/null) || other=""
+      case "$other" in
+        none) refuse "$gone, and no agent has its session $BY_SESSION; dispatch it fresh instead" ;;
+        "") refuse "$gone, no agent has its session $BY_SESSION, and herdr's pane list could not be read, so nothing says that its pane is empty" ;;
+        *) refuse "$gone, and no agent has its session $BY_SESSION, but $other. Look at that pane first: a new dispatch would be a second agent on todo $TODO" ;;
+      esac ;;
+    "many "*) refuse "$gone, and ${at#many } agents have its session $BY_SESSION" ;;
+    "named "*) refuse "$gone, and the agent with its session $BY_SESSION is called ${at#named }" ;;
+    *) refuse "$gone, and herdr agent list could not be read" ;;
+  esac
+  echo "dispatch-worker: $MODE $NAME: herdr has lost the name, but pane $OLD_PANE has its session $BY_SESSION (the last session: line on todo $TODO); going on with that pane." >&2
+}
+lane_pane() {
+  agent_json=$($HERDR agent get "$NAME" 2>/dev/null) || agent_json=""
+  OLD_PANE=$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || OLD_PANE=""
+  if [ -z "$OLD_PANE" ]; then
+    unnamed_pane
+    agent_json=$($HERDR agent get "$OLD_PANE" 2>/dev/null) || agent_json=""
+  fi
+  [ "$OLD_PANE" != "${HERDR_PANE_ID:-}" ] || refuse "pane $OLD_PANE is this caller's own pane"
+  panes_json=$($HERDR pane list ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} 2>/dev/null) || panes_json=""
+  in_ws=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '[.result.panes[]? | select(.pane_id == $p)] | length' 2>/dev/null) || in_ws=0
+  [ "${in_ws:-0}" -gt 0 ] 2>/dev/null || refuse "pane $OLD_PANE is not in this workspace's pane list"
+  label=$(printf '%s' "$panes_json" | jq -r --arg p "$OLD_PANE" '.result.panes[]? | select(.pane_id == $p) | .label // empty' 2>/dev/null | head -1) || label=""
+  AGENT_CWD=$(printf '%s' "$agent_json" | jq -r '.result.agent.cwd // empty' 2>/dev/null) || AGENT_CWD=""
+  OLD_SESSION=$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_session.value // empty' 2>/dev/null) || OLD_SESSION=""
+  if [ -z "$TODO" ]; then
+    case "$label" in "$NAME: "*) TODO=${label#"$NAME: "} ;; esac
+  fi
+  [ -n "$TODO" ] || refuse "pane $OLD_PANE carries no '$NAME: <todo>' label; pass --todo"
+  # The pane must be this lane's: its '<name>: <todo>' label, or, for an
+  # unlabelled pane only, an explicit --cwd equal to the agent's own cwd.
+  if [ "$label" != "$NAME: $TODO" ]; then
+    { [ -z "$label" ] && [ -n "$CWD" ] && { [ "$CWD" = "$AGENT_CWD" ] || { cwd_real=$(real_dir "$CWD") && [ "$cwd_real" = "$(real_dir "$AGENT_CWD")" ]; }; }; } \
+      || refuse "pane $OLD_PANE is labelled '${label}', not '$NAME: $TODO', so it is not this lane's pane"
+  fi
+  [ -n "$CWD" ] || CWD=$AGENT_CWD
+  { [ -n "$CWD" ] && [ -d "$CWD" ]; } || refuse "lane tree '${CWD}' is missing"
+  [ -n "$BOARD" ] || { echo "dispatch-worker: $MODE needs the board CLI to read todo $TODO" >&2; exit 1; }
+  st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
+  case "$st" in
+    verified|complete) refuse "todo $TODO is $st; the agent of a finished lane is reaped (L4)" ;;
+    "") refuse "todo $TODO not found on the board (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})" ;;
+  esac
+}
+
+# RELAUNCH: resolve the live lane before anything is measured or spawned.
+OLD_PANE=""
+if [ -n "$RELAUNCH" ]; then
+  MODE=--relaunch
+  lane_pane
+  for was in "$OLD_SESSION" "$(last_session)"; do CODE_MODE=${CODE_MODE:-$(sess_get "$was" 9)}; done
+  case " $EXTRA_ARGS " in *" --permission-mode "*) ;; *) EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--permission-mode bypassPermissions" ;; esac
+fi
+
+# PARK (header): close the pane of an idle lane, with its session on record.
+if [ -n "$PARK" ]; then
+  MODE=--park
+  [ -n "${HERDR_ORG_ROOT:-}" ] || refuse "HERDR_ORG_ROOT is not set"
+  [ -z "$CWD$RELAUNCH$EXTRA_ARGS" ] || refuse "takes only --todo, --why and --session"
+  lane_pane
+  # One read for state and session: "STATUS UUID", "unlisted" or "unreadable".
+  park_row() {
+    $HERDR agent list 2>/dev/null | jq -r --arg p "$OLD_PANE" --arg n "$NAME" --arg u "$BY_SESSION" '
+      if (.result.agents | type) != "array" then "unreadable"
+      else ([.result.agents[] | select(.pane_id == $p and (.name == $n
+              or ($u != "" and (.name // "") == "" and (.agent_session.value // "" | ascii_downcase) == ($u | ascii_downcase))))] | .[0]
+            | if . == null then "unlisted" else "\(.agent_status // "unknown") \(.agent_session.value // "")" end)
+      end' 2>/dev/null
+  }
+  row=$(park_row) || row=""
+  herdr_id=${row#* }; [ "$herdr_id" != "$row" ] || herdr_id=""
+  case "${row%% *}" in
+    idle|done|blocked) ;;
+    ""|unreadable) refuse "herdr agent list could not be read, so nothing says that it is idle" ;;
+    unlisted) refuse "herdr's agent list has no $NAME in pane $OLD_PANE" ;;
+    *) refuse "herdr lists it as ${row%% *}; only an idle agent is parked" ;;
+  esac
+  # herdr shows an agent that waits for a relay message as idle; the relay knows.
+  awaits=$(curl -s -m 2 "http://127.0.0.1:${ORG_RELAY_PORT:-7431}/status" 2>/dev/null | jq -r --arg a "$NAME" '
+    .awaiting | if type != "array" then empty elif index($a) then "yes" else "no" end' 2>/dev/null) || awaits=""
+  case "$awaits" in
+    yes) refuse "it waits for a relay message (the relay has a live relay_await of $NAME)" ;;
+    no) ;;
+    *) echo "dispatch-worker: --park $NAME: no answer from the relay daemon, so nobody checked whether it waits for a message; going on." >&2 ;;
+  esac
+  todo_id=$(last_session)
+  says="herdr says '${herdr_id:-none}', the last session: line of $NAME on todo $TODO says '${todo_id:-none}'"
+  if [ -n "$SESSION_ARG" ]; then
+    { is_uuid "$SESSION_ARG" && { same_id "$SESSION_ARG" "$herdr_id" || same_id "$SESSION_ARG" "$todo_id"; }; } || refuse "--session $SESSION_ARG is neither of the two: $says"
+    SESSION=$SESSION_ARG
+  else
+    { is_uuid "$herdr_id" && same_id "$herdr_id" "$todo_id"; } || refuse "its session is not proven: $says. Pass --session UUID with the one that is this lane's"
+    SESSION=$herdr_id
+  fi
+  "$BOARD" comment "$TODO" "[PARKED-SESSION: uuid=$SESSION name=$NAME cwd=$CWD] $(printf '%s' "${PARK_WHY:-idle, waiting on something outside the lane}" | tr '\n' ' ')" >/dev/null || refuse "[PARKED-SESSION] could not be filed on todo $TODO"
+  sess_set "$SESSION" parked "$OLD_PANE"
+  park_failed() {   # WHY [STATE]
+    sess_set "$SESSION" "${2:-park-failed}"
+    "$BOARD" comment "$TODO" "**[PARK-FAILED: $OLD_PANE]** $1" >/dev/null 2>&1 || true
+    echo "dispatch-worker: --park $NAME: $1" >&2
+    exit 1
+  }
+  # The filing took time (sess_lock can wait 5 s): is it still idle?
+  row=$(park_row) || row=""
+  case "${row%% *}" in
+    idle|done|blocked) ;;
+    *) row=${row%% *}; park_failed "herdr now says '${row:-unreadable}': nothing was closed, $NAME is NOT parked" live ;;
+  esac
+  [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
+  $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || park_failed "herdr pane close $OLD_PANE failed: $NAME is NOT parked, close the pane by hand"
+  # herdr drops the name a beat after its pane closes.
+  pk_i=0
+  while at=$(name_pane "${BY_SESSION:-$NAME}"); [ "$at" != none ]; do
+    [ "$pk_i" -lt 10 ] || park_failed "pane $OLD_PANE was closed, but after 10 s herdr's agent list does not say that $NAME is gone (pane: $at): check by hand"
+    sleep 1; pk_i=$((pk_i + 1))
+  done
+  jq -nc --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
+  exit 0
+fi
+# One folder for the start, the trust check and the records: a symlink that is switched
+# after the split must not show the check another folder than the agent is in.
+cwd_real=$(CDPATH='' cd -P -- "${CWD:-$PWD}" 2>/dev/null && pwd -P) || {
+  echo "dispatch-worker: --cwd '${CWD:-$PWD}' is not a folder: the lane tree (a workspace or git worktree) has to be there first. Nothing was split or started." >&2
+  exit 2
+}
+CWD=$cwd_real
+if [ "$REPLACER" -eq 1 ]; then
+  TIP=$(git -C "$CWD" rev-parse --short HEAD 2>/dev/null) || TIP=""
+  [ -n "$TIP" ] || { echo "dispatch-worker: --replacer: --cwd '$CWD' is not a git tree with a commit; the pointer must name the lane tree's tip." >&2; exit 2; }
+  if [ -z "$BOUNCE_N" ]; then
+    # One parser (review I4): the round comes from tier-gauge, never a second
+    # reading of the trail here.
+    if [ -x "$HERE/tier-gauge" ]; then
+      tg_rc=0
+      BOUNCE_N=$("$HERE/tier-gauge" --todo "$TODO" --round-only 2>/dev/null) || tg_rc=$?
+      if [ "$tg_rc" -ne 0 ]; then
+        echo "dispatch-worker: --replacer: tier-gauge --round-only exited $tg_rc; the pointer omits the round (pass --bounce N)." >&2
+        BOUNCE_N=""
+      fi
+      # Empty is a lane with no bounce; anything but 1-4 is a misread round.
+      case "$BOUNCE_N" in
+        ""|1|2|3|4) ;;
+        *) echo "dispatch-worker: --replacer: detected round '$BOUNCE_N' is outside 1-4; the pointer omits it (pass --bounce N)." >&2; BOUNCE_N="" ;;
+      esac
+    else
+      echo "dispatch-worker: --replacer: no scripts/tier-gauge to read the bounce round with; the pointer omits it (pass --bounce N)." >&2
+    fi
+  fi
+fi
+
+MODEL=$(arg_value --model "$EXTRA_ARGS")
+EFFORT=$(arg_value --effort "$EXTRA_ARGS")
+[ -n "$EFFORT" ] || EFFORT=$(arg_value --reasoning-effort "$EXTRA_ARGS")
+ADVISOR=$(arg_value --advisor "$EXTRA_ARGS")
+
+DEFAULTED=""
+case "$KIND" in
+  claude)
+    if [ -z "$MODEL" ]; then
+      if [ "$REVIEWER" -eq 1 ]; then MODEL=opus; else MODEL=sonnet; fi
+      EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--model $MODEL"
+      DEFAULTED="model=$MODEL"
+    fi
+    # The box's settings.json effortLevel is not the doctrine default (L17);
+    # the default follows the model (1.9.0).
+    if [ -z "$EFFORT" ]; then
+      EFFORT=$(model_effort "$MODEL")
+      EXTRA_ARGS="$EXTRA_ARGS --effort $EFFORT"
+      DEFAULTED="${DEFAULTED:+$DEFAULTED,}effort=$EFFORT"
+    fi
+    # No --advisor: the pane env turns the advisor tool off, so the box's
+    # advisorModel never reaches the lane (see the header).
+    [ -n "$ADVISOR" ] || { NO_ADVISOR=1; DEFAULTED="${DEFAULTED:+$DEFAULTED,}advisor=off"; }
+    ;;
+esac
+if [ -n "$EFFORT" ] && [ "$(effort_rank "$EFFORT")" -eq 0 ]; then
+  echo "dispatch-worker: unknown effort '$EFFORT' (low, medium, high, xhigh, max)." >&2
+  exit 2
+fi
+
+# Anything above the doctrine default is an explicit, filed act (L17).
+MODEL_UP=0
+EFFORT_UP=0
+ADVISOR_UP=0
+case "$MODEL" in
+  ""|*sonnet*|*haiku*) ;;
+  *opus*) [ "$REVIEWER" -eq 1 ] || MODEL_UP=1 ;;
+  *) MODEL_UP=1 ;;
+esac
+[ "$(effort_rank "$EFFORT")" -gt "$(effort_rank "$(model_effort "$MODEL")")" ] && EFFORT_UP=1
+# A reviewer below opus is a filed downgrade (L10, L17).
+case "$MODEL" in
+  *sonnet*|*haiku*)
+    if [ "$REVIEWER" -eq 1 ] && [ -z "$KEEP_TIER$RESUME" ]; then
+      echo "dispatch-worker: --reviewer on $MODEL is below the reviewer default (opus at high): pass --keep-tier \"<why this diff needs no opus>\" (files [TIER-KEPT: ...], L17)." >&2
+      exit 2
+    fi ;;
+esac
+[ -n "$ADVISOR" ] && ADVISOR_UP=1
+[ -z "$RESUME" ] || { MODEL_UP=0; EFFORT_UP=0; ADVISOR_UP=0; }   # filed when the lane was dispatched
+if [ "$MODEL_UP" -eq 1 ] || [ "$EFFORT_UP" -eq 1 ] || [ "$ADVISOR_UP" -eq 1 ]; then
+  if [ -z "$UPGRADE_REASON" ]; then
+    echo "dispatch-worker: model=${MODEL:-default} effort=${EFFORT:-default} advisor=${ADVISOR:-none} is above the doctrine default." >&2
+    echo "dispatch-worker: pass --upgrade-reason \"<why this lane needs it>\"; it is filed on the todo (L17)." >&2
+    exit 2
+  fi
+fi
+if [ -n "$RELAUNCH" ] && [ "$MODEL_UP" -eq 0 ] && [ "$EFFORT_UP" -eq 0 ] && [ "$ADVISOR_UP" -eq 0 ] && [ -z "$KEEP_TIER" ]; then
+  echo "dispatch-worker: --relaunch $NAME at model=$MODEL is no upgrade: pass --keep-tier \"<why>\" (files [TIER-KEPT: ...], L17)." >&2
+  exit 2
+fi
+
+MARKERS=""
+[ "$MODEL_UP" -eq 1 ] && MARKERS="[MODEL: $MODEL, $UPGRADE_REASON]"
+[ "$EFFORT_UP" -eq 1 ] && MARKERS="${MARKERS:+$MARKERS }[EFFORT: $EFFORT, $UPGRADE_REASON]"
+[ "$ADVISOR_UP" -eq 1 ] && MARKERS="${MARKERS:+$MARKERS }[ADVISOR: $ADVISOR, $UPGRADE_REASON]"
+
+# TIER GAUGE (L17, measured): one Jev request over the brief, before any pane
+# exists, so a refusal costs nothing to undo. tier-gauge exits 3 to refuse a
+# cheap tier on a non-mechanical brief; any other non-zero (no board, no jq)
+# leaves the lane ungauged and the dispatch proceeds as it always did.
+GAUGE=""
+TG="$HERE/tier-gauge"
+
+# Where jev looks for a key, in its order: env, key file, macOS Keychain.
+have_gauge_key() {
+  [ -z "${TYPESAFE_API_KEY:-}" ] || return 0
+  hk_f="${TYPESAFE_API_KEY_FILE:-${HOME:-}/.config/typesafe/api_key}"
+  if [ -f "$hk_f" ] && [ -n "$(head -n 1 "$hk_f" 2>/dev/null | tr -d '[:space:]')" ]; then return 0; fi
+  if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v security >/dev/null 2>&1; then
+    [ -z "$(security find-generic-password -s TYPESAFE_API_KEY -w 2>/dev/null | tr -d '[:space:]')" ] || return 0
+  fi
+  return 1
+}
+NO_KEY=0
+if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ] && [ "${JEV_DISABLE:-0}" != 1 ] && [ -z "${JEV_STUB_ANSWERS:-}" ] && ! have_gauge_key; then
+  NO_KEY=1
+  echo "dispatch-worker: WARNING: TYPESAFE_API_KEY is not set (no key file or Keychain item either): the tier gauge cannot run and $NAME dispatches ungauged, filed as reason=no-key. Provide the key, or pass --no-gauge with the L13 reason." >&2
+fi
+if [ -n "$TODO" ] && [ "$NO_GAUGE" -eq 0 ] && [ -x "$TG" ]; then
+  if GAUGE=$("$TG" --todo "$TODO" ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"}); then
+    :
+  else
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      echo "dispatch-worker: refused by tier-gauge (L17): $GAUGE" >&2
+      echo "dispatch-worker: dispatch at the default tier, rewrite the brief to transcription grade, or pass --no-gauge with an [L13 LAW-FRICTION] filing on the todo." >&2
+      exit 2
+    fi
+    GAUGE=""
+  fi
+fi
+# An ungauged lane says why (#23): the verdict line, plus the reason.
+if [ "$NO_KEY" -eq 1 ]; then
+  case "$GAUGE" in *"verdict=ungauged"*) GAUGE="$GAUGE reason=no-key" ;; esac
+fi
+# A HARD brief, or a bounce DIGEST on a high-risk surface (marketplace#15),
+# below the top tier is a choice the orchestrator makes before the pane
+# exists, never a warning read after the worker has started.
+# The filing names both the model kept and the brief's measured tier, so one
+# format serves the gauge stop and a --relaunch (brief_tier=ungauged there).
+BRIEF_TIER=$(printf '%s' "$GAUGE" | sed -n 's/.* tier=\([a-z]*\).*/\1/p')
+case "$GAUGE" in
+  *"upgrade=advised"*)
+    [ -n "$KEEP_TIER" ] || { echo "dispatch-worker: tier-gauge advises an upgrade below the top tier (a HARD brief, or a bounce on a high-risk surface) ($GAUGE): pass --model opus --upgrade-reason \"<why>\" or --keep-tier \"<why>\" (L17)." >&2; exit 2; }
+    ;;
+esac
+[ -n "$KEEP_TIER" ] && MARKERS="${MARKERS:+$MARKERS }[TIER-KEPT: model=$MODEL brief_tier=${BRIEF_TIER:-ungauged}, $KEEP_TIER]"
+# TIER-AUTO (1.9.0): with model AND effort both left to the doctrine, a fresh
+# worker lane whose brief the gauge reads as mechanical (above the downgrade
+# bar) runs on its suggested haiku at medium. Downgrade only: the gauge never
+# upgrades, and a reviewer, replacer or relaunch keeps its tier.
+case "$DEFAULTED" in
+  model=sonnet,effort=high*)
+    if [ "$REVIEWER" -eq 0 ] && [ "$REPLACER" -eq 0 ] && [ -z "$RELAUNCH" ]; then
+      case "$GAUGE" in
+        *" suggest=haiku/medium"*)
+          EXTRA_ARGS="${EXTRA_ARGS%--model sonnet --effort high}--model haiku --effort medium"
+          MODEL=haiku; EFFORT=medium
+          DEFAULTED="model=haiku,effort=medium${DEFAULTED#model=sonnet,effort=high}"
+          MARKERS="${MARKERS:+$MARKERS }[TIER-AUTO: haiku/medium, gauge reads the brief as mechanical]"
+          ;;
+      esac
+    fi ;;
+esac
+
+# SESSIONS (header): what the agent args say about the session. A --session-id
+# of the caller leaves EXTRA_ARGS: it is for the first start only.
+OWN_SESSION=$(arg_value --session-id "$EXTRA_ARGS")
+case " $EXTRA_ARGS " in
+  *" --resume "*|*" --resume="*|*" -r "*|*" --continue "*|*" -c "*)
+    SESSION_KEEP=1
+    SESSION=$OWN_SESSION
+    # A fork gets an id nobody here knows, unless --session-id names it.
+    case " $EXTRA_ARGS " in *" --fork-session "*) ;; *)
+      [ -n "$SESSION" ] || SESSION=$(arg_value --resume "$EXTRA_ARGS")
+      [ -n "$SESSION" ] || SESSION=$(arg_value -r "$EXTRA_ARGS") ;;
+    esac
+    is_uuid "$SESSION" || SESSION="" ;;
+  *) [ -z "$OWN_SESSION" ] || EXTRA_ARGS=$(printf ' %s' "$EXTRA_ARGS" | sed 's/ --session-id[ =][^ ]*//; s/^ //') ;;
+esac
+next_session "$OWN_SESSION"
+
+# Without it the worker's board calls fail (board has no default org since
+# 0.1.6; before that they silently landed in ~/.herdr-org/default and lost
+# milestones, marketplace#125): fail at spawn time instead. Skyline-routed
+# shells drop the pane env; measure yours once (ps eww -p <claude-pid> |
+# grep '^HERDR_') and pass it via the tool call's env parameter.
+[ -n "${HERDR_ORG_ROOT:-}" ] || {
+  echo "dispatch-worker: HERDR_ORG_ROOT is not set in this process; refusing to spawn a worker that could not reach its board (marketplace#125)." >&2
+  exit 1
+}
+
+# RELAY TARGET (W3, review I3): the exact relay_send `to=` for the close-out
+# is the orchestrator's RELAY name (the agent= of its relay_await), never a
+# herdr name guessed from a pane and never a native session name.
+if [ -z "$RELAY_TO" ]; then RELAY_TO="${HERDR_ORG_RELAY_TO:-}"; fi
+if [ -n "$RELAY_TO" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+  PANE_AGENT=$($HERDR agent list 2>/dev/null | jq -r --arg p "$HERDR_PANE_ID" '.result.agents[]? | select(.pane_id==$p) | .name // empty' 2>/dev/null | head -1) || PANE_AGENT=""
+  if [ -n "$PANE_AGENT" ] && [ "$PANE_AGENT" != "$RELAY_TO" ]; then
+    echo "dispatch-worker: note: this pane's herdr agent is '$PANE_AGENT', the relay name is '$RELAY_TO'; the pointer says relay_send to=\"$RELAY_TO\". If you relay_await under another agent=, fix --relay-to / HERDR_ORG_RELAY_TO." >&2
+  fi
+fi
+if [ -n "$RELAY_TO" ]; then
+  RELAY_TXT="Close-out relay_send to=\"${RELAY_TO}\" (the orchestrator's relay name; never a native ping name)."
+else
+  # Relay names are box-wide (#23): with no target of our own, the close-out
+  # would go to whatever org's orchestrator holds the name `orchestrator`.
+  CLASH=$($HERDR agent list 2>/dev/null | jq -r --arg ws "$HERDR_WORKSPACE_ID" '
+    [.result.agents[]? | select(.name == "orchestrator")
+     | {w: (.workspace_id // (.pane_id | split(":")[0])), p: .pane_id}
+     | select(.w != $ws)] | .[0] | if . == null then empty else "\(.w) (pane \(.p))" end' 2>/dev/null | head -1) || CLASH=""
+  if [ -n "$CLASH" ]; then
+    echo "dispatch-worker: refused: no relay target is set and herdr lists a live agent named 'orchestrator' in workspace $CLASH, not this one ($HERDR_WORKSPACE_ID). Relay names are box-wide, so this worker's close-out would land in that org's queue. Pass --relay-to orch-<org> (or export HERDR_ORG_RELAY_TO); nothing was split or started." >&2
+    exit 2
+  fi
+  echo "dispatch-worker: no relay target: pass --relay-to <name> or export HERDR_ORG_RELAY_TO=<name>, the agent= of the orchestrator's relay_await (W3); the pointer cannot name the close-out relay_send to=." >&2
+  RELAY_TXT="Close-out relay_send to= the orchestrator's relay name (the agent= of its relay_await) from the brief, never a native ping name."
+fi
+
+# Plain text, never a leading slash: a send that STARTS with a slash command is
+# eaten by Claude's command palette and the task text is silently dropped.
+# BOARD_CMD works as typed in any shell and split on spaces as an argv array.
+# It appears ONCE per pointer: three copies put the replacer pointer over the
+# tty's 1024-byte line limit (LAUNCH BUDGET, header).
+BOARD_CMD="env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $HERE/board"
+BOARD_USE="(minus get, that is your board command in every shell, skyline-routed too; comment ${TODO} \"...\" for milestones)"
+LEAD=""
+if [ -z "$PROMPT" ] && [ -n "$RESUME" ]; then
+  LEAD="You were parked and are back on todo ${TODO}."
+  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. ${RELAY_TXT}"
+elif [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
+  case "$BOUNCE_N" in
+    "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;
+    4) ROUND_TXT=", bounce 4 (escalation)"; READ_ORDER="starting from the latest [BOUNCE 4 / ESCALATION] comment and its DIGEST, and implement ONLY its FIXES" ;;
+    *) ROUND_TXT=", bounce ${BOUNCE_N}/3"; READ_ORDER="starting from the latest [BOUNCE ${BOUNCE_N}/3] comment and its DIGEST, and implement ONLY its FIXES" ;;
+  esac
+  LEAD="you are the REPLACER for todo ${TODO}${ROUND_TXT}: the previous worker is gone, your cwd (the lane tree) holds its committed work at tip ${TIP}. Invoke the herdr-agent-org replacer skill (herdr-replacer) first."
+  PROMPT="${LEAD} Then read the brief, ${BOARD_CMD} get ${TODO} ${BOARD_USE}, ${READ_ORDER}. ${RELAY_TXT}"
+elif [ -z "$PROMPT" ] && [ -n "$TODO" ]; then
+  LEAD="you own todo ${TODO}."
+  PROMPT="${LEAD} Read the brief, ${BOARD_CMD} get ${TODO} ${BOARD_USE}, then invoke the herdr-worker skill and implement it. ${RELAY_TXT}"
+fi
+[ -n "$PROMPT" ] || {
+  echo "dispatch-worker: --prompt or --todo required" >&2
+  exit 2
+}
+
+# LAUNCH BUDGET (header): the line herdr types, `claude <args> '<pointer>'`,
+# with each ' in the pointer costing 3 more bytes as '\'' (exact for plain
+# args; matches the live capture pinned in the test suite).
+launch_len() {
+  q=$(printf '%s' "$1" | tr -cd "'" | wc -c | tr -d ' ')
+  b=$(printf '%s %s' "$START_ARGS" "$1" | wc -c | tr -d ' ')
+  echo $(( 7 + b + 2 + 3 * q ))
+}
+POINTER_FILED=0
+if [ "$(launch_len "$PROMPT")" -gt "$LAUNCH_MAX" ]; then
+  [ -n "$TODO" ] && [ -n "$BOARD" ] && [ -n "$LEAD" ] || {
+    echo "dispatch-worker: the launch line would be $(launch_len "$PROMPT") bytes, over the ${LAUNCH_MAX}-byte budget (a tty drops the Enter of a 1024-byte line, so claude never starts). Only the default pointer is filed as [POINTER] when too long; a custom --prompt over budget is refused: shorten it and put the detail on the board." >&2
+    exit 2
+  }
+  FULL_PROMPT=$PROMPT
+  PROMPT="${LEAD} Your full pointer is the newest [POINTER] comment in: ${BOARD_CMD} get ${TODO}"
+  if [ "$(launch_len "$PROMPT")" -gt "$LAUNCH_MAX" ]; then
+    echo "dispatch-worker: even the short pointer is $(launch_len "$PROMPT") bytes, over the ${LAUNCH_MAX}-byte budget: the board command path is too long; shorten HERDR_ORG_ROOT or the plugin path." >&2
+    exit 2
+  fi
+  printf '**[POINTER]** %s\n' "$FULL_PROMPT" | "$BOARD" comment "$TODO" --stdin >/dev/null 2>&1 || {
+    echo "dispatch-worker: could not file the [POINTER] comment on $TODO; refusing to launch a pointer that points at nothing." >&2
+    exit 1
+  }
+  POINTER_FILED=1
+fi
+
+# RELAUNCH: the old lane goes before the layout is read, so its pane is not
+# counted and its name is free for the new agent.
+WHY="${UPGRADE_REASON:-$KEEP_TIER}"
+# After the reap, a failed split or start would leave the lane dead with no
+# record: file it, and hand back the exact re-dispatch.
+# $2, when set, is a split pane whose close failed: it may still start claude
+# with the same pointer, so it is closed by hand BEFORE the re-dispatch
+# $3, when set, is a split pane left open because herdr could not be asked
+# whether an agent runs there: it is read, never closed on our say-so, and no
+# re-dispatch happens while it may run this lane (review F4, bounce 1; #21).
+relaunch_failed() {
+  repl=""
+  if [ "$REPLACER" -eq 1 ]; then
+    # Round 4 has no --bounce form: the re-dispatch detects it again.
+    case "$BOUNCE_N" in 1|2|3) repl=" --replacer --bounce $BOUNCE_N" ;; *) repl=" --replacer" ;; esac
+  fi
+  redo="dispatch-worker --name $NAME --todo $TODO --cwd $CWD${RELAY_TO:+ --relay-to $RELAY_TO}${UPGRADE_REASON:+ --upgrade-reason \"$UPGRADE_REASON\"}${KEEP_TIER:+ --keep-tier \"$KEEP_TIER\"}${TRUST_FLAG:+ $TRUST_FLAG}${CODE_MODE:+ --code-mode $CODE_MODE}$repl -- $EXTRA_ARGS"
+  if [ -n "${3:-}" ]; then
+    live="a worker may be running in pane $3 (herdr could not be asked; NOT closed): read it (herdr pane read $3 --source visible) and decide by hand; do NOT re-dispatch while it runs this lane's pointer. Only if it does not"
+  elif [ -n "${2:-}" ]; then
+    live="pane $2 may still start claude with this lane's pointer: close pane $2 by hand (herdr pane close $2), THEN re-dispatch"
+  else
+    live="the lane has no live agent. Re-dispatch"
+  fi
+  echo "dispatch-worker: --relaunch $NAME: $1 AFTER pane $OLD_PANE was reaped; $live: $redo" >&2
+  if [ -n "${3:-}" ]; then
+    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** a worker may be running in pane $3 (herdr could not be asked), NOT closed: read it (herdr pane read $3 --source visible), do NOT re-dispatch while it runs this lane; only if it does not: $redo" >/dev/null 2>&1 || true; }
+  else
+    [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH-FAILED: $OLD_PANE reaped, $1]** ${2:+close pane $2 by hand, then }re-dispatch: $redo" >/dev/null 2>&1 || true; }
+  fi
+  exit 1
+}
+# herdr drops the name a beat after its pane closes. Wait up to 10 s for that ($1 says
+# what freed it); when herdr still binds NAME after that, say which pane (#31): a
+# failed start below may be that stale name, not a live agent.
+wait_name_release() {
+  nr_i=0
+  while [ "$nr_i" -lt 10 ] && $HERDR agent get "$NAME" >/dev/null 2>&1; do sleep 1; nr_i=$((nr_i + 1)); done
+  [ "$nr_i" -ge 10 ] || return 0
+  nr_pane=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || nr_pane=""
+  [ -n "$nr_pane" ] || return 0
+  echo "dispatch-worker: WARNING: herdr still binds $NAME to pane $nr_pane 10 s after $1; a failed start below may be that name, not a live agent." >&2
+  if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+    "$BOARD" comment "$TODO" "**[NAME-RELEASE-TIMEOUT]** herdr still binds $NAME to pane $nr_pane 10 s after $1" >/dev/null 2>&1 || true
+  fi
+}
+if [ -n "$OLD_PANE" ]; then
+  [ -x "$HERE/waker-ctl" ] && { "$HERE/waker-ctl" unregister --lane "$NAME" >/dev/null 2>&1 || true; }
+  $HERDR pane close "$OLD_PANE" >/dev/null 2>&1 || { echo "dispatch-worker: --relaunch $NAME: herdr pane close $OLD_PANE failed" >&2; exit 1; }
+  [ -z "$(sess_get "$OLD_SESSION" 3)" ] || sess_set "$OLD_SESSION" closed
+  [ -n "$BOARD" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE reaped, $WHY]** $NAME closed for a relaunch at model=$MODEL" >/dev/null 2>&1 || true; }
+  wait_name_release "the --relaunch reap"
+fi
+
+# Panes are launched by the herdr server and do NOT inherit this process's
+# environment (measured on herdr 0.7.5, 2026-07-28), so the board root and
+# PATH must ride the split explicitly or the worker resolves neither.
+# PLACEMENT (operator order 2026-12-25, in place of the one of 2026-07-28): beside
+# the orchestrator, by place_pane in pane-lib.sh, asked again for every split. An
+# explicit --direction splits the caller's own pane.
+set --
+if [ -n "$CWD" ]; then
+  set -- "$@" --cwd "$CWD"
+elif [ -n "${PWD:-}" ]; then
+  set -- "$@" --cwd "$PWD"
+fi
+set -- "$@" --env "HERDR_ORG_ROOT=$HERDR_ORG_ROOT"
+set -- "$@" --env "PATH=$PATH"
+[ "$NO_ADVISOR" -eq 1 ] && set -- "$@" --env "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1"
+case "$CODE_MODE" in
+  on) set -- "$@" --env "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1" ;;
+  off) set -- "$@" --env "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0" ;;
+esac
+
+# A failed start closes the pane it split, and so (best-effort, never on
+# SIGKILL) does an interrupt, after it ended the start client: a
+# bare shell holding a typed pointer is a stray nobody owns (peer
+# orch-bench-m3 inbox 2026-11-30, lesson 4). Disarmed once the agent started.
+pane_id=""
+STARTED=0
+CLOSE_FAILED=""
+START_PID=""   # the running `herdr agent start`, empty when there is none
+START_LOG=""   # its output
+stop_start() {
+  [ -n "$START_PID" ] || return 0
+  # wait reaps it; the redirect also takes the shell's own "Terminated" line.
+  { kill "$START_PID"; wait "$START_PID"; } 2>/dev/null || true
+  START_PID=""
+}
+close_split() {
+  if [ "$STARTED" -eq 0 ] && [ -n "$pane_id" ]; then
+    # Review I2: a failed close is recorded, never swallowed: the pane may
+    # still start claude late with the same pointer.
+    $HERDR pane close "$pane_id" >/dev/null 2>&1 || CLOSE_FAILED=$pane_id
+  fi
+  SPLIT_PANE=${pane_id:-$SPLIT_PANE}
+  pane_id=""
+}
+# CLAIM (#27): the todo is claimed BEFORE the first split and `agent start`,
+# never after: the start can block for minutes, and a late write undoes what
+# the orchestrator did meanwhile (verified + owner cleared, then set back to
+# in_progress). The todo's status and owner are snapshotted first; a dispatch
+# that does not end STARTED=1 gives the snapshot back, but only while the board
+# still shows this dispatch's claim (owner == NAME, in_progress) and herdr lists no
+# live agent of this name outside this dispatch's split (a second dispatch of the
+# same name that is running), so a value someone else wrote since is never
+# overwritten. CLAIMED is set only from writes that landed. A todo already owned by NAME
+# and in_progress (a relaunch or replacer of a live lane) is a no-op claim and
+# its restore is a no-op. Safe to re-run: CLAIMED is cleared on the first
+# restore, and every dispatch takes its own snapshot.
+CLAIMED=0
+SNAP_STATUS=""
+SNAP_OWNER=""
+SPLIT_PANE=""
+claim_todo() {
+  [ -n "$TODO" ] && [ -n "$BOARD" ] || return 0
+  cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=$("$BOARD" get "$TODO" --json 2>/dev/null) || cl_json=""
+  if [ -z "$cl_json" ]; then
+    # Two failed gets: a todo that exists is never claimed blind (its owner and
+    # status are unknown, and nothing could be restored). The file test is the
+    # board layout (<root>/todos/<slug>.md); no file is a todo not on the board. A root
+    # that cannot be read (board path fails or prints nothing) is not "no file": nothing
+    # could be written or restored there, so it is never claimed blind either.
+    cl_root=$("$BOARD" path 2>/dev/null) || cl_root=""
+    if [ -z "$cl_root" ] || [ -f "$cl_root/todos/$TODO.md" ]; then
+      echo "dispatch-worker: WARNING: board get $TODO failed twice, so todo $TODO is NOT claimed; the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+      return 0
+    fi
+  fi
+  SNAP_STATUS=$(printf '%s' "$cl_json" | jq -r '.status // empty' 2>/dev/null) || SNAP_STATUS=""
+  SNAP_OWNER=$(printf '%s' "$cl_json" | jq -r '.owner // empty' 2>/dev/null) || SNAP_OWNER=""
+  # A resume takes the todo from nobody, and a reviewer never owns it.
+  if [ -n "$RESUME" ] && [ "$SNAP_OWNER" != "$NAME" ]; then
+    { [ -z "$SNAP_OWNER" ] && [ "$REVIEWER" -eq 0 ] && [ -n "$SNAP_STATUS" ]; } || return 0
+  fi
+  # Silenced: stdout is the JSON summary contract, board chatter must not join it.
+  if [ -z "$SNAP_STATUS" ]; then
+    # No readable snapshot (todo not on the board): claim as before, restore nothing.
+    "$BOARD" set-owner "$TODO" "$NAME" >/dev/null || true
+    "$BOARD" set-status "$TODO" in_progress >/dev/null || true
+    return 0
+  fi
+  if ! "$BOARD" set-owner "$TODO" "$NAME" >/dev/null; then
+    echo "dispatch-worker: WARNING: board set-owner $TODO failed, so todo $TODO is NOT claimed; the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+    return 0
+  fi
+  if "$BOARD" set-status "$TODO" in_progress >/dev/null; then
+    if [ "$SNAP_OWNER" != "$NAME" ] || [ "$SNAP_STATUS" != in_progress ]; then CLAIMED=1; fi
+  else
+    # Half a claim is worse than none: give the owner back now. "Rolled back" is
+    # printed only when that write landed; otherwise the exact fix goes on stderr and
+    # on the todo, where a later dispatch's snapshot would not find the old owner.
+    if "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1; then
+      echo "dispatch-worker: WARNING: board set-status $TODO failed, so todo $TODO is NOT claimed (owner rolled back); the dispatch goes on unclaimed. Claim it by hand: board set-owner $TODO $NAME; board set-status $TODO in_progress." >&2
+    else
+      # Values that come off the board are single-quote escaped, so an owner like o'brien pastes safely.
+      sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+      cl_todo=$(sq "$TODO")
+      if [ "$SNAP_STATUS" = in_progress ]; then
+        # An in_progress snapshot (replacer/reclaim of someone else's live todo): the failed-rollback state
+        # (in_progress/NAME) is the same state a re-dispatch of NAME leaves, so no board guard can tell them
+        # apart and no runnable restore is filed; the operator checks for a live worker first (#31 review I2).
+        cl_fix="check that no worker named $NAME is running (herdr agent get $NAME); only if none is, set the owner back by hand: $BOARD set-owner $cl_todo $(sq "$SNAP_OWNER")"
+        echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. No restore command is safe here (the todo was already in_progress); $cl_fix" >&2
+        "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The todo was already in_progress, so the board cannot tell this state from a live re-dispatch of $NAME and no restore command is filed. By hand: $cl_fix" >/dev/null 2>&1 || true
+      else
+        # Guard: owner AND status must still be what the failed rollback left (NAME, SNAP_STATUS), so a
+        # later re-dispatch of NAME (in_progress/NAME) or another lane's claim is left alone.
+        cl_fix="cl=\$($BOARD get $cl_todo --json); if printf %s \"\$cl\" | jq -e --arg s $(sq "$SNAP_STATUS") --arg o $NAME '.status == \$s and (.owner // \"\") == \$o' >/dev/null 2>&1; then $BOARD set-owner $cl_todo $(sq "$SNAP_OWNER") >/dev/null && echo $(sq "restored: owner of $TODO is back to $SNAP_OWNER"); elif printf %s \"\$cl\" | jq -e .status >/dev/null 2>&1; then echo $(sq "left alone: todo is no longer $SNAP_STATUS/$NAME"); else echo $(sq "left alone: todo $TODO could not be read (gone, or board or jq failed)"); fi"
+        echo "dispatch-worker: WARNING: board set-status $TODO failed and so did the owner rollback: todo $TODO is NOT claimed, but its owner is now $NAME (was '$SNAP_OWNER'); the dispatch goes on unclaimed. Restore the owner: $cl_fix" >&2
+        "$BOARD" comment "$TODO" "**[CLAIM-ROLLBACK-FAILED]** dispatch of $NAME could not set $TODO in_progress and could not give the owner back: it is $NAME now, was '$SNAP_OWNER'. The command restores it only while the owner is still $NAME and the status is still $SNAP_STATUS (a re-dispatch of $NAME or another lane's claim is left alone, and it says so). run: $cl_fix" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+}
+# Does the board still show this dispatch's claim (in_progress, owner == name)?
+# 0 yes, 1 no, 2 the board could not be read.
+claim_is_ours() {
+  cl_cur=$("$BOARD" get "$TODO" --json 2>/dev/null) || return 2
+  printf '%s' "$cl_cur" | jq -e --arg n "$NAME" '.status == "in_progress" and .owner == $n' >/dev/null 2>&1
+}
+release_claim() {
+  { [ "$CLAIMED" -eq 1 ] && [ "$STARTED" -eq 0 ]; } || return 0
+  CLAIMED=0
+  # A live agent of this name in another pane (a second dispatch of the same
+  # name that is running) owns the claim now. Only agent_not_found says there is
+  # none: when herdr cannot be asked at all, fail closed and keep the claim (#31).
+  rc_err=$(mktemp 2>/dev/null) || rc_err=/dev/null
+  rc_pane=""
+  if rc_agent=$($HERDR agent get "$NAME" 2>"$rc_err"); then
+    rc_pane=$(printf '%s' "$rc_agent" | jq -r '.result.agent.pane_id // empty' 2>/dev/null) || rc_pane=""
+  elif ! { printf '%s\n' "$rc_agent"; cat "$rc_err" 2>/dev/null; } | grep -q '"agent_not_found"'; then
+    [ "$rc_err" = /dev/null ] || rm -f "$rc_err"
+    rc_ours=0; claim_is_ours || rc_ours=$?
+    if [ "$rc_ours" -eq 0 ]; then
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed): todo $TODO keeps its claim, verify the lane by hand." >&2
+      "$BOARD" comment "$TODO" "**[CLAIM-KEPT: herdr unreadable at release, verify the lane by hand]** the dispatch of $NAME failed and herdr could not say whether a live agent holds the lane, so the claim (owner $NAME, in_progress) stays; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'" >/dev/null 2>&1 || true
+    elif [ "$rc_ours" -eq 2 ]; then
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed), and board get $TODO failed too: the claim on $TODO is left as it is, nothing filed; verify the lane by hand." >&2
+    else
+      echo "dispatch-worker: herdr unreadable at release (agent get $NAME failed), and the board no longer shows this dispatch's claim on $TODO: left as it is, nothing filed." >&2
+    fi
+    return 0
+  fi
+  [ "$rc_err" = /dev/null ] || rm -f "$rc_err"
+  if [ -n "$rc_pane" ] && [ "$rc_pane" != "$SPLIT_PANE" ]; then
+    echo "dispatch-worker: live agent $NAME in pane $rc_pane (not this dispatch's split): todo $TODO keeps its claim, not restored." >&2
+    return 0
+  fi
+
+  rc_ours=0; claim_is_ours || rc_ours=$?
+  [ "$rc_ours" -ne 2 ] || echo "dispatch-worker: board get $TODO failed at release, so the claim on $TODO was NOT given back and may still stand; before it: status '$SNAP_STATUS', owner '$SNAP_OWNER'. Restore it by hand." >&2
+  [ "$rc_ours" -eq 0 ] || return 0
+  "$BOARD" set-status "$TODO" "$SNAP_STATUS" >/dev/null 2>&1 || true
+  "$BOARD" set-owner "$TODO" "$SNAP_OWNER" >/dev/null 2>&1 || true
+}
+on_exit() {
+  place_unlock
+  stop_start
+  [ -z "$START_LOG" ] || rm -f "$START_LOG"
+  [ "$STARTED" -eq 1 ] || settle_session failed
+  close_split
+  release_claim
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+# marketplace#29: is a live Claude TUI (or its folder-trust dialog) in the
+# frame read after a start timeout? Prints "agent" or nothing. Counts a row
+# only by its SHAPE, after leading spaces: a permission-mode footer (bypass,
+# accept edits, plan; real accept-edits frame pinned in the tests), the
+# default footer `? for shortcuts`, a spinner row with `esc to interrupt`, the
+# banner behind its glyph (`▗ ▗ ▖ ▖  Claude Code v2.1.333` in v2.1.333,
+# `│ ✻ Welcome to Claude Code` earlier), or a trust-dialog row (the real
+# dialog draws ONLY the selected option, so `❯ No, exit` stands alone).
+# A row that is the echo of the typed launch line never counts: from the row
+# where `claude` starts the typed text, each following row whose text (spaces
+# ignored: a wrap trims them) continues the typed text is echo, while an
+# interleaved row (Restored session) is skipped without ending the echo.
+# With no launch row in view, a row whose text lies inside the typed text is
+# treated as echo only when it is ABOVE the first TUI-shaped row (#31): that
+# row and every row below it are the TUI, whatever the pointer names.
+frame_seen() {
+  fs_typed=$(printf 'claude %s %s' "$START_ARGS" "'$(printf '%s' "$2" | sed "s/'/'\\\\''/g")'" | tr -d ' \t\n')
+  printf '%s\n' "$1" | DW_TYPED=$fs_typed TRUST_WORDINGS=$TRUST_WORDINGS awk "$TRUST_AWK"'
+    function shape(r,   i) {
+      sub(/^[ \t]+/, "", r)
+      if (index(r, "? for shortcuts") == 1) return 1
+      if (index(r, "⏵⏵ bypass permissions on") == 1 || index(r, "⏵⏵ accept edits on") == 1 || index(r, "⏸ plan mode on") == 1) return 1
+      if (trust_title(r) || index(r, "Enter to confirm · Esc to cancel") == 1 || index(r, "enter to confirm · esc to cancel") == 1) return 1
+      for (i = 1; i <= trust_n; i++) if (index(r, "❯ " trust_y[i]) == 1) return 1
+      if (index(r, "❯ No, exit") == 1) return 1
+      if (index(r, "esc to interrupt") && r ~ /^(✻|✽|✶|✳|✢|·|\*) /) return 1
+      if ((index(r, "Welcome to Claude Code") || r ~ /Claude Code v[0-9]/) && r ~ /^(│|╭|▐|▗|▘|▝|▛|▜|✻)/) return 1
+      return 0
+    }
+    BEGIN { trust_load(); t = ENVIRON["DW_TYPED"]; pos = -1; hit = 0; n = 0 }
+    { L[++n] = $0 }
+    END {
+      # marketplace#31: with no launch row in view, a row inside the typed
+      # text is echo only ABOVE the first TUI-shaped row; that row and
+      # everything below it is the TUI, even when the pointer names its text.
+      first = n + 1
+      for (i = 1; i <= n; i++) if (shape(L[i])) { first = i; break }
+      for (i = 1; i <= n; i++) {
+        c = L[i]; gsub(/[ \t\r]/, "", c)
+        if (c == "") continue
+        j = index(c, "claude")
+        if (j && index(t, substr(c, j)) == 1) { pos = length(c) - j + 1; continue }
+        if (pos >= 0 && pos < length(t) && index(substr(t, pos + 1), c) == 1) { pos += length(c); continue }
+        if (pos < 0 && i < first && index(t, c)) continue
+        if (shape(L[i])) { hit = 1; break }
+      }
+      if (hit) print "agent"
+    }'
+}
+
+# After a start failure the agent may not be registered yet: poll for up to
+# $SETTLE_SECS before reading "none" as final.
+# A start failure that herdr's own words mark as a usage error is deterministic:
+# no agent can be on its way, so the pane is not polled for one. These are
+# herdr 0.9.5's real errors (header, START OUTCOMES): the codes
+# invalid_agent_name and agent_pane_not_found, and the plain text
+# "unsupported interactive agent kind". Every other failure,
+# agent_name_not_found included, may still be an agent that registers a beat later.
+start_usage_error() {
+  case "$1" in *invalid_agent_name*|*agent_pane_not_found*|*"unsupported interactive agent kind"*) return 0 ;; esac
+  return 1
+}
+pane_agent_settled() {
+  pas_i=0
+  while :; do
+    pas_r=$(pane_agent "$1")
+    [ "$pas_r" = none ] || { printf '%s\n' "$pas_r"; return 0; }
+    [ "$pas_i" -lt "$SETTLE_SECS" ] || break
+    sleep 1; pas_i=$((pas_i + 1))
+  done
+  echo none
+}
+
+# Run `herdr agent start` (the arguments) in the background and return its exit
+# code, its output in $START_LOG; or return 0 as soon as herdr lists the agent of
+# this pane as working (#36, START OUTCOMES). herdr can leave the agent unnamed when
+# its client is cut off, and everything after the start asks for it by name.
+start_agent() {
+  "$@" >"$START_LOG" 2>&1 &
+  START_PID=$!
+  sa_i=0
+  while kill -0 "$START_PID" 2>/dev/null; do
+    sleep 0.2; sa_i=$((sa_i + 1))
+    [ $((sa_i % 5)) -eq 0 ] || continue
+    sa_have=$(pane_agent "$pane_id")
+    case "$sa_have" in
+      "working|"*)
+        stop_start
+        [ "${sa_have#*|}" = "$NAME" ] || $HERDR agent rename "$pane_id" "$NAME" >/dev/null 2>&1 || true
+        return 0 ;;
+    esac
+  done
+  sa_rc=0; wait "$START_PID" || sa_rc=$?
+  START_PID=""
+  return "$sa_rc"
+}
+
+START_LOG=$(mktemp) || {
+  [ -n "$OLD_PANE" ] && relaunch_failed "mktemp failed"
+  echo "dispatch-worker: mktemp failed; nothing was claimed, split or started." >&2
+  exit 1
+}
+claim_todo
+ATTEMPT=1
+while :; do
+  place_lock
+  at=$HERDR_PANE_ID; dir=$DIR; ratio=""
+  [ -n "$DIR" ] || read -r at dir ratio <<EOF
+$(place_pane "$HERDR_PANE_ID")
+EOF
+  split_json=$($HERDR pane split --pane "$at" --direction "$dir" ${ratio:+--ratio "$ratio"} --no-focus "$@") || split_json=""
+  pane_id=$(printf '%s\n' "$split_json" | jq -r '.result.pane.pane_id // empty' 2>/dev/null) || pane_id=""
+  [ -n "$pane_id" ] || {
+    [ -n "$OLD_PANE" ] && relaunch_failed "herdr pane split failed"
+    echo "dispatch-worker: failed to parse pane_id from:" >&2
+    printf '%s\n' "$split_json" >&2
+    exit 1
+  }
+  # Labelled before the start, which can take a while: place_pane of the next
+  # dispatch knows a worker by its label.
+  $HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
+  place_unlock
+
+  # A freshly split pane's shell needs a beat before `agent start` accepts it
+  # (agent_pane_busy: "not an available shell"; hit live 2026-07-28). Retry with
+  # a short backoff instead of racing the shell prompt.
+  tries=0
+  while :; do
+    # The pointer rides the launch arguments: `claude "prompt"` starts the TUI
+    # with the prompt auto-submitted as the first message (documented CLI
+    # behavior), so nothing is typed into the composer (L11).
+    start_rc=0
+    file_session
+    if [ -n "$START_ARGS" ]; then
+      # shellcheck disable=SC2086
+      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- $START_ARGS "$PROMPT" || start_rc=$?
+    else
+      start_agent $HERDR agent start "$NAME" --kind "$KIND" --pane "$pane_id" --timeout "$TIMEOUT" -- "$PROMPT" || start_rc=$?
+    fi
+    start_out=$(cat "$START_LOG")
+    [ "$start_rc" -eq 0 ] && break
+    # Only the fresh-pane readiness race is retried here; every other failure
+    # is deterministic, and retrying it 10x buries the real error herdr already
+    # reported cleanly (marketplace#128).
+    case "$start_out" in
+      *agent_pane_busy*|*"not an available shell"*) ;;
+      *) break ;;
+    esac
+    tries=$((tries + 1))
+    [ "$tries" -lt 10 ] || break
+    settle_session failed
+    next_session
+    sleep 1
+  done
+  [ "$start_rc" -eq 0 ] && break
+  # A start that did not return success is not proof that no worker runs (#21,
+  # START OUTCOMES in the header): herdr is asked before any pane is closed, and
+  # a herdr-named agent wins over whatever the frame shows.
+  dead=$pane_id
+  START_ERR=$(printf '%s' "$start_out" | tr '\n' ' ' | cut -c1-200)
+  case "$start_out" in
+    *agent_not_ready*) why=not-ready ;;
+    *"timed out"*) why=timeout ;;
+    *) why=failed ;;
+  esac
+  seen=""; why_txt=""
+  if [ "$why" = timeout ]; then
+    # marketplace#18: `timed out waiting for agent startup`, seen when the fresh
+    # pane's shell was still restoring its session. The pane is read ONCE (never
+    # typed into, L11), and the frame is saved so a misread can be diagnosed.
+    frame=$($HERDR pane read "$dead" --source visible --lines 40 --format text 2>/dev/null) || frame=""
+    # mktemp, never a fixed name: a symlink pre-placed at a predictable path
+    # would otherwise be written through (#23).
+    FRAME_FILE=$(mktemp "${DISPATCH_FRAME_DIR:-/tmp}/dispatch-worker-$(printf '%s' "$dead" | tr -c 'A-Za-z0-9_-' '_').XXXXXX" 2>/dev/null) || FRAME_FILE=""
+    if [ -n "$FRAME_FILE" ]; then
+      printf '%s\n' "$frame" >"$FRAME_FILE" 2>/dev/null || FRAME_FILE=""
+    fi
+    if [ -n "$FRAME_FILE" ]; then
+      echo "dispatch-worker: start timeout frame saved to $FRAME_FILE" >&2
+    else
+      echo "dispatch-worker: start timeout frame NOT saved (mktemp or write failed under ${DISPATCH_FRAME_DIR:-/tmp})" >&2
+    fi
+    # Review F1 (bounce 1) + marketplace#29: the visible frame also holds the
+    # shell's echo of the typed launch line, `claude ... '<pointer>'` (herdr
+    # quotes each ' as '\''), hard-cut at the pane width, sometimes with
+    # session-restore output interleaved or a row's trailing space trimmed.
+    # A pointer naming "? for shortcuts" or "esc to interrupt" must not make
+    # a bare shell read as an agent, so frame_seen counts only TUI ROW shapes
+    # and never a row that is part of that echo.
+    seen=$(frame_seen "$frame" "$PROMPT")
+    [ -n "$seen" ] || seen="bare shell, no agent"
+    case "$seen" in agent) ;; *) case "$frame" in
+      *"Restored session"*) seen="Restored session, no agent" ;;
+      "") seen="frame unreadable" ;;
+    esac ;; esac
+    why_txt="agent start timed out on pane $dead (launch line $(launch_len "$PROMPT") bytes, budget $LAUNCH_MAX; pane shows: $seen), frame ${FRAME_FILE:+saved to }${FRAME_FILE:-not saved}: $START_ERR"
+  fi
+  have=$(pane_agent "$dead")
+  if [ "$why" != not-ready ] && [ "$have" = none ] && [ "$seen" != agent ] && ! start_usage_error "$start_out"; then have=$(pane_agent_settled "$dead"); fi
+  case "$have" in none|unknown) ;; *) LIVE_STATUS=${have%%|*}; LIVE_NAME=${have#*|} ;; esac
+  if [ -n "$LIVE_STATUS" ] || [ "$why" = not-ready ] || [ "$seen" = agent ]; then
+    # A worker is there, or the trust dialog is: keep the pane, disarm the trap,
+    # and let the post-start bookkeeping and the trust path below run on it.
+    STARTED=1
+    case "$LIVE_STATUS" in working|idle) LIVE_OK=1 ;; esac
+    if [ -n "$LIVE_STATUS" ]; then RECOVERED="$why:herdr-listed"
+    elif [ "$why" = not-ready ]; then RECOVERED="not-ready:unlisted"
+    else RECOVERED="timeout:frame-only"; fi
+    [ "$LIVE_NAME" = "$NAME" ] || $HERDR agent rename "$dead" "$NAME" >/dev/null 2>&1 || true
+    echo "dispatch-worker: [DISPATCH-RECOVERED: $dead, $RECOVERED] ${why_txt:-agent start $why on pane $dead: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed." >&2
+    break
+  fi
+  if [ "$have" = unknown ]; then
+    # herdr cannot be asked: closing could kill a worker, retrying could start a
+    # second one on this todo. Leave the pane, name it, stop.
+    STARTED=1
+    settle_session unknown
+    left="herdr agent list could not be read, so pane $dead is NOT closed and NOT retried (a worker may be running there)"
+    if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+      "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: ${why_txt:-agent start $why on pane $dead: $START_ERR}; $left" >/dev/null 2>&1 || true
+    fi
+    echo "dispatch-worker: [DISPATCH-FAILED: $dead] ${why_txt:-agent start $why on pane $dead: $START_ERR}; $left. Read it (herdr pane read $dead --source visible) and decide by hand before any re-dispatch." >&2
+    [ -n "$OLD_PANE" ] && relaunch_failed "agent start $why on pane $dead; $left" "" "$dead"
+    exit 1
+  fi
+  # herdr confirms no agent in the pane (and the frame shows none).
+  if [ "$why" = timeout ]; then
+    if [ "$ATTEMPT" -eq 2 ]; then
+      close_split
+      if [ -n "$CLOSE_FAILED" ]; then left="second attempt; pane $dead NOT closed: herdr pane close failed, close it by hand"; else left="second attempt; pane $dead closed, no third try"; fi
+      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+        "$BOARD" comment "$TODO" "**[DISPATCH-FAILED: $dead]** dispatch-worker: $why_txt; $left" >/dev/null 2>&1 || true
+      fi
+      echo "dispatch-worker: [DISPATCH-FAILED: $dead] $why_txt; $left." >&2
+      [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out twice; $left" "${CLOSE_FAILED:-}"
+      exit 1
+    fi
+    close_split
+    # The filing is written after the close and carries its real outcome.
+    if [ -n "$CLOSE_FAILED" ]; then
+      if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+        "$BOARD" comment "$TODO" "**[INCIDENT]** dispatch-worker: $why_txt; pane $dead NOT closed (herdr pane close failed), no retry" >/dev/null 2>&1 || true
+      fi
+      echo "dispatch-worker: agent start timed out on pane $dead and herdr pane close $dead failed: NOT retrying, since a claude that starts late in that pane holds the same pointer (two workers on one todo). Close pane $dead by hand, then re-dispatch." >&2
+      # Review I2-r2: a relaunch already reaped its old pane; file it.
+      [ -n "$OLD_PANE" ] && relaunch_failed "agent start timed out on pane $dead; pane $dead NOT closed: herdr pane close failed" "$dead"
+      exit 1
+    fi
+    echo "dispatch-worker: [DISPATCH-RETRY: $dead, $seen] agent start timed out; closed it, retrying ONCE in a fresh split: $start_out" >&2
+    if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+      "$BOARD" comment "$TODO" "**[DISPATCH-RETRY: $dead, $seen]** dispatch-worker: $why_txt; pane closed, retrying once in a fresh split" >/dev/null 2>&1 || true
+    fi
+    # The name is still bound to the dead pane for a beat (same wait as
+    # --relaunch): start the retry only once herdr has released it.
+    wait_name_release "the failed start was closed"
+    settle_session failed
+    next_session
+    ATTEMPT=2
+    continue
+  fi
+  how="agent start failed on pane $pane_id"
+  [ "$tries" -ge 10 ] && how="agent start failed after $tries tries on pane $pane_id"
+  [ "$ATTEMPT" -eq 2 ] && how="$how (second attempt)"
+  # Review I2-r2: close the split FIRST, so a relaunch's record carries the
+  # real close outcome instead of leaving it to the EXIT trap.
+  dead=$pane_id
+  close_split
+  if [ -n "$CLOSE_FAILED" ]; then closed="pane $dead NOT closed: herdr pane close failed, close it by hand"; else closed="pane closed"; fi
+  [ -n "$OLD_PANE" ] && relaunch_failed "$how; $closed" "${CLOSE_FAILED:-}"
+  echo "dispatch-worker: $how: $start_out ($closed)" >&2
+  exit 1
+done
+STARTED=1
+settle_session live
+# Filed before anything waits: a call killed below leaves a todo that says what runs.
+[ -n "$RESUME" ] && { "$BOARD" comment "$TODO" "[RESUMED: $pane_id] $NAME, session $SESSION" >/dev/null || true; }
+
+# Lane marker (org-stop-gate.sh): org-lane-mark.sh sees only a dispatch typed
+# into the tool call, never one run from inside a script, so record the lane
+# here too, after the start succeeded. The session is $CLAUDE_CODE_SESSION_ID
+# (the hook's session_id) or, in a shell that dropped it, the pane map the hook
+# keeps; neither found means nothing is recorded. A duplicate of the hook's own
+# line is harmless: one doorbell closes both.
+SID="${CLAUDE_CODE_SESSION_ID:-}"
+if [ -z "$SID" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+  SID=$(cat "/tmp/claude-herdr-org-pane-$(printf '%s' "$HERDR_PANE_ID" | tr -c 'A-Za-z0-9_-' '_')" 2>/dev/null) || SID=""
+fi
+if [ -n "$SID" ]; then
+  printf '%s dispatch %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${TODO:--}" "$NAME" >> "/tmp/claude-herdr-org-lanes-$SID" 2>/dev/null || true
+fi
+
+# L18: label the pane too. The agent name carries sidebar identity while the
+# agent lives; the pane label outlives it, so a reaped lane stays legible. Set
+# again after the start: whether `agent start` keeps the first one is not measured.
+$HERDR pane rename "$pane_id" "${NAME}${TODO:+: $TODO}" >/dev/null 2>&1 || true
+
+# org-waker (L6): a registered lane's settle, block, or death rings the
+# conductor. Soft dependency: skipped without a --wake-target or the plugin;
+# the fallback-wait doctrine covers that org.
+WAKER="skipped"
+WCTL="$HERE/waker-ctl"
+if [ -n "$WAKE_TARGET" ] && [ -x "$WCTL" ] && "$WCTL" present 2>/dev/null; then
+  if "$WCTL" register --pane "$pane_id" --lane "$NAME" --target "$WAKE_TARGET" ${TODO:+--todo "$TODO"} ${BEAT_NOTE:+--beat-note "$BEAT_NOTE"} >/dev/null 2>&1; then
+    WAKER="registered"
+  fi
+fi
+
+# The pointer rode the launch args; there is nothing to type and nothing to
+# recover (L11). Confirm the session actually started processing it. A
+# session that never reached working may be parked on the folder-trust dialog.
+SUBMIT="launch-arg"
+TRUST="none"
+read_frame() { $HERDR agent read "$NAME" --source visible --lines 40 --format text 2>/dev/null || true; }
+send_key() { $HERDR agent send-keys "$NAME" "$1" >/dev/null 2>&1 || true; }
+if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
+  SUBMIT="launch-arg-unconfirmed"
+  frame=$(read_frame)
+  UNKNOWN_TITLE=$(trust_unknown "$frame")
+  if [ -n "$UNKNOWN_TITLE" ]; then
+    TRUST="unknown"
+  elif trust_dialog_up "$frame"; then
+    TRUST="prompt"
+    case "$TRUST_FLAG" in
+      --accept-trust) TRUST_BY="flag" ;;
+      "") if trusted_copy "${CWD:-$PWD}"; then TRUST_BY="default"; fi ;;
+      *) NOT_TRUSTED="--no-accept-trust" ;;
+    esac
+    if [ -n "$TRUST_BY" ]; then
+      answer_trust
+      if [ "$TRUST" = accepted ]; then
+        if $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
+          SUBMIT="launch-arg"
+        else
+          frame=$(read_frame)
+          UNKNOWN_TITLE=$(trust_unknown "$frame")
+          if [ -n "$UNKNOWN_TITLE" ]; then TRUST="unknown"
+          elif trust_dialog_up "$frame"; then TRUST="unconfirmed"; STILL_UP=1; fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+# The question of a first Code Mode session (header, CODE MODE).
+if [ "$SUBMIT" != launch-arg ] && printf '%s\n' "$frame" | grep -qE '^[ ❯0-9.]*Yes, turn on Code Mode'; then
+  echo "dispatch-worker: $NAME stands on Claude Code's question whether to turn on Code Mode, which nobody has confirmed on this machine. No key was sent. Answer it once by hand in that pane, or reap it and re-dispatch with --code-mode off." >&2
+fi
+
+# The name of a resumed agent (header, NAME). An agent that herdr has seen blocked, on a
+# question or on a trust dialog (still up or answered), has no deadline and keeps its name.
+if [ -n "$RESUME" ] && [ "$TRUST" = none ]; then
+  kn_i=0
+  while :; do
+    kn=$($HERDR agent get "$pane_id" 2>/dev/null | jq -r '.result.agent | "\(if .launch_pending then (if .agent_status == "blocked" then "blocked" else "true" end) else "false" end) \(.name // "")"' 2>/dev/null) || kn=""
+    { [ "${kn%% *}" = true ] && [ "$kn_i" -lt $((TIMEOUT / 1000 + 5)) ]; } || break
+    sleep 1; kn_i=$((kn_i + 1))
+  done
+  case "$kn" in
+    "false ") $HERDR agent rename "$pane_id" "$NAME" >/dev/null 2>&1 || kn="" ;;
+  esac
+  case "$kn" in
+    "false "*|"blocked "*) ;;
+    *) echo "dispatch-worker: WARNING: pane $pane_id may lose its name $NAME in herdr; --park $NAME still finds it by its session." >&2 ;;
+  esac
+fi
+
+# Report the state the caller should sanity-check instead of assuming the
+# send landed.
+state=$($HERDR agent get "$NAME" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || echo unknown)
+case "$TRUST" in
+  unknown)
+    state="trust-prompt"
+    echo "dispatch-worker: $NAME is parked on what looks like a trust dialog of Claude Code that this script does not know: \"$UNKNOWN_TITLE\". No key was sent to it, and --accept-trust does not answer it. Read the pane (herdr agent read $NAME --source visible) and decide by hand; a new wording is one line in TRUST_WORDINGS, pane-lib.sh." >&2
+    ;;
+  prompt)
+    state="trust-prompt"
+    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Not answered: $NOT_TRUSTED. Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
+    ;;
+  unconfirmed)
+    state="trust-prompt"
+    if [ "${STILL_UP:-0}" -eq 1 ]; then
+      echo "dispatch-worker: trust ($TRUST_BY): enter was sent to the selected row that trusts, and a trust dialog is still up: the same one, or a second one. No further key was sent. Read the pane (herdr agent read $NAME --source visible) and decide by hand." >&2
+    elif [ "${FLIP_YES:-0}" -eq 1 ]; then
+      echo "dispatch-worker: trust ($TRUST_BY): the frame settled on the row that trusts (\"Yes, I trust ...\") only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
+    else
+      echo "dispatch-worker: trust ($TRUST_BY): after ${moves:-0} move key(s) the frame never showed the row that trusts (\"Yes, I trust ...\") as selected, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
+    fi
+    ;;
+esac
+
+# EXIT CODE (header): a start herdr reported as failed is exit 0 only when herdr
+# lists the agent working or idle, or the launch pointer was confirmed working
+# after all (e.g. the trust dialog was answered); otherwise 3. state=trust-prompt
+# is always 3, whichever way the start went: the pane needs operator action.
+EXIT_RC=0
+if [ -n "$RECOVERED" ] && [ "$LIVE_OK" -ne 1 ] && [ "$SUBMIT" != "launch-arg" ]; then EXIT_RC=3; fi
+if [ "$state" = "trust-prompt" ]; then EXIT_RC=3; fi
+if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
+  # The claim was made before the start (claim_todo); nothing is set here.
+  [ -n "$MARKERS" ] && { "$BOARD" comment "$TODO" "**$MARKERS** dispatched as $NAME (kind $KIND, pane $pane_id)" >/dev/null || true; }
+  [ -n "$OLD_PANE" ] && { "$BOARD" comment "$TODO" "**[RELAUNCH: $OLD_PANE -> $pane_id, ${UPGRADE_REASON:-$KEEP_TIER}]** $NAME relaunched at model=$MODEL" >/dev/null || true; }
+  # The gauge verdict is the L17/L10 evidence the board used to get only as prose.
+  [ -n "$GAUGE" ] && { "$BOARD" comment "$TODO" "**[$GAUGE]** at dispatch of $NAME" >/dev/null || true; }
+  [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
+fi
+
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"accepted_by":%s,"code_mode":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s,"session":%s}\n' \
+  "$(printf '%s' "$NAME" | jq -Rs .)" \
+  "$(printf '%s' "$pane_id" | jq -Rs .)" \
+  "$(printf '%s' "$KIND" | jq -Rs .)" \
+  "$(printf '%s' "$TODO" | jq -Rs .)" \
+  "$(printf '%s' "$state" | jq -Rs .)" \
+  "$(printf '%s' "$MODEL" | jq -Rs .)" \
+  "$(printf '%s' "$EFFORT" | jq -Rs .)" \
+  "$(printf '%s' "$ADVISOR" | jq -Rs .)" \
+  "$(printf '%s' "$DEFAULTED" | jq -Rs .)" \
+  "$(printf '%s' "$MARKERS" | jq -Rs .)" \
+  "$(printf '%s' "$GAUGE" | jq -Rs .)" \
+  "$(printf '%s' "$WAKER" | jq -Rs .)" \
+  "$(printf '%s' "$SUBMIT" | jq -Rs .)" \
+  "$(printf '%s' "$TRUST" | jq -Rs .)" \
+  "$(if [ "$TRUST" = accepted ]; then printf '%s' "$TRUST_BY"; fi | jq -Rs .)" \
+  "$(printf '%s' "$CODE_MODE" | jq -Rs .)" \
+  "$(printf '%s' "$OLD_PANE" | jq -Rs .)" \
+  "$([ "$REPLACER" -eq 1 ] && echo true || echo false)" \
+  "$(printf '%s' "$TIP" | jq -Rs .)" \
+  "${BOUNCE_N:-null}" \
+  "$(printf '%s' "$RELAY_TO" | jq -Rs .)" \
+  "$([ "$NO_ADVISOR" -eq 1 ] && echo true || echo false)" \
+  "$([ "$POINTER_FILED" -eq 1 ] && echo true || echo false)" \
+  "$(launch_len "$PROMPT")" \
+  "$ATTEMPT" \
+  "$(printf '%s' "$RECOVERED" | jq -Rs .)" \
+  "$(printf '%s' "$SESSION" | jq -Rs .)"
+[ "$EXIT_RC" -eq 0 ] || exit "$EXIT_RC"
