@@ -18,7 +18,7 @@ use crate::queue::{
 };
 
 /// relay_status `nudge.error`. No path in it: a second device reads it too.
-const NO_HELPER: &str = "The nudge helper script is missing or cannot be read, so sleeping sessions are not woken; run `relay-ctl install-daemon` from an up-to-date plugin checkout on the machine that runs this relay.";
+const NO_HELPER: &str = "The nudge helper script is missing or cannot be read, so sleeping sessions are not woken; run `sh relay-ctl install-daemon` in the org-relay folder of an up-to-date marketplace checkout on the machine that runs this relay.";
 
 /// Off on Windows: the helper is a /bin/sh script.
 pub fn nudge_enabled() -> bool {
