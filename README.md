@@ -45,7 +45,7 @@ watchdog is off there: `nudge-deliver` is not next to an installed binary, and
 the watchdog runs it with `/bin/sh`.
 
 **Local build:** `cargo build --release`; point the plugin at it with
-`ORG_RELAY_BIN=$PWD/target/release/org-relay sh <marketplace checkout>/herdr-plugins/org-relay/relay-ctl install-daemon`.
+`ORG_RELAY_BIN=$PWD/target/release/org-relay sh <claudecode-jev-marketplace checkout>/herdr-plugins/org-relay/relay-ctl install-daemon`.
 
 **Design (settled):** data plane = SQLite queue — ONE box-wide db for every
 org (`~/.config/herdr/org-relay/relay.db`, set as ORG_RELAY_DB by the launchd

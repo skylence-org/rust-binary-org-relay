@@ -18,7 +18,7 @@ use crate::queue::{
 };
 
 /// relay_status `nudge.error`. No path in it: a second device reads it too.
-const NO_HELPER: &str = "The nudge helper script is missing or cannot be read, so sleeping sessions are not woken; run `sh relay-ctl install-daemon` in the org-relay folder of an up-to-date marketplace checkout on the machine that runs this relay.";
+const NO_HELPER: &str = "The nudge helper script is missing or cannot be read, so sleeping sessions are not woken; run `sh relay-ctl install-daemon` in the org-relay folder of an up-to-date claudecode-jev-marketplace checkout on the machine that runs this relay.";
 
 /// Off on Windows: the helper is a /bin/sh script.
 pub fn nudge_enabled() -> bool {
@@ -228,7 +228,7 @@ fn nudge_tick(
             json!({"event": "nudge", "recipient": recipient, "outcome": outcome,
             "unconsumed": unconsumed, "oldest_unconsumed_age_s": oldest_age_s}),
         );
-        // A helper lost during the call rang nobody: no cooldown for that.
+        // A helper lost during the call may have rung nobody: no cooldown for that.
         if usable(helper) {
             last.insert(recipient, (Instant::now(), outcome));
         }
