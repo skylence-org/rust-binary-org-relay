@@ -6,14 +6,15 @@
 #   dispatch-worker --name NAME [--kind KIND] [--cwd PATH] [--direction right|down] \
 #                   [--todo SLUG] [--prompt TEXT] [--timeout MS] [--model M] [--relay-to ORCH] \
 #                   [--wake-target ORCH] [--beat-note TEXT] [--upgrade-reason TEXT] [--no-gauge] \
-#                   [--keep-tier TEXT] [--accept-trust] [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
+#                   [--keep-tier TEXT] [--accept-trust|--no-accept-trust] [--code-mode on|off] \
+#                   [--reviewer] [--replacer [--bounce N]] [-- agent-args...]
 #   dispatch-worker --relaunch NAME [--model M] (--upgrade-reason TEXT | --keep-tier TEXT) \
-#                   [--todo SLUG] [--cwd PATH] [--accept-trust] [-- agent-args...]
+#                   [--todo SLUG] [--cwd PATH] [--accept-trust|--no-accept-trust] [--code-mode on|off] [-- agent-args...]
 #   dispatch-worker --park NAME [--why TEXT] [--session UUID] [--todo SLUG]
-#   dispatch-worker --resume SLUG [--name NAME] [--session UUID] [--prompt TEXT] [--accept-trust] [--relay-to ORCH]
-#   --relaunch carries only what is passed again: the old lane's other agent
-#   args (--effort, --advisor, ...) and its waker registration are dropped
-#   unless repeated on the relaunch.
+#   dispatch-worker --resume SLUG [--name NAME] [--session UUID] [--prompt TEXT] [--accept-trust|--no-accept-trust] [--relay-to ORCH]
+#   --relaunch carries only what is passed again and the --code-mode of the old
+#   lane: its other agent args (--effort, --advisor, ...) and its waker
+#   registration are dropped unless repeated on the relaunch.
 #
 # With no --direction, placement is automatic and beside the orchestrator: the
 # first worker splits its pane RIGHT (it keeps 0.4 of the width, at least 80
@@ -97,8 +98,8 @@
 #   herdr lists an agent in the pane (working or idle): started. No retry, no
 #     close, exit 0 (submit=launch-arg once it is working).
 #   agent_not_ready (trust dialog): the pane stays open and the trust path
-#     below runs: --accept-trust answers the dialog and the start is
-#     re-checked; without it state=trust-prompt and the hint, exit 3.
+#     below runs: an answered dialog is re-checked; an unanswered one is
+#     state=trust-prompt and the hint, exit 3.
 #   the visible frame shows a live agent herdr does not list, or herdr lists
 #     one in another state (blocked, ...): started, unconfirmed. Pane kept,
 #     exit 3.
@@ -205,8 +206,10 @@
 # stderr, and the start goes on without one. Before each start the script files
 # `session: <uuid> name=<agent> cwd=<lane tree>` on the todo and adds one
 # tab-separated line to $HERDR_ORG_ROOT/sessions.tsv:
-#   slug  name  uuid  cwd  pane  started(UTC)  state  args
-# (slug is - without --todo; args are the agent args without --session-id).
+#   slug  name  uuid  cwd  pane  started(UTC)  state  args  [code mode]
+# (slug is - without --todo; cwd has its symlinks resolved, as the start has; args are
+# the agent args without --session-id, a tab or newline in them is a space; the last
+# field, on or off, is there only when --code-mode was passed).
 # state: starting, live, failed (no agent came up: never resumed), unknown (herdr
 # could not be asked), closed (reaped by --relaunch). An id is used for one start
 # only: a busy-pane retry, a retry in a fresh split and a --relaunch each get
@@ -267,12 +270,24 @@
 # NAME on the todo; that todo has to be in_progress, and all their other rules stay. No
 # such agent, two of them, or one with another name: exit 2, nothing closed.
 #
+# CODE MODE (1.11.4): --code-mode on|off sets CLAUDE_CODE_EXPERIMENTAL_CODE_MODE to 1
+# or 0 in the worker's pane, anything else is exit 2. Without the flag nothing is set
+# and the machine's setting counts. A 0 in one place wins over a 1 in another: off
+# holds against a 1 in the user settings, on does not against a 0 there. claude
+# resumes a Code Mode session only with Code Mode on, so --resume sets what the
+# session was started with and refuses the flag, and --relaunch keeps it unless the
+# flag is passed. A --replacer is a new agent: pass the flag again. On a machine where
+# nobody has confirmed Code Mode yet, claude asks before the first such session and the
+# worker stands still: submit=launch-arg-unconfirmed, and stderr names the question (by
+# the wording in Claude Code's docs, not seen live). No key is sent to it.
+#
 # A Claude lane worker also needs full-auto args, which are NOT applied for you:
 #   dispatch-worker --name impl-a --todo impl-a --cwd /abs/lane-tree \
 #     -- --permission-mode bypassPermissions
 #
 # The --cwd should be the lane tree the orchestrator already created MCP-first
-# (skyline_workspace_create with an absolute from_path), not a bare checkout.
+# (skyline_workspace_create with an absolute from_path), not a bare checkout. One that
+# is no folder is refused: exit 2, nothing split or filed.
 #
 # Requires HERDR_ENV=1. Prints a JSON summary on stdout.
 # Also labels the new pane "<name>: <todo>" so the lane stays identifiable in
@@ -296,7 +311,18 @@
 # the list gets no key, with or without --accept-trust: state=trust-prompt,
 # trust=unknown, exit 3, and stderr quotes its title. For a dialog that is in
 # the list the summary reports state=trust-prompt and
-# trust=prompt. --accept-trust answers it with content-free keys only, the
+# trust=prompt, exit 3, unless it is answered, and accepted_by says why it was:
+#   flag      --accept-trust was passed
+#   default   (1.11.4, operator request 2026-12-25) no flag was, and the lane folder is a
+#             copy of a repo that is trusted in Claude Code's own file (.claude.json in
+#             $HOME or $CLAUDE_CONFIG_DIR, only read): a skyrift workspace, or a linked git
+#             worktree (trusted_copy, pane-lib.sh). Everything put directly into a trusted
+#             repo's workspaces folder counts as its copy. So does the folder of a deleted
+#             worktree that somebody makes again: prune worktrees you delete. The branch in
+#             it is not looked at: for a lane on code from somebody else, pass
+#             --no-accept-trust.
+# --no-accept-trust: never answered. Both flags: exit 2.
+# It is answered with content-free keys only, the
 # one L11 exception besides esc, chosen from the frame: `enter` ONLY while the
 # frame shows the listed row that trusts ("❯ Yes, I trust this folder" or "❯ Yes,
 # I trust this repository") as selected; while "❯ No, exit" is
@@ -354,7 +380,9 @@ WAKE_TARGET="${HERDR_ORG_WAKER_TARGET:-}"
 BEAT_NOTE=""
 EXTRA_ARGS=""
 NO_GAUGE=0
-ACCEPT_TRUST=0
+TRUST_FLAG=""   # --accept-trust or --no-accept-trust; empty = trusted_copy (pane-lib.sh) decides
+TRUST_BY=""     # flag or default: why the trust dialog may be answered
+CODE_MODE=""    # on or off; empty = the machine's setting
 SETTLE_SECS="${DISPATCH_SETTLE_SECS:-10}"
 RECOVERED=""   # token: why a failed start was adopted as a started pane
 LIVE_STATUS=""
@@ -459,8 +487,8 @@ sess_set() {
   if [ -n "$(sess_get "$1" 3)" ]; then
     awk -F'\t' -v OFS='\t' -v u="$1" -v s="$2" -v p="${3:-}" -v w="${4:-}" 'tolower($3) == tolower(u) && (w == "" || $5 == w) { $7 = s; if (p != "") $5 = p } { print }' "$SESS" >"$SESS.new" && mv "$SESS.new" "$SESS"
   else
-    ss_args=$(printf ' %s' "$EXTRA_ARGS" | sed -E 's/ (--resume[ =]|-r )[^ ]*//; s/ (--continue|-c|--fork-session)( |$)/\2/g; s/^ //')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$ss_args" >>"$SESS"
+    ss_args=$(printf ' %s' "$EXTRA_ARGS" | tr '\t\n' '  ' | sed -E 's/ (--resume[ =]|-r )[^ ]*//; s/ (--continue|-c|--fork-session)( |$)/\2/g; s/^ //')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\n' "${TODO:--}" "$NAME" "$1" "${CWD:-$PWD}" "${3:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$ss_args" "${CODE_MODE:+$(printf '\t%s' "$CODE_MODE")}" >>"$SESS"
   fi || echo "dispatch-worker: WARNING: $SESS was not updated: session $1 is $2" >&2
   rm -f "$SESS.lock"
 }
@@ -562,7 +590,12 @@ while [ "$#" -gt 0 ]; do
     --beat-note) BEAT_NOTE=$2; shift 2 ;;
     --relay-to) RELAY_TO=$2; shift 2 ;;
     --no-gauge) NO_GAUGE=1; shift ;;
-    --accept-trust) ACCEPT_TRUST=1; shift ;;
+    --accept-trust|--no-accept-trust)
+      [ "${TRUST_FLAG:-$1}" = "$1" ] || { echo "dispatch-worker: --accept-trust and --no-accept-trust exclude each other." >&2; exit 2; }
+      TRUST_FLAG=$1; shift ;;
+    --code-mode)
+      case "${2:-}" in on|off) CODE_MODE=$2 ;; *) echo "dispatch-worker: --code-mode takes on or off, got '${2:-}'." >&2; exit 2 ;; esac
+      shift 2 ;;
     --replacer) REPLACER=1; shift ;;
     --reviewer) REVIEWER=1; shift ;;
     --bounce) BOUNCE_N=$2; shift 2 ;;
@@ -588,7 +621,7 @@ own_name() {
   [ "$1" = "$TODO" ] || { NAME=""; refuse_resume "the one agent its comments name is $1. If that is the one to bring back, say so with --name $1"; }
 }
 if [ -n "$RESUME" ]; then
-  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model and effort are the lane's own; drop those flags"
+  { [ -z "$TODO$CWD$EXTRA_ARGS$TOP_MODEL$UPGRADE_REASON$KEEP_TIER$CODE_MODE" ] && [ "$REPLACER$REVIEWER" = 00 ]; } || refuse_resume "lane tree, model, effort and code mode are the lane's own; drop those flags"
   { [ -n "$BOARD" ] && [ -n "${HERDR_ORG_ROOT:-}" ]; } || refuse_resume "it needs the board CLI and HERDR_ORG_ROOT"
   TODO=$RESUME
   st=$("$BOARD" get "$TODO" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || st=""
@@ -646,6 +679,7 @@ if [ -n "$RESUME" ]; then
   [ -n "$CWD" ] || CWD=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$NAME" '$3 == n && $4 != "" { c = $4 } END { print c }')
   [ -d "$CWD" ] || refuse_resume "lane tree '$CWD' is missing"
   EXTRA_ARGS=$(sess_get "$SESSION" 8)
+  CODE_MODE=$(sess_get "$SESSION" 9)
   if [ -z "$EXTRA_ARGS" ]; then
     # Started before sessions.tsv: the transcript has the last model and effort.
     last_of() { grep -oE "\"$1\":\"$2\"" "$transcript" | tail -1 | sed 's/.*:"//; s/"$//'; }
@@ -791,7 +825,7 @@ lane_pane() {
   # The pane must be this lane's: its '<name>: <todo>' label, or, for an
   # unlabelled pane only, an explicit --cwd equal to the agent's own cwd.
   if [ "$label" != "$NAME: $TODO" ]; then
-    { [ -z "$label" ] && [ -n "$CWD" ] && [ "$CWD" = "$AGENT_CWD" ]; } \
+    { [ -z "$label" ] && [ -n "$CWD" ] && { [ "$CWD" = "$AGENT_CWD" ] || { cwd_real=$(real_dir "$CWD") && [ "$cwd_real" = "$(real_dir "$AGENT_CWD")" ]; }; }; } \
       || refuse "pane $OLD_PANE is labelled '${label}', not '$NAME: $TODO', so it is not this lane's pane"
   fi
   [ -n "$CWD" ] || CWD=$AGENT_CWD
@@ -809,6 +843,7 @@ OLD_PANE=""
 if [ -n "$RELAUNCH" ]; then
   MODE=--relaunch
   lane_pane
+  for was in "$OLD_SESSION" "$(last_session)"; do CODE_MODE=${CODE_MODE:-$(sess_get "$was" 9)}; done
   case " $EXTRA_ARGS " in *" --permission-mode "*) ;; *) EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }--permission-mode bypassPermissions" ;; esac
 fi
 
@@ -877,6 +912,13 @@ if [ -n "$PARK" ]; then
   jq -nc --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
   exit 0
 fi
+# One folder for the start, the trust check and the records: a symlink that is switched
+# after the split must not show the check another folder than the agent is in.
+cwd_real=$(CDPATH='' cd -P -- "${CWD:-$PWD}" 2>/dev/null && pwd -P) || {
+  echo "dispatch-worker: --cwd '${CWD:-$PWD}' is not a folder: the lane tree (a workspace or git worktree) has to be there first. Nothing was split or started." >&2
+  exit 2
+}
+CWD=$cwd_real
 if [ "$REPLACER" -eq 1 ]; then
   TIP=$(git -C "$CWD" rev-parse --short HEAD 2>/dev/null) || TIP=""
   [ -n "$TIP" ] || { echo "dispatch-worker: --replacer: --cwd '$CWD' is not a git tree with a commit; the pointer must name the lane tree's tip." >&2; exit 2; }
@@ -1162,7 +1204,7 @@ relaunch_failed() {
     # Round 4 has no --bounce form: the re-dispatch detects it again.
     case "$BOUNCE_N" in 1|2|3) repl=" --replacer --bounce $BOUNCE_N" ;; *) repl=" --replacer" ;; esac
   fi
-  redo="dispatch-worker --name $NAME --todo $TODO --cwd $CWD${RELAY_TO:+ --relay-to $RELAY_TO}${UPGRADE_REASON:+ --upgrade-reason \"$UPGRADE_REASON\"}${KEEP_TIER:+ --keep-tier \"$KEEP_TIER\"}$repl -- $EXTRA_ARGS"
+  redo="dispatch-worker --name $NAME --todo $TODO --cwd $CWD${RELAY_TO:+ --relay-to $RELAY_TO}${UPGRADE_REASON:+ --upgrade-reason \"$UPGRADE_REASON\"}${KEEP_TIER:+ --keep-tier \"$KEEP_TIER\"}${TRUST_FLAG:+ $TRUST_FLAG}${CODE_MODE:+ --code-mode $CODE_MODE}$repl -- $EXTRA_ARGS"
   if [ -n "${3:-}" ]; then
     live="a worker may be running in pane $3 (herdr could not be asked; NOT closed): read it (herdr pane read $3 --source visible) and decide by hand; do NOT re-dispatch while it runs this lane's pointer. Only if it does not"
   elif [ -n "${2:-}" ]; then
@@ -1215,6 +1257,10 @@ fi
 set -- "$@" --env "HERDR_ORG_ROOT=$HERDR_ORG_ROOT"
 set -- "$@" --env "PATH=$PATH"
 [ "$NO_ADVISOR" -eq 1 ] && set -- "$@" --env "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1"
+case "$CODE_MODE" in
+  on) set -- "$@" --env "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1" ;;
+  off) set -- "$@" --env "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0" ;;
+esac
 
 # A failed start closes the pane it split, and so (best-effort, never on
 # SIGKILL) does an interrupt, after it ended the start client: a
@@ -1691,7 +1737,12 @@ if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; 
     TRUST="unknown"
   elif trust_dialog_up "$frame"; then
     TRUST="prompt"
-    if [ "$ACCEPT_TRUST" -eq 1 ]; then
+    case "$TRUST_FLAG" in
+      --accept-trust) TRUST_BY="flag" ;;
+      "") if trusted_copy "${CWD:-$PWD}"; then TRUST_BY="default"; fi ;;
+      *) NOT_TRUSTED="--no-accept-trust" ;;
+    esac
+    if [ -n "$TRUST_BY" ]; then
       answer_trust
       if [ "$TRUST" = accepted ]; then
         if $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; then
@@ -1705,6 +1756,11 @@ if ! $HERDR agent wait "$NAME" --until working --timeout 15000 >/dev/null 2>&1; 
       fi
     fi
   fi
+fi
+
+# The question of a first Code Mode session (header, CODE MODE).
+if [ "$SUBMIT" != launch-arg ] && printf '%s\n' "$frame" | grep -qE '^[ ❯0-9.]*Yes, turn on Code Mode'; then
+  echo "dispatch-worker: $NAME stands on Claude Code's question whether to turn on Code Mode, which nobody has confirmed on this machine. No key was sent. Answer it once by hand in that pane, or reap it and re-dispatch with --code-mode off." >&2
 fi
 
 # The name of a resumed agent (header, NAME). An agent that herdr has seen blocked, on a
@@ -1735,16 +1791,16 @@ case "$TRUST" in
     ;;
   prompt)
     state="trust-prompt"
-    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
+    echo "dispatch-worker: $NAME is parked on Claude Code's folder-trust dialog for ${CWD:-$PWD} (trust is per directory; a parent's entry does not inherit). Not answered: $NOT_TRUSTED. Reap that pane and re-dispatch with --accept-trust, or trust the folder once by hand." >&2
     ;;
   unconfirmed)
     state="trust-prompt"
     if [ "${STILL_UP:-0}" -eq 1 ]; then
-      echo "dispatch-worker: --accept-trust: enter was sent to the selected row that trusts, and a trust dialog is still up: the same one, or a second one. No further key was sent. Read the pane (herdr agent read $NAME --source visible) and decide by hand." >&2
+      echo "dispatch-worker: trust ($TRUST_BY): enter was sent to the selected row that trusts, and a trust dialog is still up: the same one, or a second one. No further key was sent. Read the pane (herdr agent read $NAME --source visible) and decide by hand." >&2
     elif [ "${FLIP_YES:-0}" -eq 1 ]; then
-      echo "dispatch-worker: --accept-trust: the frame settled on the row that trusts (\"Yes, I trust ...\") only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
+      echo "dispatch-worker: trust ($TRUST_BY): the frame settled on the row that trusts (\"Yes, I trust ...\") only after the second, flipped move key, so enter withheld after the flipped key: a key still queued behind it could move the selection and land enter on \"No, exit\" (review M1-r2). Read the pane (herdr agent read $NAME --source visible) and, on a selected Yes, send enter yourself (herdr agent send-keys $NAME enter)." >&2
     else
-      echo "dispatch-worker: --accept-trust: after ${moves:-0} move key(s) the frame never showed the row that trusts (\"Yes, I trust ...\") as selected, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
+      echo "dispatch-worker: trust ($TRUST_BY): after ${moves:-0} move key(s) the frame never showed the row that trusts (\"Yes, I trust ...\") as selected, so enter was NOT sent; read the pane (herdr agent read $NAME --source visible)." >&2
     fi
     ;;
 esac
@@ -1765,7 +1821,7 @@ if [ -n "$TODO" ] && [ -n "$BOARD" ]; then
   [ "$EXIT_RC" -eq 3 ] && [ -n "$RECOVERED" ] && { "$BOARD" comment "$TODO" "**[DISPATCH-RECOVERED: $pane_id, $RECOVERED]** dispatch-worker: ${why_txt:-agent start $why on pane $pane_id: $START_ERR}; herdr lists: $have; pane kept, NOT retried, NOT closed; submit=$SUBMIT state=$state trust=$TRUST; exit $EXIT_RC" >/dev/null || true; }
 fi
 
-printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s,"session":%s}\n' \
+printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effort":%s,"advisor":%s,"defaulted":%s,"upgrade":%s,"gauge":%s,"waker":%s,"submit":%s,"trust":%s,"accepted_by":%s,"code_mode":%s,"relaunched_from":%s,"replacer":%s,"tip":%s,"bounce":%s,"relay_to":%s,"advisor_off":%s,"pointer_filed":%s,"launch_bytes":%s,"start_attempts":%s,"start_note":%s,"session":%s}\n' \
   "$(printf '%s' "$NAME" | jq -Rs .)" \
   "$(printf '%s' "$pane_id" | jq -Rs .)" \
   "$(printf '%s' "$KIND" | jq -Rs .)" \
@@ -1780,6 +1836,8 @@ printf '{"agent":%s,"pane_id":%s,"kind":%s,"todo":%s,"state":%s,"model":%s,"effo
   "$(printf '%s' "$WAKER" | jq -Rs .)" \
   "$(printf '%s' "$SUBMIT" | jq -Rs .)" \
   "$(printf '%s' "$TRUST" | jq -Rs .)" \
+  "$(if [ "$TRUST" = accepted ]; then printf '%s' "$TRUST_BY"; fi | jq -Rs .)" \
+  "$(printf '%s' "$CODE_MODE" | jq -Rs .)" \
   "$(printf '%s' "$OLD_PANE" | jq -Rs .)" \
   "$([ "$REPLACER" -eq 1 ] && echo true || echo false)" \
   "$(printf '%s' "$TIP" | jq -Rs .)" \
