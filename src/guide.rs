@@ -171,7 +171,9 @@ there you write to `orch-foo@laptop`, from the laptop to `orch-foo`.
   wake model. after_id defers known messages (rule 5).
 - relay_status() — queues per recipient (count, oldest_age_s, awaiting,
   agent_live, last_seen_s) + `awaiting` (live coverage) + nudge state +
-  the daemon's build. Non-empty queues with empty awaiting = deaf org, right
+  the daemon's build. `nudge.error` is null unless nudging is on and cannot
+  work: then sleeping sessions are not woken, and it says what to do.
+  Non-empty queues with empty awaiting = deaf org, right
   now. agent_live null = unknown (no fresh snapshot, or herdr never listed
   the name); an old queue nobody awaits, agent_live not true and no recent
   last_seen_s is an orphan: the OPERATOR purges it with `relay-ctl purge`

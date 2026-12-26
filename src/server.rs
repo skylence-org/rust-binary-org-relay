@@ -370,7 +370,8 @@ fn tool_defs() -> Value {
                  "dirty": {"type": "boolean"}, "built_at": {"type": "string"},
                  "remote": {"type": "string"}, "source_dir": {"type": "string"}}},
              "nudge": {"type": "object", "properties": {
-                 "enabled": {"type": "boolean"}, "helper": {"type": ["string", "null"]}}}}}}
+                 "enabled": {"type": "boolean"}, "helper": {"type": ["string", "null"]},
+                 "error": {"type": ["string", "null"]}}}}}}
     ])
 }
 

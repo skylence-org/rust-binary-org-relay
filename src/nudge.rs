@@ -6,6 +6,8 @@
 //! register in the awaiter registry) is never rung.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -15,7 +17,14 @@ use crate::queue::{
     NUDGE_GRACE_S, NUDGE_NOAGENT_COOLDOWN_S, NUDGE_POLL_S,
 };
 
+/// relay_status `nudge.error`. No path in it: a second device reads it too.
+const NO_HELPER: &str = "The nudge helper script is missing or cannot be read, so sleeping sessions are not woken; run `sh relay-ctl install-daemon` in the org-relay folder of an up-to-date claudecode-jev-marketplace checkout on the machine that runs this relay.";
+
+/// Off on Windows: the helper is a /bin/sh script.
 pub fn nudge_enabled() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     match std::env::var("ORG_RELAY_NUDGE") {
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -25,21 +34,58 @@ pub fn nudge_enabled() -> bool {
     }
 }
 
-/// The helper script that talks to herdr. Env override first; default is the
-/// `nudge-deliver` sibling of this crate (the exe sits in target/<profile>/).
-pub fn nudge_helper() -> Option<std::path::PathBuf> {
+/// Where the helper script that talks to herdr should be. Env override first;
+/// default is the `nudge-deliver` sibling of this crate (the exe sits in
+/// target/<profile>/). Empty, so never usable, when the exe path is unknown.
+pub fn helper_path() -> PathBuf {
     if let Ok(p) = std::env::var("ORG_RELAY_NUDGE_HELPER") {
-        let pb = std::path::PathBuf::from(p);
-        return if pb.is_file() { Some(pb) } else { None };
+        return PathBuf::from(p);
     }
-    let exe = std::env::current_exe().ok()?;
-    let root = exe.parent()?.parent()?.parent()?;
-    let pb = root.join("nudge-deliver");
-    if pb.is_file() {
-        Some(pb)
-    } else {
-        None
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.ancestors()
+                .nth(3)
+                .map(|root| root.join("nudge-deliver"))
+        })
+        .unwrap_or_default()
+}
+
+/// `/bin/sh HELPER` needs a file it can read; the x bit does not matter. The
+/// file test comes first: opening a FIFO would block.
+fn usable(helper: &Path) -> bool {
+    helper.is_file() && std::fs::File::open(helper).is_ok()
+}
+
+/// The `nudge` object of relay_status.
+pub fn nudge_status() -> serde_json::Value {
+    let enabled = nudge_enabled();
+    let helper = Some(helper_path()).filter(|p| usable(p));
+    let error = (enabled && helper.is_none()).then_some(NO_HELPER);
+    json!({"enabled": enabled,
+           "helper": helper.map(|p| p.to_string_lossy().into_owned()),
+           "error": error})
+}
+
+/// Whether the helper can be run now. Logs only when that changes.
+fn check_helper(helper: &Path, missing: &mut bool) -> bool {
+    let ok = usable(helper);
+    if ok == *missing {
+        *missing = !ok;
+        // Not eprintln!: it panics when stderr cannot be written, and that
+        // would end the watchdog thread.
+        let mut err = std::io::stderr();
+        let _ = if ok {
+            writeln!(err, "org-relay: nudge helper is back: {}", helper.display())
+        } else {
+            writeln!(
+                err,
+                "org-relay: nudge helper missing or unreadable, no nudges until it is back: {}",
+                helper.display()
+            )
+        };
     }
+    ok
 }
 
 /// Live herdr agent names, one subprocess per watchdog tick. None when herdr
@@ -132,10 +178,13 @@ fn backlog(conn: &rusqlite::Connection) -> Result<Vec<Backlog>, String> {
 }
 
 fn nudge_tick(
-    helper: &std::path::Path,
+    conn: rusqlite::Connection,
+    helper: &Path,
+    missing: &mut bool,
     last: &mut HashMap<String, (Instant, String)>,
+    live: fn() -> Option<std::collections::HashSet<String>>,
+    log: fn(&str, serde_json::Value),
 ) -> Result<(), String> {
-    let conn = open_db().map_err(|e| e.to_string())?;
     let rows = backlog(&conn)?;
     drop(conn);
     // GHOST-BUSTER (measured 2026-08-05): a hold whose client died keeps its
@@ -144,7 +193,11 @@ fn nudge_tick(
     // each tick; awaiter_active (and every other coverage view) then filters
     // holds whose agent is provably gone. Herdr unreachable ⇒ snapshot
     // cleared ⇒ coverage trusted as-is (fail-quiet, never nudge-spam).
-    set_live_agents(live_agent_names());
+    set_live_agents(live());
+    // No helper, no nudge: nothing goes into `last`, so no cooldown starts.
+    if !check_helper(helper, missing) {
+        return Ok(());
+    }
     for (recipient, unconsumed, oldest_ts, last_consume) in rows {
         let oldest_age_s = oldest_ts
             .as_deref()
@@ -170,22 +223,37 @@ fn nudge_tick(
             continue;
         }
         let outcome = deliver_nudge(helper, &recipient);
-        log_event(
+        log(
             "nudge",
             json!({"event": "nudge", "recipient": recipient, "outcome": outcome,
             "unconsumed": unconsumed, "oldest_unconsumed_age_s": oldest_age_s}),
         );
-        last.insert(recipient, (Instant::now(), outcome));
+        // A helper lost during the call may have rung nobody: no cooldown for that.
+        if usable(helper) {
+            last.insert(recipient, (Instant::now(), outcome));
+        }
     }
     Ok(())
 }
 
-pub fn spawn_nudge_watchdog(helper: std::path::PathBuf) {
+pub fn spawn_nudge_watchdog(helper: PathBuf) {
+    let mut missing = false;
+    check_helper(&helper, &mut missing);
     std::thread::spawn(move || {
         let mut last: HashMap<String, (Instant, String)> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(NUDGE_POLL_S));
-            if let Err(e) = nudge_tick(&helper, &mut last) {
+            let tick = open_db().map_err(|e| e.to_string()).and_then(|conn| {
+                nudge_tick(
+                    conn,
+                    &helper,
+                    &mut missing,
+                    &mut last,
+                    live_agent_names,
+                    log_event,
+                )
+            });
+            if let Err(e) = tick {
                 log_event("nudge", json!({"event": "tick-error", "error": e}));
             }
         }
@@ -295,5 +363,52 @@ mod tests {
         assert_eq!(t, nudge_text("orch-x"));
         assert!(t.len() < 200, "stay under the paste-placeholder threshold");
         assert!(t.starts_with("[RELAY-NUDGE] "));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_that_goes_and_comes_back() {
+        // The tick publishes the live-agent snapshot, which is process-global.
+        let _serial = crate::queue::snapshot_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("org-relay-tick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("nudge-deliver");
+        let (mut missing, mut last) = (false, HashMap::new());
+        // No herdr is asked and no nudge.jsonl is written.
+        let mut tick = |last: &mut _| {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::queue::init_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO messages (ts, sender, recipient, kind, body)
+                 VALUES ('2026-01-01T00:00:00Z', 'w', 'tick-probe', 'peer', 'b')",
+                [],
+            )
+            .unwrap();
+            nudge_tick(conn, &helper, &mut missing, last, || None, |_, _| {}).unwrap();
+            missing
+        };
+
+        assert!(tick(&mut last));
+        assert!(
+            last.is_empty(),
+            "no helper must start no cooldown: {last:?}"
+        );
+
+        std::fs::write(&helper, "echo delivered\n").unwrap();
+        assert!(!tick(&mut last));
+        assert_eq!(last["tick-probe"].1, "delivered");
+
+        // Gone between the check and the end of the ring: nobody got it.
+        std::fs::write(&helper, "rm \"$0\"; exit 1\n").unwrap();
+        last.clear();
+        tick(&mut last);
+        assert!(!helper.exists(), "the helper did not run");
+        assert!(
+            last.is_empty(),
+            "a lost ring must start no cooldown: {last:?}"
+        );
+
+        assert!(tick(&mut last));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
