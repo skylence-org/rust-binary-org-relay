@@ -193,13 +193,16 @@ trusted_copy() {
       && [ "$(real_dir "$(toml_str source_root "$tc_src/.skyrift")")" = "$tc_src" ] \
       && [ "$(real_dir "$(toml_str workspaces_dir "$tc_src/.skyrift")")" = "$(dirname "$tc_dir")" ]
   else
+    # One line, all of it: a worktree at "wt<newline>x" must not read as wt.
     tc_back=$(head -1 "$tc_adm/gitdir" 2>/dev/null) || return 1
+    printf '%s\n' "$tc_back" | cmp -s - "$tc_adm/gitdir" || return 1
     case "$tc_back" in /*) ;; *) tc_back=$tc_adm/$tc_back ;; esac
     [ "$(real_dir "${tc_back%/.git}")" = "$tc_dir" ]
   fi
 }
-# The physical path of the absolute path $1, a folder; fails on anything else.
-real_dir() { case "$1" in /*) CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P ;; *) return 1 ;; esac; }
+# The physical path of the absolute path $1, a folder; fails on anything else, and on a
+# path with a newline: $( ) drops one at the end, so "src<newline>" would come back as src.
+real_dir() { case "$1" in /*) CDPATH='' cd -P -- "$1" 2>/dev/null && [ "$(pwd -P | wc -l)" -eq 1 ] && pwd -P ;; *) return 1 ;; esac; }
 # The string value of key $1 in the flat TOML file $2, or nothing.
 toml_str() { sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" "$2" 2>/dev/null | head -1; }
 # A SETTLED frame: two identical consecutive reads 0.5 s apart (review M1: a

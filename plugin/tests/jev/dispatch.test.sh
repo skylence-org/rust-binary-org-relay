@@ -1818,6 +1818,18 @@ ln -s "$ADM" "$A/$(printf 'c\r')"; ln -s "$OTH" "$A/c"; printf 'gitdir: %s\r\n' 
 tl "$G/good-wt"; asked "A2 a CR at the end of the link" "$NOCOPY"
 ln -s "$ADM" "$A/zz"; ln -s "$OTH" "$A/z"; printf 'gitdir: %s\000z\n' "$A/z" >"$G/good-wt/.git"
 tl "$G/good-wt"; asked "A3 a NUL in the link" "$NOCOPY"
+# Names that end in a newline, which $( ) drops: a repo and a workspaces folder of somebody
+# else beside the trusted ones, and a worktree of the trusted repo itself.
+NL=$(printf '\nx'); NL=${NL%x}; E="$G/good$NL"
+git init -q "$E"; git -C "$E" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m a
+git -C "$E" worktree add -q "$G/nl-wt" 2>/dev/null; ln -s "$E" "$A/e"
+link "$G/nl-wt" ../att/e/.git/worktrees/nl-wt; echo ../../../../nl-wt/.git >"$E/.git/worktrees/nl-wt/gitdir"
+tl "$G/nl-wt"; asked "N1 a worktree of the repo good<newline>" "$NOCOPY"
+mkdir -p "$G/good-workspaces$NL/ws/.git"; marker "$G/good-workspaces$NL/ws" "$G/good" id-good
+tl "$G/good-workspaces$NL/ws"; asked "N2 a workspace in good-workspaces<newline>" "$NOCOPY"
+git -C "$G/good" worktree add -q --detach "$G/cut$NL" 2>/dev/null; mkdir "$G/cut"
+link "$G/cut" "$(dirname "$(grep -l "$G/cut" "$G"/good/.git/worktrees/*/gitdir)")"
+tl "$G/cut"; asked "N3 the folder cut, the trusted repo has a worktree cut<newline>" "$G/good does not have $G/cut as its copy"
 link "$G/good-wt" "$G/good/.git/worktrees/good-wt"; tl "$G/good-wt"; answered "S3 the link put right again: answered" default
 link "$G/other-wt" "$G/other/sub/.git/worktrees/other-wt"; tl "$G/other-wt"; asked "U1 a worktree of an untrusted repo, the link names a trusted subfolder of it" "$NOCOPY"
 link "$G/other-wt" "$G/other-wt2/.git/worktrees/other-wt"; tl "$G/other-wt"; asked "U2 the same, the link names a trusted sibling worktree" "$NOCOPY"
