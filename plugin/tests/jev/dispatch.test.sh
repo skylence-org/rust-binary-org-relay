@@ -1832,7 +1832,7 @@ L="$TMP/rlink"; ln -s "$RLANE" "$L"; T=lane-link; bd create $T --title "$T" --bo
 dw --name $T --todo $T --cwd "$L" --no-gauge -- --permission-mode bypassPermissions; I=$(started)
 [ $RC -eq 0 ] && split_in "$RLANE" && [ "$(tsv "$I" 4)" = "$RLANE" ] && sh "$PLUGIN/scripts/board" get $T | grep -qxF "session: $I name=$T cwd=$RLANE" && ok "E7 --cwd through a symlink: split, sessions.tsv and todo have the folder itself" || bad "E7 symlink" "rc=$RC err=$ERR row=$(tsv "$I" 4) log=$(grep '^pane split' "$HERDR_STUB_LOG")"
 # A lane from before: its note and its line have the symlink.
-uid; I=$U; bd comment $T "session: $I name=$T cwd=$L"; transcript "$I" $T
+I=e8e8e8e8-0000-4000-8000-000000000000; bd comment $T "session: $I name=$T cwd=$L"; transcript "$I" $T
 printf '%s\t%s\t%s\t%s\tw1:p5\t-\tparked\t--permission-mode bypassPermissions --model sonnet --effort high\toff\n' $T $T "$I" "$L" >>"$SESS"
 dw --resume $T
 [ $RC -eq 0 ] && start1 | grep -q -- "--effort high --resume $I " && split_in "$RLANE" && [ "$(env_of)" = "--env $CM=0 " ] && [ "$(tsv "$I" 7)" = live ] && [ "$(tsv "$I" 4)" = "$L" ] && ok "E8 --resume of a line with the symlink: comes back, in the folder itself" || bad "E8 old line" "rc=$RC err=$ERR start=$(start1) row=$(awk -F'\t' -v u="$I" '$3 == u' "$SESS")"
