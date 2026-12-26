@@ -1,0 +1,10 @@
+# Git hooks, run by lefthook (https://lefthook.dev). They are wired by `lefthook install` in the
+# source checkout; skyline workspaces clone .git/hooks with it.
+
+rc: ./.lefthook-rc
+
+pre-commit:
+  commands:
+    fmt:
+      glob: "*.rs"
+      run: rustfmt --edition 2021 --check {staged_files}

@@ -1,0 +1,2 @@
+# Sourced by the git hook. Stops lefthook from moving unstaged lines out of the tree (git stash) while the hook runs.
+case "$0" in */pre-commit) set -- --no-stage-fixed "$@" ;; esac

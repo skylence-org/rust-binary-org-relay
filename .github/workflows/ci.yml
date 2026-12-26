@@ -1,13 +1,19 @@
 name: CI
 
-# Runs only when somebody starts it: gh workflow run ci.yml --ref <branch>
-on: workflow_dispatch
+# Runs only when started; no push and no pull request starts it. Start a run with
+#   gh workflow run ci.yml --ref <branch>
+# Each job takes one run per ref at a time and a running one is not cancelled; a
+# newer run replaces one that still waits. There is no group for the whole
+# workflow, so a slow job of one run does not hold back the other jobs of the next.
+on:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    concurrency: { group: "org-relay-test-${{ github.ref }}", cancel-in-progress: false }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -43,6 +49,7 @@ jobs:
   # .gitattributes pins plugin/skills/ to LF. shell: bash is Git Bash: the smokes are
   # sh scripts that call curl and jq.
   test-windows:
+    concurrency: { group: "org-relay-test-windows-${{ github.ref }}", cancel-in-progress: false }
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -58,6 +65,7 @@ jobs:
   # The herdr-agent-org Claude plugin (plugin/), published with the binaries
   # on the dist branch. Shell only: stubbed herdr, stubbed Jev, temp dbs.
   plugin:
+    concurrency: { group: "org-relay-plugin-${{ matrix.os }}-${{ github.ref }}", cancel-in-progress: false }
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -100,6 +108,7 @@ jobs:
   # cmd.exe exist only here, and a Windows checkout gives the sh scripts CRLF
   # line ends, as a plugin install on a box with core.autocrlf=true does.
   plugin-windows:
+    concurrency: { group: "org-relay-plugin-windows-${{ github.ref }}", cancel-in-progress: false }
     runs-on: windows-latest
     timeout-minutes: 10
     defaults:
