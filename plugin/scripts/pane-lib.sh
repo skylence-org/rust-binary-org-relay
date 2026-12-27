@@ -1,7 +1,12 @@
 # pane-lib.sh: what dispatch-worker and fleet-ctl both need to know about a
 # pane: herdr's own view of it, where a new one goes, and Claude Code's
 # folder-trust dialog. Sourced, never run; the caller sets $HERDR and may run
-# under set -eu.
+# under set -eu. integration-gate takes reviewer_name.
+
+# A reviewer lane's name, rev-* or revN-* (rev-i<nr>-<slug>, rev2-...): it only
+# reads its tree. dispatch-worker gives it the reviewer defaults (L10),
+# integration-gate gates beside it.
+reviewer_name() { case "$1" in rev-*|rev[0-9]-*) return 0 ;; esac; return 1; }
 
 # herdr's own view of a pane (#21), from `herdr agent list`: prints
 # "<agent_status>|<name>" when an agent is listed there (name empty when herdr

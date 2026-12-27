@@ -6,10 +6,25 @@
 #
 # Usage:
 #   integration-gate --slug S --cwd TREE [--base origin/main] [--cmd "CMD" ...]
-#                    [--known-fail REGEX ...] [--notify AGENT] [--comment]
+#                    [--known-fail REGEX ...] [--notify AGENT] [--comment] [--force]
 #   e.g. --known-fail 'TestFlaky \('   (anchor it: a bare TestFlaky also hides
 #        TestFlakyButRealRegression)
 #
+# 0. Before it touches anything (no fetch, no detach) it asks `herdr agent
+#    list` (HERDR_BIN_PATH, else herdr). An agent whose cwd or foreground_cwd
+#    is in the git tree of --cwd (its top folder or below), compared as
+#    physical paths with the case on disk, refuses the gate (exit 2): one
+#    `LIVE-AGENT <slug>:` line per agent with its name (or "no name"), pane,
+#    status and what to do, `dispatch-worker --park <name>` (a working agent:
+#    once it is idle) or --force; --comment and --notify say it too. An idle
+#    agent counts, it can wake at any time. Not counted: the pane that runs the
+#    gate ($HERDR_PANE_ID) and reviewers (reviewer_name in pane-lib.sh), who
+#    only read; an agent without a name counts, even a reviewer. --force gates
+#    all the same and warns. herdr or jq missing, no answer within about 2 s
+#    or no agent list in it: one line says the check did not happen and the
+#    gate runs. Not seen: agents of another herdr session or machine, a path
+#    with a tab, newline or backslash, a folder that is gone behind a link, and
+#    an agent that comes after this one check at the start.
 # 1. Refuses (exit 2) a tree with tracked modifications or a merge in
 #    progress; untracked files (a .skyrift-workspace marker, build output)
 #    do not block.
@@ -55,9 +70,9 @@
 #    a signal (`ok 4 - prints Abort trap`) is not a crash line.
 #    failed= counts commands, known= counts lines.
 # 5. The gate owns the tree for its run: never gate a tree a live worker
-#    writes to. Gate commands run on a detached HEAD, so in them
-#    `git rev-parse --abbrev-ref HEAD` prints HEAD, `git symbolic-ref HEAD`
-#    fails, `git branch --show-current` prints nothing and `@{upstream}` does
+#    writes to (item 0 looks for one). Gate commands run on a detached HEAD,
+#    so in them `git rev-parse --abbrev-ref HEAD` prints HEAD, `git symbolic-ref
+#    HEAD` fails, `git branch --show-current` prints nothing and `@{upstream}` does
 #    not resolve. On exit, and on HUP, INT and TERM (each runs the full
 #    finish: restore, GATE-DONE, --comment, --notify; exit 128+signal), it
 #    puts HEAD, the branch, the index and tracked files back exactly as found;
@@ -84,17 +99,21 @@
 #    background gate wakes the orchestrator instead of being polled (L12). A
 #    missing board or relay-ctl only warns.
 # Last stdout line: GATE-DONE <slug> tip=<sha> merged=<sha|none|conflict|failed>
-# restore=<ok|mismatch> failed=<n> known=<n>.
-# Exit: 0 no unknown failure, 1 failures or a RESTORE MISMATCH, 2 usage or a
-# merge that failed without a conflict, 3 merge conflict, 129/130/143 on
-# HUP/INT/TERM.
+# restore=<ok|mismatch> failed=<n> known=<n>; a refusal before anything was
+# touched prints none.
+# Exit: 0 no unknown failure, 1 failures or a RESTORE MISMATCH, 2 usage, a live
+# agent in the tree or a merge that failed without a conflict, 3 merge
+# conflict, 129/130/143 on HUP/INT/TERM.
 set -u
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/scratch-lib.sh"   # lane_file
+. "$HERE/pane-lib.sh"      # reviewer_name
+HERDR=${HERDR_BIN_PATH:-herdr}
 NL='
 '
-SLUG=""; CWD=""; BASE="origin/main"; CMDS=""; KNOWN=""; NOTIFY=""; COMMENT=0
+TAB=$(printf '\t')
+SLUG=""; CWD=""; BASE="origin/main"; CMDS=""; KNOWN=""; NOTIFY=""; COMMENT=0; FORCE=0
 
 usage() {
   awk 'NR > 1 { if (!/^#/) exit; s = $0; sub(/^# ?/, "", s); print s }' "$0" >&2
@@ -103,6 +122,53 @@ usage() {
 die2() { echo "integration-gate: $*" >&2; exit 2; }
 warn() { echo "integration-gate: $*" >&2; }
 need() { [ "$1" -ge 2 ] || die2 "$2 needs a value"; }
+
+# report COMMENT NOTIFY: what --comment and --notify send, each only when asked.
+report() {
+  if [ "$COMMENT" -eq 1 ]; then
+    B=""
+    if command -v board >/dev/null 2>&1; then B=board; elif [ -x "$HERE/board" ]; then B="$HERE/board"; fi
+    if [ -n "$B" ]; then
+      "$B" comment "$SLUG" "$1" >/dev/null 2>&1 \
+        || warn "--comment: board comment $SLUG failed (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})"
+    else
+      warn "--comment: no board CLI found; nothing filed"
+    fi
+  fi
+  if [ -n "$NOTIFY" ]; then
+    if command -v relay-ctl >/dev/null 2>&1; then
+      relay-ctl send --to "$NOTIFY" --kind job --sender integration-gate --lane "$SLUG" \
+        --body "$2" >/dev/null 2>&1 \
+        || warn "--notify: relay-ctl send to $NOTIFY failed; nothing was queued"
+    else
+      warn "--notify: relay-ctl not on PATH; $NOTIFY was not woken"
+    fi
+  fi
+}
+
+# disk_path DIR: the folder with the case that is on disk, or nothing. Not
+# real_dir of pane-lib.sh: the pwd -P of bash 3.2 (sh on macOS) keeps the case
+# that was typed.
+disk_path() { case "$1" in /*) CDPATH='' cd -- "$1" 2>/dev/null && /bin/pwd -P ;; *) return 1 ;; esac; }
+
+# agent_rows: herdr's agent list as pane, name, status, cwd and foreground_cwd,
+# tab separated, "-" for what herdr left out. Fails when herdr is missing, has
+# not answered within about 2 s or gives no agent list. It answers into a file:
+# a $( ) would also wait for a child of herdr that keeps the pipe.
+agent_rows() {
+  ar_out=$(mktemp) || return 1
+  "$HERDR" agent list </dev/null >"$ar_out" 2>/dev/null &
+  ar_pid=$!; ar_n=0
+  while [ "$ar_n" -lt 20 ] && kill -0 "$ar_pid" 2>/dev/null; do sleep 0.1; ar_n=$((ar_n + 1)); done
+  [ "$ar_n" -lt 20 ] || kill -9 "$ar_pid" 2>/dev/null
+  wait "$ar_pid" 2>/dev/null && jq -rs '
+    if length != 1 or (.[0].result.agents | type) != "array" then error("no agent list")
+    else .[0].result.agents[] | [.pane_id, .name, .agent_status, .cwd, .foreground_cwd]
+      | map(if . == null or . == "" then "-" else . end) | @tsv end' "$ar_out" 2>/dev/null
+  ar_rc=$?
+  rm -f "$ar_out"
+  return "$ar_rc"
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -113,6 +179,7 @@ while [ "$#" -gt 0 ]; do
     --known-fail) need "$#" "$1"; KNOWN="$KNOWN$2$NL"; shift 2 ;;
     --notify) need "$#" "$1"; NOTIFY=$2; shift 2 ;;
     --comment) COMMENT=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help) usage ;;
     *) warn "unknown arg $1"; usage ;;
   esac
@@ -124,6 +191,41 @@ printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "
 [ "$(git -C "$CWD" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || die2 "--cwd '$CWD' is not a git working tree"
 [ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" --no-todo >/dev/null || die2 "no scratch dir for the logs of $SLUG (above)"
 cd "$CWD" || die2 "cannot cd to $CWD"
+
+# Item 0 of the header. Before any fetch or detach, and before the refusal of a
+# dirty tree: its advice (stash) would take a live worker's edits away.
+if rows=$(agent_rows); then
+  TREE=$(disk_path "$(git rev-parse --show-toplevel)"); live=""
+  while IFS=$TAB read -r pane name status dir fg; do
+    if [ "$pane" = "${HERDR_PANE_ID:-}" ] || reviewer_name "$name"; then continue; fi
+    for d in "$dir" "$fg"; do
+      case "$(disk_path "$d" || printf '%s' "$d")" in
+        "$TREE"|"$TREE"/*)
+          if [ "$name" = - ]; then who="no name"; park="<the lane's name>"; else who=$name; park=$name; fi
+          act="dispatch-worker --park $park"
+          [ "$status" != working ] || act="wait until it is idle, then $act"
+          live="$live$who (pane $pane, $status): $act$NL"
+          break ;;
+      esac
+    done
+  done <<EOF
+$rows
+EOF
+  if [ -n "$live" ]; then
+    all=$(printf '%s' "$live" | awk '{ printf "%s%s", sep, $0; sep = "; " }')
+    if [ "$FORCE" -eq 1 ]; then
+      warn "--force: gating although an agent is in $CWD: $all"
+    else
+      printf '%s' "$live" | sed "s/^/LIVE-AGENT $SLUG: /; s/\$/, or --force/"
+      said="refused, nothing run: live agent in the tree: $all, or --force"
+      report "**[GATE $SLUG rc=2]** $said" "gate $SLUG rc=2 $said"
+      exit 2
+    fi
+  fi
+else
+  warn "the live-agent check did not happen (no agent list from $HERDR within about 2 s); gating all the same"
+fi
+
 git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null \
   || die2 "$CWD has tracked modifications; commit or stash them first (the gate never touches uncommitted work)"
 ! git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 || die2 "$CWD has a merge in progress"
@@ -244,25 +346,8 @@ FAILED_N=0; KNOWN_N=0; MERGED=none; FINISHING=0; RESTORE_STATE=ok
 finish() {
   FINISHING=1
   restore
-  if [ "$COMMENT" -eq 1 ]; then
-    B=""
-    if command -v board >/dev/null 2>&1; then B=board; elif [ -x "$HERE/board" ]; then B="$HERE/board"; fi
-    if [ -n "$B" ]; then
-      "$B" comment "$SLUG" "**[GATE $SLUG rc=$RC]** tip=$ORIG_SHA merged=$MERGED restore=$RESTORE_STATE failed=$FAILED_N known=$KNOWN_N base=$BASE" >/dev/null 2>&1 \
-        || warn "--comment: board comment $SLUG failed (HERDR_ORG_ROOT=${HERDR_ORG_ROOT:-unset})"
-    else
-      warn "--comment: no board CLI found; nothing filed"
-    fi
-  fi
-  if [ -n "$NOTIFY" ]; then
-    if command -v relay-ctl >/dev/null 2>&1; then
-      relay-ctl send --to "$NOTIFY" --kind job --sender integration-gate --lane "$SLUG" \
-        --body "gate $SLUG rc=$RC tip=$ORIG_SHA merged=$MERGED restore=$RESTORE_STATE failed=$FAILED_N known=$KNOWN_N" >/dev/null 2>&1 \
-        || warn "--notify: relay-ctl send to $NOTIFY failed; nothing was queued"
-    else
-      warn "--notify: relay-ctl not on PATH; $NOTIFY was not woken"
-    fi
-  fi
+  report "**[GATE $SLUG rc=$RC]** tip=$ORIG_SHA merged=$MERGED restore=$RESTORE_STATE failed=$FAILED_N known=$KNOWN_N base=$BASE" \
+    "gate $SLUG rc=$RC tip=$ORIG_SHA merged=$MERGED restore=$RESTORE_STATE failed=$FAILED_N known=$KNOWN_N"
   echo "GATE-DONE $SLUG tip=$ORIG_SHA merged=$MERGED restore=$RESTORE_STATE failed=$FAILED_N known=$KNOWN_N"
   exit "$RC"
 }

@@ -704,7 +704,7 @@ if [ -n "$RESUME" ]; then
 fi
 # A reviewer lane's name (rev-i<nr>-<slug>, rev2-...) implies --reviewer, so
 # the reviewer default cannot be lost by a forgotten flag (L10).
-case "$NAME" in rev-*|rev[0-9]-*) REVIEWER=1 ;; esac
+if reviewer_name "$NAME"; then REVIEWER=1; fi
 
 [ -n "$NAME" ] || { echo "dispatch-worker: --name required" >&2; exit 2; }
 # herdr rejects a malformed agent name immediately with a clear error; catching

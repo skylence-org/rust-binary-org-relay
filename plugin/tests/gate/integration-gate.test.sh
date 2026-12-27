@@ -43,6 +43,21 @@ echo '{"id":1,"live_await":true}'
 EOF
 chmod +x "$STUBBIN/relay-ctl"
 BASEPATH="$(dirname "$(command -v git)"):/usr/bin:/bin"
+# The gate asks herdr who is in the tree, never the real one: this stub answers
+# with $TMP/agents.json, which names no agent until a case says otherwise.
+cat >"$TMP/herdr" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "agent list" ] || exit 9
+cat "$TMP/agents.json"
+EOF
+chmod +x "$TMP/herdr"
+export HERDR_BIN_PATH="$TMP/herdr"
+unset HERDR_PANE_ID
+# agents [JSON...]: what the stub answers with from now on.
+agents() { local IFS=,; printf '{"result":{"agents":[%s]}}\n' "$*" >"$TMP/agents.json"; }
+# agent NAME PANE STATUS CWD [FOREGROUND_CWD]; NAME - is one herdr left unnamed.
+agent() { local n="\"$1\""; [ "$1" != - ] || n=null; printf '{"name":%s,"pane_id":"%s","agent_status":"%s","cwd":"%s","foreground_cwd":"%s"}' "$n" "$2" "$3" "$4" "${5:-$4}"; }
+agents
 
 # mkrepos NAME: bare origin with main (a.txt), a seed clone to move main with,
 # and the lane clone on branch feat (b.txt added).
@@ -219,14 +234,17 @@ REALGIT=$(command -v git)
 # gitwrap DIR CASE-PATTERN ACTION: a git first on PATH that runs ACTION
 # (a sleep, or exit 1) when its argv matches CASE-PATTERN, else the real git.
 gitwrap() { mkdir -p "$1"; printf '#!/bin/sh\ncase "$*" in %s) %s ;; esac\nexec "%s" "$@"\n' "$2" "$3" "$REALGIT" >"$1/git"; chmod +x "$1/git"; }
-# ig_pre_bg PREFIX DELAY SIG ARGS...: the gate with PREFIX first on PATH, in
-# the background; SIG is sent once after DELAY seconds.
+# ig_pre_bg PREFIX SIG ARGS...: the gate with PREFIX first on PATH, in the
+# background; SIG is sent once the slow git of PREFIX has started (it makes
+# git.hit there), so the signal lands in that git call however long the gate
+# took to get to it.
 ig_pre_bg() {
-  local pre=$1 d=$2 sig=$3 pid
-  shift 3
+  local pre=$1 sig=$2 pid i=0
+  shift 2
   PATH="$pre:$STUBBIN:$BASEPATH" $IG_SH "$IG" "$@" >"$TMP/bg.out" 2>"$TMP/bg.err" &
   pid=$!
-  sleep "$d"; kill -"$sig" "$pid"
+  while [ ! -e "$pre/git.hit" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  kill -"$sig" "$pid"
   wait "$pid"; RC=$?
   OUT=$(cat "$TMP/bg.out"); ERR=$(cat "$TMP/bg.err")
 }
@@ -424,15 +442,15 @@ if [ $RC -eq 0 ] && [ -n "$M" ] && [ "$M" != none ] && [ "$M" != failed ] && [ "
 
 echo "--- round 2: signal races and the verifier (m-c, ruling A) ----------------"
 mkrepos r17; move_main r17 m.txt "from main"; before=$(snap "$TMP/r17")
-gitwrap "$TMP/slow-detach" '"checkout -q --detach"' 'sleep 1.5'
-ig_pre_bg "$TMP/slow-detach" 0.7 TERM --slug "$SLUG" --cwd "$TMP/r17" --cmd true
+gitwrap "$TMP/slow-detach" '"checkout -q --detach"' ': >"$0.hit"; sleep 1.5'
+ig_pre_bg "$TMP/slow-detach" TERM --slug "$SLUG" --cwd "$TMP/r17" --cmd true
 [ $RC -eq 143 ] && [ "$(snap "$TMP/r17")" = "$before" ] && printf '%s\n' "$OUT" | tail -1 | grep -q "^GATE-DONE $SLUG " && ok "TERM during the detach: tree restored, GATE-DONE printed, exit 143" || bad "term detach" "rc=$RC snap=$(snap "$TMP/r17") before=$before out=$OUT err=$ERR"
 mkrepos r18
 commit_in "$TMP/r18" m.txt 'lane\n'
 move_main r18 m.txt "main"
 before=$(snap "$TMP/r18")
-gitwrap "$TMP/slow-abort" '"merge --abort"' 'sleep 1.5'
-ig_pre_bg "$TMP/slow-abort" 0.8 TERM --slug "$SLUG" --cwd "$TMP/r18" --cmd true
+gitwrap "$TMP/slow-abort" '"merge --abort"' ': >"$0.hit"; sleep 1.5'
+ig_pre_bg "$TMP/slow-abort" TERM --slug "$SLUG" --cwd "$TMP/r18" --cmd true
 [ $RC -eq 3 ] && [ "$(snap "$TMP/r18")" = "$before" ] && [ ! -e "$TMP/r18/.git/MERGE_HEAD" ] && printf '%s' "$OUT" | grep -q '^MERGE-CONFLICT' && printf '%s\n' "$OUT" | tail -1 | grep -q 'merged=conflict' && ok "TERM during the conflict path's merge --abort: tree restored, MERGE-CONFLICT printed, merged=conflict, exit 3 (a signal during finish is ignored)" || bad "term abort" "rc=$RC snap=$(snap "$TMP/r18") before=$before out=$OUT err=$ERR"
 mkrepos r19
 gitwrap "$TMP/fail-co" '"checkout -q -f feat"*' 'exit 1'
@@ -488,6 +506,97 @@ if [ $RC -eq 1 ] && [ "$HINT" = "git update-ref refs/heads/feat $FEAT && git che
   ok "m-3: the lane branch moved and could not be kept: the hint resets the branch to its SHA before checking it out, and following it restores feat"
 else bad "m-3 moved-branch hint" "rc=$RC hint=$HINT feat=$(git -C "$TMP/r36" rev-parse feat) want=$FEAT out=$OUT err=$ERR"; fi
 
+
+echo "--- a live agent in the tree (#74) --------------------------------------"
+mkrepos la; move_main la m.txt "from main"
+L="$TMP/la"; mkdir -p "$L/sub" "$L-2"; ln -s "$L" "$TMP/la-link"
+gate() { ig --slug "$SLUG" --cwd "$L" --cmd true "$@"; }
+# refused NAME: exit 2, one LIVE-AGENT line and it names NAME, nothing run.
+refused() { [ $RC -eq 2 ] && [ "$(printf '%s\n' "$OUT" | grep -c '^LIVE-AGENT ')" = 1 ] && printf '%s\n' "$OUT" | grep -q "^LIVE-AGENT $SLUG: $1 (pane " && ! printf '%s\n' "$OUT" | grep -q '^true rc='; }
+ran() { [ $RC -eq 0 ] && ! printf '%s\n' "$OUT" | grep -q '^LIVE-AGENT ' && printf '%s\n' "$OUT" | grep -q '^true rc=0$' && ! printf '%s' "$ERR" | grep -q 'did not happen'; }
+# what a fetch or a detach would change, beside the tree itself
+touched() { printf '%s %s %s' "$(snap "$L")" "$(git -C "$L" rev-parse origin/main)" "$(git -C "$L" reflog | wc -l)"; }
+
+agents "$(agent w1 p1 working "$L")"; before=$(touched)
+gate
+if refused w1 && printf '%s\n' "$OUT" | grep -q '(pane p1, working): wait until it is idle, then dispatch-worker --park w1, or --force$' && [ "$(touched)" = "$before" ]; then agents; gate; ran && [ "$(touched)" != "$before" ]; else false; fi && ok "an agent in the tree: exit 2, named with pane, status and remedy, no fetch and no detach; once it is gone the same tree gates at once" || bad "live agent" "rc=$RC out=$OUT err=$ERR touched=$(touched) before=$before"
+
+agents "$(agent w1 p1 working "$L/sub")"; gate
+refused w1 && ok "an agent in a folder below the tree counts" || bad "below" "rc=$RC out=$OUT err=$ERR"
+agents "$(agent w1 p1 working "$TMP" "$L")"; gate
+refused w1 && ok "foreground_cwd alone in the tree counts" || bad "foreground" "rc=$RC out=$OUT err=$ERR"
+agents "$(agent w1 p1 working "$TMP/la-link/sub")"; gate
+refused w1 && ok "an agent that reached the tree through a symlink counts" || bad "symlink agent" "rc=$RC out=$OUT err=$ERR"
+agents "$(agent w1 p1 working "$L")"; ig --slug "$SLUG" --cwd "$TMP/la-link" --cmd true
+refused w1 && ok "--cwd through a symlink: the physical paths are compared" || bad "symlink cwd" "rc=$RC out=$OUT err=$ERR"
+
+agents "$(agent w2 p2 working "$L-2")"; gate
+if ran; then agents "$(agent w2 p2 working "$L-2")" "$(agent w1 p1 working "$L")"; gate; refused w1; else false; fi && ok "a folder beside it with the same name start does not count" || bad "sibling" "rc=$RC out=$OUT err=$ERR"
+
+agents "$(agent me p1 working "$L")"; HERDR_PANE_ID=p1 gate
+if ran; then HERDR_PANE_ID=p9 gate; refused me; else false; fi && ok "the pane that runs the gate (HERDR_PANE_ID) does not count, another one does" || bad "own pane" "rc=$RC out=$OUT err=$ERR"
+
+agents "$(agent rev-i74-x p1 working "$L")" "$(agent rev2-x p2 idle "$L/sub")"; gate
+if ran; then agents "$(agent rev-i74-x p1 working "$L")" "$(agent review p3 working "$L")"; gate; refused review; else false; fi && ok "reviewers (rev-*, revN-*) do not count, a name that only starts with rev does" || bad "reviewer" "rc=$RC out=$OUT err=$ERR"
+
+agents "$(agent - p4 idle "$L")"; gate
+refused "no name" && printf '%s\n' "$OUT" | grep -q "(pane p4, idle): dispatch-worker --park <the lane's name>, or --force$" && ok "an idle agent without a name counts and reads as 'no name'" || bad "idle no name" "rc=$RC out=$OUT err=$ERR"
+
+agents "$(agent w1 p1 working "$L")" "$(agent w3 p3 done "$L/sub")"; gate
+[ $RC -eq 2 ] && [ "$(printf '%s\n' "$OUT" | grep -c '^LIVE-AGENT ')" = 2 ] && ok "two agents: one line each" || bad "two agents" "rc=$RC out=$OUT err=$ERR"
+
+printf 'worker wip\n' >>"$L/b.txt"
+agents "$(agent w1 p1 working "$L")"; gate
+refused w1 && ! printf '%s' "$ERR" | grep -q 'stash' && ok "a dirty tree with its writer still there: the agent is named, no advice to stash" || bad "dirty live" "rc=$RC out=$OUT err=$ERR"
+git -C "$L" checkout -q -- b.txt
+
+gate --force
+[ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^true rc=0$' && printf '%s\n' "$ERR" | grep -q -- '--force: .*w1 (pane p1, working)' && ok "--force gates all the same and warns, naming the agent" || bad "force" "rc=$RC out=$OUT err=$ERR"
+
+: >"$TMP/relay.log"
+agents "$(agent w1 p1 idle "$L")"; gate --notify orch-x --comment
+R=$(cat "$TMP/relay.log")
+SAID="refused, nothing run: live agent in the tree: w1 (pane p1, idle): dispatch-worker --park w1, or --force"
+refused w1 && printf '%s' "$R" | grep -q -- '--to orch-x --kind job' && printf '%s' "$R" | grep -qF -- "gate $SLUG rc=2 $SAID" && sh "$PLUGIN/scripts/board" get "$SLUG" | grep -qF "[GATE $SLUG rc=2]** $SAID" && ok "a refusal goes to --notify and --comment too" || bad "refusal notify" "rc=$RC relay=$R err=$ERR todo=$(sh "$PLUGIN/scripts/board" get "$SLUG" | tail -3)"
+
+# unchecked: the gate ran and said in one line that the check did not happen.
+unchecked() { [ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q '^true rc=0$' && [ "$(printf '%s\n' "$ERR" | grep -c 'live-agent check did not happen')" = 1 ]; }
+HERDR_BIN_PATH="$TMP/no-such-herdr" gate
+unchecked && ok "herdr missing: the gate runs and says the check did not happen" || bad "herdr gone" "rc=$RC out=$OUT err=$ERR"
+# No exec: the sleep is a child that lives on after herdr is killed.
+printf '#!/bin/sh\nsleep 10\n' >"$TMP/herdr-slow"; chmod +x "$TMP/herdr-slow"
+t0=$SECONDS; HERDR_BIN_PATH="$TMP/herdr-slow" gate; t=$((SECONDS - t0))
+unchecked && [ $t -lt 8 ] && ok "herdr slow: given up after about 2 s, the gate runs and says so" || bad "herdr slow" "rc=$RC t=${t}s out=$OUT err=$ERR"
+n=0
+for body in "echo not-json" "echo '{\"error\":{}}'" ":" "cat '$TMP/agents.json'; exit 1"; do
+  n=$((n + 1))
+  printf '#!/bin/sh\n%s\n' "$body" >"$TMP/herdr-broken"; chmod +x "$TMP/herdr-broken"
+  HERDR_BIN_PATH="$TMP/herdr-broken" gate
+  unchecked && ok "herdr broken ($n of 4: no JSON, no agent list, silence, exit 1): the gate runs and says so" || bad "herdr broken $n" "rc=$RC out=$OUT err=$ERR"
+done
+
+# The tree that counts is the one the gate detaches, never the folder typed.
+mkdir -p "$L/other"
+agents "$(agent w1 p1 working "$L")"; ig --slug "$SLUG" --cwd "$L/sub" --cmd true
+refused w1 && ok "--cwd a subfolder: an agent at the root of the tree counts" || bad "subfolder root" "rc=$RC out=$OUT err=$ERR"
+agents "$(agent w1 p1 working "$L/other")"; ig --slug "$SLUG" --cwd "$L/sub" --cmd true
+refused w1 && ok "--cwd a subfolder: an agent in a sibling folder counts" || bad "subfolder sibling" "rc=$RC out=$OUT err=$ERR"
+
+# Where the disk does not mind the case, a path typed in another one is the same folder.
+if [ -d "$TMP/LA" ]; then
+  agents "$(agent w1 p1 working "$L")"; ig --slug "$SLUG" --cwd "$TMP/LA" --cmd true
+  refused w1 && ok "--cwd typed in another case: the case on disk is compared ($IG_SH)" || bad "case cwd" "rc=$RC out=$OUT err=$ERR"
+  agents "$(agent w1 p1 working "$TMP/LA/sub")"; gate
+  refused w1 && ok "an agent's folder in another case: the case on disk is compared ($IG_SH)" || bad "case agent" "rc=$RC out=$OUT err=$ERR"
+else
+  echo "skip another case: the disk minds the case"
+fi
+
+# The trace shows the kill: a herdr that has ended may have handed its pid on.
+agents; IG_SH="$IG_SH -x" gate
+answered=$ERR
+HERDR_BIN_PATH="$TMP/herdr-slow" IG_SH="$IG_SH -x" gate
+printf '%s' "$answered" | grep -q 'ar_pid=' && ! printf '%s' "$answered" | grep -q 'kill -9' && printf '%s' "$ERR" | grep -q 'kill -9' && ok "herdr is killed only when the wait ran out" || bad "kill after answer" "answered=$(printf '%s' "$answered" | grep kill) slow=$(printf '%s' "$ERR" | grep kill)"
 echo
 echo "integration-gate: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
