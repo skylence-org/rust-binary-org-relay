@@ -31,8 +31,8 @@ const UNKNOWN: &str = "this port serves only the user that runs org-relay, \
 /// Lookups at one time. Each reads the sockets of all processes of the user.
 static LOOKUPS: Semaphore = Semaphore::const_new(4);
 
-/// Audit lines in a minute. The stream keeps 20 MB, and whoever is refused must
-/// not be able to push everything else out of it.
+/// Audit lines in a minute. The stream keeps its last 10 MB and two backups, and
+/// whoever is refused must not be able to push everything else out of them.
 const LINES_A_MINUTE: u32 = 20;
 
 /// Whether a process of this user holds the socket from the first address to the
