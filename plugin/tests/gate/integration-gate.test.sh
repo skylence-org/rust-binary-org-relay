@@ -519,7 +519,7 @@ touched() { printf '%s %s %s' "$(snap "$L")" "$(git -C "$L" rev-parse origin/mai
 
 agents "$(agent w1 p1 working "$L")"; before=$(touched)
 gate
-if refused w1 && printf '%s\n' "$OUT" | grep -q '(pane p1, working): dispatch-worker --park w1, or --force$' && [ "$(touched)" = "$before" ]; then agents; gate; ran && [ "$(touched)" != "$before" ]; else false; fi && ok "an agent in the tree: exit 2, named with pane, status and remedy, no fetch and no detach; once it is gone the same tree gates at once" || bad "live agent" "rc=$RC out=$OUT err=$ERR touched=$(touched) before=$before"
+if refused w1 && printf '%s\n' "$OUT" | grep -q '(pane p1, working): wait until it is idle, then dispatch-worker --park w1, or --force$' && [ "$(touched)" = "$before" ]; then agents; gate; ran && [ "$(touched)" != "$before" ]; else false; fi && ok "an agent in the tree: exit 2, named with pane, status and remedy, no fetch and no detach; once it is gone the same tree gates at once" || bad "live agent" "rc=$RC out=$OUT err=$ERR touched=$(touched) before=$before"
 
 agents "$(agent w1 p1 working "$L/sub")"; gate
 refused w1 && ok "an agent in a folder below the tree counts" || bad "below" "rc=$RC out=$OUT err=$ERR"
@@ -574,6 +574,29 @@ for body in "echo not-json" "echo '{\"error\":{}}'" ":" "cat '$TMP/agents.json';
   HERDR_BIN_PATH="$TMP/herdr-broken" gate
   unchecked && ok "herdr broken ($n of 4: no JSON, no agent list, silence, exit 1): the gate runs and says so" || bad "herdr broken $n" "rc=$RC out=$OUT err=$ERR"
 done
+
+# The tree that counts is the one the gate detaches, never the folder typed.
+mkdir -p "$L/other"
+agents "$(agent w1 p1 working "$L")"; ig --slug "$SLUG" --cwd "$L/sub" --cmd true
+refused w1 && ok "--cwd a subfolder: an agent at the root of the tree counts" || bad "subfolder root" "rc=$RC out=$OUT err=$ERR"
+agents "$(agent w1 p1 working "$L/other")"; ig --slug "$SLUG" --cwd "$L/sub" --cmd true
+refused w1 && ok "--cwd a subfolder: an agent in a sibling folder counts" || bad "subfolder sibling" "rc=$RC out=$OUT err=$ERR"
+
+# Where the disk does not mind the case, a path typed in another one is the same folder.
+if [ -d "$TMP/LA" ]; then
+  agents "$(agent w1 p1 working "$L")"; ig --slug "$SLUG" --cwd "$TMP/LA" --cmd true
+  refused w1 && ok "--cwd typed in another case: the case on disk is compared ($IG_SH)" || bad "case cwd" "rc=$RC out=$OUT err=$ERR"
+  agents "$(agent w1 p1 working "$TMP/LA/sub")"; gate
+  refused w1 && ok "an agent's folder in another case: the case on disk is compared ($IG_SH)" || bad "case agent" "rc=$RC out=$OUT err=$ERR"
+else
+  echo "skip another case: the disk minds the case"
+fi
+
+# The trace shows the kill: a herdr that has ended may have handed its pid on.
+agents; IG_SH="$IG_SH -x" gate
+answered=$ERR
+HERDR_BIN_PATH="$TMP/herdr-slow" IG_SH="$IG_SH -x" gate
+printf '%s' "$answered" | grep -q 'ar_pid=' && ! printf '%s' "$answered" | grep -q 'kill -9' && printf '%s' "$ERR" | grep -q 'kill -9' && ok "herdr is killed only when the wait ran out" || bad "kill after answer" "answered=$(printf '%s' "$answered" | grep kill) slow=$(printf '%s' "$ERR" | grep kill)"
 echo
 echo "integration-gate: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

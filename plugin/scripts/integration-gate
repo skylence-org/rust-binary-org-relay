@@ -12,16 +12,19 @@
 #
 # 0. Before it touches anything (no fetch, no detach) it asks `herdr agent
 #    list` (HERDR_BIN_PATH, else herdr). An agent whose cwd or foreground_cwd
-#    is --cwd or a folder below it, compared as physical paths, refuses the
-#    gate (exit 2): one `LIVE-AGENT <slug>:` line per agent with its name (or
-#    "no name"), pane, status and what to do, `dispatch-worker --park <name>`
-#    or --force; --comment and --notify say it too. An idle agent counts, it
-#    can wake at any time. Not counted: the pane that runs the gate
-#    ($HERDR_PANE_ID) and reviewers (reviewer_name in pane-lib.sh), who only
-#    read. --force gates all the same and warns. herdr missing, no answer
-#    within about 2 s or no agent list in it: one line says the check did not
-#    happen and the gate runs. It is one check at the start: an agent that
-#    comes later is not seen.
+#    is in the git tree of --cwd (its top folder or below), compared as
+#    physical paths with the case on disk, refuses the gate (exit 2): one
+#    `LIVE-AGENT <slug>:` line per agent with its name (or "no name"), pane,
+#    status and what to do, `dispatch-worker --park <name>` (a working agent:
+#    once it is idle) or --force; --comment and --notify say it too. An idle
+#    agent counts, it can wake at any time. Not counted: the pane that runs the
+#    gate ($HERDR_PANE_ID) and reviewers (reviewer_name in pane-lib.sh), who
+#    only read; an agent without a name counts, even a reviewer. --force gates
+#    all the same and warns. herdr or jq missing, no answer within about 2 s
+#    or no agent list in it: one line says the check did not happen and the
+#    gate runs. Not seen: agents of another herdr session or machine, a path
+#    with a tab, newline or backslash, a folder that is gone behind a link, and
+#    an agent that comes after this one check at the start.
 # 1. Refuses (exit 2) a tree with tracked modifications or a merge in
 #    progress; untracked files (a .skyrift-workspace marker, build output)
 #    do not block.
@@ -70,7 +73,6 @@
 #    writes to (item 0 looks for one). Gate commands run on a detached HEAD,
 #    so in them `git rev-parse --abbrev-ref HEAD` prints HEAD, `git symbolic-ref
 #    HEAD` fails, `git branch --show-current` prints nothing and `@{upstream}` does
-#    fails, `git branch --show-current` prints nothing and `@{upstream}` does
 #    not resolve. On exit, and on HUP, INT and TERM (each runs the full
 #    finish: restore, GATE-DONE, --comment, --notify; exit 128+signal), it
 #    puts HEAD, the branch, the index and tracked files back exactly as found;
@@ -106,7 +108,7 @@ set -u
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/scratch-lib.sh"   # lane_file
-. "$HERE/pane-lib.sh"      # reviewer_name, real_dir
+. "$HERE/pane-lib.sh"      # reviewer_name
 HERDR=${HERDR_BIN_PATH:-herdr}
 NL='
 '
@@ -148,12 +150,17 @@ report() {
 # tab separated, "-" for what herdr left out. Fails when herdr is missing, has
 # not answered within about 2 s or gives no agent list. It answers into a file:
 # a $( ) would also wait for a child of herdr that keeps the pipe.
+# disk_path DIR: the folder with the case that is on disk, or nothing. Not
+# real_dir of pane-lib.sh: the pwd -P of bash 3.2 (sh on macOS) keeps the case
+# that was typed.
+disk_path() { case "$1" in /*) CDPATH='' cd -- "$1" 2>/dev/null && /bin/pwd -P ;; *) return 1 ;; esac; }
+
 agent_rows() {
   ar_out=$(mktemp) || return 1
   "$HERDR" agent list </dev/null >"$ar_out" 2>/dev/null &
   ar_pid=$!; ar_n=0
   while [ "$ar_n" -lt 20 ] && kill -0 "$ar_pid" 2>/dev/null; do sleep 0.1; ar_n=$((ar_n + 1)); done
-  kill -9 "$ar_pid" 2>/dev/null
+  [ "$ar_n" -lt 20 ] || kill -9 "$ar_pid" 2>/dev/null
   wait "$ar_pid" 2>/dev/null && jq -rs '
     if length != 1 or (.[0].result.agents | type) != "array" then error("no agent list")
     else .[0].result.agents[] | [.pane_id, .name, .agent_status, .cwd, .foreground_cwd]
@@ -188,14 +195,16 @@ cd "$CWD" || die2 "cannot cd to $CWD"
 # Item 0 of the header. Before any fetch or detach, and before the refusal of a
 # dirty tree: its advice (stash) would take a live worker's edits away.
 if rows=$(agent_rows); then
-  TREE=$(pwd -P); live=""
+  TREE=$(disk_path "$(git rev-parse --show-toplevel)"); live=""
   while IFS=$TAB read -r pane name status dir fg; do
     if [ "$pane" = "${HERDR_PANE_ID:-}" ] || reviewer_name "$name"; then continue; fi
     for d in "$dir" "$fg"; do
-      case "$(real_dir "$d" || printf '%s' "$d")" in
+      case "$(disk_path "$d" || printf '%s' "$d")" in
         "$TREE"|"$TREE"/*)
           if [ "$name" = - ]; then who="no name"; park="<the lane's name>"; else who=$name; park=$name; fi
-          live="$live$who (pane $pane, $status): dispatch-worker --park $park$NL"
+          act="dispatch-worker --park $park"
+          [ "$status" != working ] || act="wait until it is idle, then $act"
+          live="$live$who (pane $pane, $status): $act$NL"
           break ;;
       esac
     done
