@@ -29,11 +29,15 @@ need "$ORG/scripts/review-gate-check" "MANDATORY-REVIEW" "WAIVABLE-UNGAUGED" "ga
 need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY BRIEF" "ACCEPT SEQUENCE" "CONTRACT, NOT A MENU" "BULK LANES"
 need "$SK/herdr-worker/SKILL.md" "BULK LANE"
 need "$ORG/scripts/conduct" "herdr-agent-org:herdr-orchestrator"
+# One source for the place of a lane's files (1.11.6), and the doctrine that uses it.
+for f in lane-clean review-package integration-gate review-gate-check; do need "$ORG/scripts/$f" '. "$HERE/scratch-lib.sh"'; done
+need "$ORG/scripts/dispatch-worker" '"$HERE/lane-clean" "$TODO" --delete --keep'
+for f in "$SK/herdr-worker/SKILL.md" "$SK/herdr-replacer/SKILL.md" "$SK/herdr-orchestrator/SKILL.md" "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief.md"; do need "$f" "lane-clean"; done
 need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
 for f in "$ORG/scripts/conduct" "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
 done
-for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/scripts/trust-repos" "$ORG/bin/org-relay"; do
+for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/scripts/trust-repos" "$ORG/scripts/lane-clean" "$ORG/bin/org-relay"; do
   [ -x "$f" ] || err "$f is not executable"
 done
 # Every role skill is a plain plugin skill (herdr-agent-org:<name>), one copy:
