@@ -10,10 +10,10 @@ pub fn euid() -> u32 {
 }
 
 /// Files this process may have open. launchd gives it 256, and a connection takes
-/// two until its verdict (peer.rs), so 130 idle ones shut everybody out. Not more
-/// than this either: it is also what limits how many strangers can stand in line
-/// for a lookup before a client of ours, which waits 2 s.
-const OPEN_FILES: libc::rlim_t = 1024;
+/// two until its verdict (peer.rs), so 130 idle ones shut everybody out. With 1024 a
+/// stranger who held 600 and opened more still did. Not without end either: it is also
+/// what limits how many can stand in line for a lookup before a client of ours.
+const OPEN_FILES: libc::rlim_t = 4096;
 
 /// Raise the soft limit to OPEN_FILES, or to the hard limit when that is lower.
 /// A limit that is higher already stays.

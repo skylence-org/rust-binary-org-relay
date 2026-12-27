@@ -191,7 +191,7 @@ there you write to `orch-foo@laptop`, from the laptop to `orch-foo`.
 ## Who can use the local port (1.12.0)
 
 Programs of the user that runs the daemon, and nobody else: the daemon asks the
-system who holds the other end of each connection. Any other user of the machine
+system whose the other end of each connection is. Any other user of the machine
 (a CI runner with its own account, sudo) gets 403 with the reason on everything
 but /health. Among the programs of that one user nothing is checked: each can
 send under any name and read any inbox. On Windows the user is not checked.

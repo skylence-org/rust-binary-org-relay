@@ -142,6 +142,8 @@ What it does not do:
 - `sudo curl ...` comes from root, which is another user.
 - On macOS a connection counts as yours while a program of yours holds it. One that
   takes over sockets from other users and keeps them lets those users in.
+- Another user can still open so many connections, about 2000, that yours have to
+  wait for an answer.
 - It does not ask who made the database. One that another user put there first is
   used as it is, and that user can read it. So `ORG_RELAY_DB` belongs in a folder
   that only you can write to.
