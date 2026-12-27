@@ -280,7 +280,7 @@ gt() { wip; git init -q "$PT/ws/tree"; tree_line "$@"; rm -rf "$PT/ws/tree/.git"
 gt "a bullet before the session: line" "$PT/ws/tree" "- $SES$PT/ws/tree"
 gt "in quotes, in a sentence" "$PT/ws/tree" "it ran with (cwd=\"$PT/ws/tree\"), see above"
 gt "a dir in the git tree, in a sentence" "$PT/ws" "it ran with cwd=$PT/ws/tree/sub"
-for e in . ": 5 passed" "|" "}"; do gt "'$e' behind it" "$PT/ws/tree" "it ran with cwd=$PT/ws/tree$e"; done
+for e in . ": 5 passed" "|" "}" "!" "**" ".)" "..." "\\n"; do gt "'$e' behind it" "$PT/ws/tree" "it ran with cwd=$PT/ws/tree$e"; done
 tree_line "words behind it" "$PT/ws/tree" "$SES$PT/ws/tree resumed"
 if [ -d "$PT/WS" ]; then wip; tree_line "the tree in capitals" "$PT/ws" "$SES$PT/WS/Tree"; else ok "SKIP capitals: this disk tells WS from ws"; fi
 if [ -d "/System/Volumes/Data$PT" ]; then wip; tree_line "the tree by /System/Volumes/Data" "$PT/ws" "$SES/System/Volumes/Data$PT/ws/tree"; else ok "SKIP /System/Volumes/Data: not on this system"; fi

@@ -15,6 +15,7 @@ PLUGIN=$(cd "$HERE/../.." && pwd)
 IG="$PLUGIN/scripts/integration-gate"
 
 command -v git >/dev/null 2>&1 || { echo "SKIP: git not installed"; exit 0; }
+PERL=$(command -v perl) || { echo "SKIP: perl not installed"; exit 0; }
 
 TMP=$(mktemp -d)
 SLUG="gatetest-$$"
@@ -63,12 +64,13 @@ IG_SH=${IG_SH:-sh}
 ig() { OUT=$(PATH="$STUBBIN:$BASEPATH" $IG_SH "$IG" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
 ig_norelay() { OUT=$(PATH="$BASEPATH" $IG_SH "$IG" "$@" 2>"$TMP/err"); RC=$?; ERR=$(cat "$TMP/err"); }
 # ig_bg SHELL SIG ARGS...: run the gate in the background, wait until its first
-# command is running (its log exists), send SIG once, collect the exit.
+# command is running (its log exists), send SIG once, collect the exit. A shell cannot trap
+# a signal that was ignored when it started, as HUP is under nohup, so perl resets HUP.
 ig_bg() {
   local shell=$1 sig=$2 log1="$LOGS/gate_1.log" pid i=0
   shift 2
   [ -e "$log1" ] && ls -la "$log1" >/dev/null && rm -f "$log1"
-  PATH="$STUBBIN:$BASEPATH" "$shell" "$IG" "$@" >"$TMP/bg.out" 2>"$TMP/bg.err" &
+  PATH="$STUBBIN:$BASEPATH" "$PERL" -e '$SIG{HUP} = "DEFAULT"; exec @ARGV or die "exec: $!"' "$shell" "$IG" "$@" >"$TMP/bg.out" 2>"$TMP/bg.err" &
   pid=$!
   while [ ! -e "$log1" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
   sleep 0.3
