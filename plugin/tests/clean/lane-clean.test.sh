@@ -5,13 +5,16 @@
 # script sees them moved. No herdr, no key, no network.
 #
 # Run: sh plugin/tests/clean/lane-clean.test.sh
-# LC_SH=dash runs lane-clean under that shell instead of sh.
+# lane-clean runs under the shell this suite was started with; LC_SH names another one.
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 PLUGIN=$(cd "$HERE/../.." && pwd)
 LC="$PLUGIN/scripts/lane-clean"
-LC_SH=${LC_SH:-sh}
+if [ -z "${LC_SH:-}" ]; then
+  LC_SH=$(ps -o comm= -p $$ 2>/dev/null); LC_SH=${LC_SH##*/}
+  case "$LC_SH" in dash|bash) ;; *) LC_SH=sh ;; esac   # Git Bash's ps has no -o
+fi
 TMP=$(mktemp -d) || exit 1
 T=$(cd "$TMP" && pwd -P)   # macOS temp dirs sit behind a link; the script refuses those
 case "$T" in ""|/|/private/tmp/*) echo "FAIL temp root '$T' is under the real /private/tmp: set TMPDIR to another place"; exit 1 ;; esac
@@ -45,7 +48,7 @@ bd init "$T/org"
 # A lane with one file in its scratch dir: L is the slug, S the dir.
 i=0
 lane() { i=$((i + 1)); L="lane-$i"; bd create "$L" --title t; lc path "$L"; S=$OUT; echo x >"$S/log"; }
-note() { bd comment "$L" "$1"; }
+note() { printf '%s\n' "$1" | bd comment "$L" --stdin; }
 
 echo "--- the scratch dir --------------------------------------------------------"
 lane
@@ -71,8 +74,34 @@ lc "$L" --delete --keep; { [ "$RC" = 0 ] && said "nothing to delete" && [ "$(cle
 lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$S" ]; } && ok "without --keep the evidence goes too" || bad "keep off" "rc=$RC $OUT $ERR"
 lc "$L" --delete --keep; { [ "$RC" = 0 ] && said "nothing to delete"; } && ok "--keep after that: a no-op, no complaint" || bad "keep gone" "rc=$RC $OUT $ERR"
 for k in report.md ../x . LOG; do
-  lane; note "keep: $k"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "refused: keep: $k" && [ -f "$S/log" ]; } && ok "keep: $k names no entry: exit 2, nothing deleted" || bad "keep $k" "rc=$RC $OUT $ERR"
+  lane; note "keep: $k"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "keep: $k: " && [ -f "$S/log" ]; } && ok "keep: $k names no entry: exit 2, nothing deleted" || bad "keep $k" "rc=$RC $OUT $ERR"
 done
+
+# With --keep a keep: line that is missed is evidence lost, so a near miss refuses.
+for k in '- keep: r.md' '* keep: r.md' '1. keep: r.md' 'Keep: r.md' 'KEEP: r.md' ' keep: r.md' '**keep:** r.md' '**keep**: r.md' 'keep : r.md' '> keep: r.md' '`keep: r.md`'; do
+  lane; echo r >"$S/r.md"; note "$k"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "nearly a keep: line" && [ -f "$S/r.md" ] && [ -f "$S/log" ]; } && ok "'$k': exit 2, nothing deleted" || bad "near miss $k" "rc=$RC $OUT $ERR"
+done
+lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$S" ]; } && ok "without --keep a near miss does not matter" || bad "near miss, no --keep" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; note "keep: r.md"; note "trail of the other lane:
+## Comments
+nothing"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "more than one line '## Comments'" && [ -f "$S/r.md" ]; } && ok "a comment that quotes '## Comments': exit 2" || bad "second heading" "rc=$RC $OUT $ERR"
+
+# What changes while the sizes are measured, or while the first entry goes, still counts.
+# hook CMD PROG ARGS: PROG (du or rm) runs CMD before its own work.
+mkdir "$T/hook"
+for c in du rm; do printf '#!/bin/sh\n[ "${HOOK_ON:-}" != %s ] || sh -c "$HOOK"\nexec %s "$@"\n' "$c" "$(command -v "$c")" >"$T/hook/$c"; chmod +x "$T/hook/$c"; done
+during() { d_on=$1; d_do=$2; shift 2; OUT=$(HOOK_ON=$d_on HOOK=$d_do PATH="$T/hook:$PATH" $LC_SH "$LC" "$L" "$@" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err"); }
+lane; during du "echo pkg >'$S/review.diff'" --delete --keep
+{ [ "$RC" = 0 ] && [ -f "$S/review.diff" ] && [ ! -e "$S/log" ]; } && ok "--keep: a package written during the run stays" || bad "late package" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; during du "grep -q '^keep' '$T/org/todos/$L.md' || echo 'keep: r.md' >>'$T/org/todos/$L.md'" --delete --keep
+{ [ "$RC" = 0 ] && [ -f "$S/r.md" ] && [ ! -e "$S/log" ]; } && ok "--keep: a keep: line written during the run counts" || bad "late keep" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; during rm "grep -q '^keep' '$T/org/todos/$L.md' || echo 'keep: r.md' >>'$T/org/todos/$L.md'" --delete --keep
+{ [ "$RC" = 0 ] && [ -f "$S/r.md" ] && [ ! -e "$S/log" ]; } && ok "--keep: also one written while an earlier entry goes" || bad "late keep 2" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; during rm "grep -q 'keep' '$T/org/todos/$L.md' || echo '- keep: r.md' >>'$T/org/todos/$L.md'" --delete --keep
+{ [ "$RC" = 1 ] && [ -f "$S/r.md" ] && said "nearly a keep: line"; } && ok "--keep: a near miss written during the run stops it, exit 1" || bad "late near miss" "rc=$RC $OUT $ERR"
+lane; mkdir -p "$PT/late"; note "created: $PT/late"; bd create late --title o; during du "grep -q 'created: $PT' '$T/org/todos/late.md' || echo 'created: $PT/late' >>'$T/org/todos/late.md'" --delete
+{ [ "$RC" = 1 ] && [ -d "$PT/late" ] && [ ! -e "$S" ] && said "NOT deleted: $PT/late" && said "another todo names it: late.md"; } && ok "a path that another todo claims during the run stays, exit 1" || bad "late claim" "rc=$RC $OUT $ERR"
+rm "$T/org/todos/late.md" "$T/org/todos/$L.md"
 
 echo "--- scratch: and created: lines --------------------------------------------"
 lane; mkdir -p "$PT/claude-$ME/s/1711/scratchpad" "$PT/probe $L/target"; echo x >"$PT/probe $L/target/o"
@@ -80,7 +109,7 @@ note "scratch: $PT/claude-$ME/s/1711/scratchpad"; note "done
 created: $PT/probe $L/
 created: none
 created: $PT/never-was"
-lc "$L"; { [ "$RC" = 0 ] && said "gone: $PT/never-was" && said "no path, left alone: created: none" && said "would delete 3 path(s)"; } && ok "the list has the three, a path with a space too" || bad "list three" "rc=$RC $OUT $ERR"
+lc "$L"; { [ "$RC" = 0 ] && said "not there as written: $PT/never-was" && said "no path, left alone: created: none" && said "would delete 3 path(s)"; } && ok "the list has the three, a path with a space too" || bad "list three" "rc=$RC $OUT $ERR"
 lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/claude-$ME/s/1711/scratchpad" ] && [ -d "$PT/claude-$ME/s/1711" ] && [ ! -e "$PT/probe $L" ] && [ "$(cleaned "$L")" = 1 ]; } && ok "the three go; a path that is gone is no error" || bad "delete three" "rc=$RC $OUT $ERR"
 lane; mkdir -p "$PT/claude-$ME/s/1712" "$PT/viatmp"; note "scratch: $T/sys/tmp/claude-$ME/s/1712
 created: $T/sys/tmp/viatmp"
@@ -89,6 +118,53 @@ printf 'created: %s\nscratch: %s\n' "$PT/inbrief" "$PT/inbrief" >"$T/brief"; mkd
 bd create brief-lane --body-file "$T/brief"; lc brief-lane --delete
 { [ "$RC" = 0 ] && [ -d "$PT/inbrief" ]; } && ok "a line in the brief is no order: only comments count" || bad "brief" "rc=$RC $OUT $ERR"
 
+# refused DESC REASON [VICTIM]: the lane's own scratch file is still there as well.
+refused() {
+  lc "$L" --delete
+  if [ "$RC" = 2 ] && printf '%s' "$ERR" | grep -q "^refused: .*$2" && [ -f "$S/log" ] && [ "$(cleaned "$L")" = 0 ] && { [ -z "${3:-}" ] || [ -e "$3" ]; }; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi
+}
+drop() { rm "$T/org/todos/$L.md"; }   # its lines would count as those of another todo
+
+# Lines in a code fence are quotes. F is the fence.
+F='```'
+fence() { lane; mkdir -p "$PT/fence/a"; note "$2"; [ -z "${4:-}" ] || note "$4"; if [ "$3" = refused ]; then refused "$1" "code fence" "$PT/fence/a"; else lc "$L" --delete; if [ -d "$PT/fence/a" ]; then r_is=stays; else r_is=goes; fi; { [ "$RC" = 0 ] && [ "$r_is" = "$3" ]; } && ok "$1" || bad "$1" "rc=$RC $OUT $ERR"; fi; drop; }
+fence "a created: line in a fence does not count" "example:
+$F
+created: $PT/fence/a
+$F" stays
+fence "nor in a fence of tildes, or one with a language" "~~~
+created: $PT/fence/a
+~~~
+${F}sh
+created: $PT/fence/a
+$F" stays
+fence "nor in a longer fence that holds a short one" "${F}\`
+$F
+created: $PT/fence/a
+$F
+created: $PT/fence/a
+${F}\`" stays
+fence "a trail pasted in a fence: its headings leave it unclear, so refused" "$F
+### 2026-01-01T00:00:00Z
+
+created: $PT/fence/a
+$F" refused
+fence "a line behind a closed fence counts" "$F
+x
+$F
+created: $PT/fence/a" goes
+fence "a fence that is not closed: a line in a later comment is refused" "$F
+x" refused "created: $PT/fence/a"
+lane; mkdir -p "$PT/claude-$ME/s/1720"; note "$F
+scratch: $PT/claude-$ME/s/1720
+$F"; lc "$L" --delete; { [ "$RC" = 0 ] && [ -d "$PT/claude-$ME/s/1720" ]; } && ok "a scratch: line in a fence does not count" || bad "scratch fence" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; note "$F
+keep: r.md
+- keep: r.md
+$F"; lc "$L" --delete --keep; { [ "$RC" = 0 ] && [ ! -e "$S/r.md" ]; } && ok "a keep: line in a fence does not count" || bad "keep fence" "rc=$RC $OUT $ERR"
+lane; echo r >"$S/r.md"; note "$F
+x"; note "keep: r.md"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "code fence" && [ -f "$S/r.md" ]; } && ok "a keep: line behind a fence that is not closed: exit 2" || bad "keep open fence" "rc=$RC $OUT $ERR"
+
 # A link inside a deleted dir goes, its target stays.
 lane; mkdir -p "$T/outside" "$PT/links-$L"; echo keep >"$T/outside/f"
 ln -s "$T/outside" "$S/out"; ln -s "$T/outside" "$PT/links-$L/out"; ln -s "$T/outside/f" "$PT/links-$L/f"; note "created: $PT/links-$L"
@@ -96,13 +172,7 @@ lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$S" ] && [ ! -e "$PT/links-$L" ] &&
 lane; ln -s "$T/outside" "$S/out"; note "keep: log"; lc "$L" --delete --keep; { [ "$RC" = 0 ] && [ ! -L "$S/out" ] && [ -f "$T/outside/f" ]; } && ok "the same with --keep" || bad "links keep" "rc=$RC $OUT $ERR"
 
 echo "--- refused: exit 2, the reason, nothing deleted -----------------------------"
-# refused DESC REASON [VICTIM]: the lane's own scratch file is still there as well.
-refused() {
-  lc "$L" --delete
-  if [ "$RC" = 2 ] && printf '%s' "$ERR" | grep -q "^refused: .*$2" && [ -f "$S/log" ] && [ "$(cleaned "$L")" = 0 ] && { [ -z "${3:-}" ] || [ -e "$3" ]; }; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi
-}
 line() { lane; note "$2"; refused "$1" "$3" "${4:-}"; drop; }
-drop() { rm "$T/org/todos/$L.md"; }   # its lines would count as those of another todo
 mkdir -p "$PT/real/sub" "$PT/claude-$ME/s/1713/scratchpad/x" "$PT/claude-$((ME + 1))/s/5" "$PT/cc-socks" "$PT/skylence-build.lock" "$PT/claude-herdr-org-lanes-a" "$PT/skylence-build.lock.queue" "$T/org/pads" "$T/sys/private/tmpx"
 line "a path outside /private/tmp" "created: $T/outside" "does not lie under" "$T/outside/f"
 line "a path that only starts like it" "created: $T/sys/private/tmpx" "does not lie under" "$T/sys/private/tmpx"
@@ -139,6 +209,22 @@ lane; rm -rf "$S"; ln -s "$T/outside" "$S"; lc "$L" --delete
 lc path "$L"; yes "path does not go through it either" [ "$RC" = 2 ]
 if [ -e "$PT/REAL" ]; then line "a path spelled otherwise than on disk" "created: $PT/REAL" "spelled otherwise" "$PT/real/sub"; else ok "SKIP spelling: this disk tells REAL from real"; fi
 
+# The trees of this todo's own session: lines. tree_line DESC PATH CWD.
+mkdir -p "$PT/ws/tree/sub" "$PT/ws-2"; echo wip >"$PT/ws/tree/sub/wip"; ln -s "$PT/ws" "$T/wslink"
+SES="session: 85c03edd-e92d-42e5-b454-c00b0d82205a name=x cwd="
+tree_line() { mkdir -p "$PT/ws/tree/sub"; echo wip >"$PT/ws/tree/sub/wip"; lane; note "$SES$3"; note "created: $2"; refused "$1" "lane tree of this todo" "$PT/ws/tree/sub/wip"; drop; }
+tree_line "a path that holds the lane's own tree" "$PT/ws" "$PT/ws/tree"
+tree_line "the tree itself" "$PT/ws/tree" "$PT/ws/tree"
+tree_line "a path in the tree" "$PT/ws/tree/sub" "$PT/ws/tree"
+tree_line "the tree named by /tmp" "$PT/ws" "$T/sys/tmp/ws/tree"
+tree_line "the tree named through another link" "$PT/ws" "$T/wslink/tree"
+tree_line "the tree named with a / behind it" "$PT/ws/tree" "$PT/ws/tree/"
+lane; note "$SES$PT/ws/tree"; note "quote:
+## Comments
+created: $PT/ws"; refused "a session: line before a quoted '## Comments'" "lane tree of this todo" "$PT/ws/tree/sub/wip"; drop
+lane; note "$SES$S"; refused "the scratch dir is the lane tree" "lane tree of this todo"; drop
+lane; note "$SES$PT/ws/tree"; note "created: $PT/ws-2"; lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/ws-2" ] && [ -f "$PT/ws/tree/sub/wip" ]; } && ok "the neighbour of the tree goes" || bad "tree neighbour" "rc=$RC $OUT $ERR"
+
 # Another user: id says so, the files are the real user's.
 mkdir -p "$T/bin"; printf '#!/bin/sh\necho %s\n' "$((ME + 1))" >"$T/bin/id"; chmod +x "$T/bin/id"
 lane; note "created: $PT/real"
@@ -151,7 +237,7 @@ OUT=$(PATH="$T/bin:$PATH" $LC_SH "$LC" "$L" --delete 2>"$T/err"); RC=$?; ERR=$(c
 # Another todo of the board. OTHER is the mention, the lane has created: .../shared/a.
 mkdir -p "$PT/shared/a/b"
 n=0
-other() { n=$((n + 1)); bd create "other-$n" --title o; bd comment "other-$n" "$2"; lane; note "created: $PT/shared/a"
+other() { mkdir -p "$PT/shared/a/b"; n=$((n + 1)); bd create "other-$n" --title o; bd comment "other-$n" "$2"; lane; note "created: $PT/shared/a"
   if [ "$3" = refused ]; then refused "$1" "another todo names it: other-$n.md" "$PT/shared/a/b"
   else lc "$L"; [ "$RC" = 0 ] && ok "$1" || bad "$1" "rc=$RC $OUT $ERR"; fi
   rm "$T/org/todos/other-$n.md"; drop; }
@@ -162,8 +248,22 @@ other "another todo names it in capitals" "see /TMP/Shared/A" refused
 other "another todo names something in it" "log: $PT/shared/a/b/c.log" refused
 other "another todo names its parent" "created: $PT/shared" refused
 other "another todo names its parent with a slash" "created: $PT/shared/" refused
+other "another todo writes it in italics" "in _$PT/shared/a_ now" refused
+other "another todo names it with a dash behind it" "$PT/shared/a- the probe" refused
+other "another todo names it with /./" "created: $PT/shared/./a" refused
+other "another todo names it with //" "created: $PT/shared//a" refused
+other "another todo names it by a pattern" "rm $PT/shared/*" refused
+mkdir -p "$PT/shared/x y"; bd create esc --title o; bd comment esc "ls $PT/shared/x\\ y"; lane; note "created: $PT/shared/x y"; refused "another todo names it with a backslash before the space" "another todo names it: esc.md" "$PT/shared/x y"; rm "$T/org/todos/esc.md"; drop
 other "another todo has deleted it: no claim" "[CLEANED: 1 path(s), 4 KB] $PT/shared/a" free
-other "a neighbour is another path" "created: $PT/shared/ab and $PT/shared/a.log and $PT/shared/a-2" free
+other "a neighbour is another path" "created: $PT/shared/ab and $PT/shared/a.log and $PT/shared/a-2 and $PT/shared/a_b" free
+# The status of the other todo: only a complete one does not block.
+for s in pending in_progress blocked verified complete; do
+  bd create st-lane --title o; bd comment st-lane "created: $PT/shared/a
+status: complete"; bd set-status st-lane "$s"; grep -qx "status: $s" "$T/org/todos/st-lane.md" || bad "status $s" "not set"
+  mkdir -p "$PT/shared/a/b"; lane; note "created: $PT/shared/a"
+  if [ "$s" = complete ]; then lc "$L"; yes "a complete todo does not block" [ "$RC" = 0 ]; else refused "a todo that is $s blocks" "another todo names it: st-lane.md" "$PT/shared/a/b"; fi
+  rm "$T/org/todos/st-lane.md"; drop
+done
 lane; bd create other-s --title o; bd comment other-s "log in $S/gate_1.log"; refused "another todo names the scratch dir" "another todo names it: other-s.md"; rm "$T/org/todos/other-s.md"
 bd create "$L-b" --title o; bd comment "$L-b" "log in $S-b/gate_1.log"; lc "$L"; yes "the scratch dir of a longer slug is another one" [ "$RC" = 0 ]
 
@@ -178,9 +278,24 @@ mkdir -p "$PT/good"; lane; note "created: $PT/good
 created: $T/outside"; refused "one refused path, and the good ones stay too" "does not lie under" "$PT/good"
 lc "$L"; [ "$RC" = 2 ] && ok "the list says the same, exit 2" || bad "list refused" "rc=$RC $OUT"
 
+echo "--- a disk without /private/tmp (Linux) ----------------------------------------"
+( LANE_CLEAN_TEST_ROOT="$T/linux"; PT="$T/linux/tmp"; mkdir -p "$PT/claude-$ME/s/5/scratchpad" "$PT/linux-probe" "$PT/cc-socks"
+  lc --roots; case "$OUT" in "tmp=$PT
+"*) ;; *) echo "FAIL Linux roots: $OUT"; exit 1 ;; esac
+  lane; note "scratch: $PT/claude-$ME/s/5/scratchpad
+created: $PT/linux-probe"; lc "$L" --delete
+  { [ "$RC" = 0 ] && [ ! -e "$PT/claude-$ME/s/5/scratchpad" ] && [ ! -e "$PT/linux-probe" ] && [ ! -e "$S" ]; } || { echo "FAIL Linux delete: rc=$RC $OUT $ERR"; exit 1; }
+  lane; note "created: $PT/cc-socks"; lc "$L" --delete; { [ "$RC" = 2 ] && said "all lanes share it" && [ -d "$PT/cc-socks" ]; } || { echo "FAIL Linux shared: rc=$RC $OUT $ERR"; exit 1; }
+  lane; note "created: $PT"; lc "$L" --delete; { [ "$RC" = 2 ] && [ -d "$PT/cc-socks" ]; } || { echo "FAIL Linux /tmp itself: rc=$RC $OUT $ERR"; exit 1; }
+) && ok "the root is /tmp: both kinds of line work, the refusals too" || bad "linux" "the FAIL line above"
+i=$((i + 10))   # the subshell took some names
+
 echo "--- no board, no todo -------------------------------------------------------"
 lane
 OUT=$(env -u HERDR_ORG_ROOT $LC_SH "$LC" "$L" --delete 2>&1); RC=$?; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "HERDR_ORG_ROOT unset: exit 2" || bad "unset" "rc=$RC $OUT"
+printf '%s' "$OUT" | grep -q "env HERDR_ORG_ROOT=<root> .*/lane-clean" && ok "the message names the form that works" || bad "unset message" "$OUT"
+OUT=$(env -u HERDR_ORG_ROOT sh -c "env HERDR_ORG_ROOT='$T/org' '$LC' path '$L'"); [ "$OUT" = "$S" ] && ok "that form works in a shell without HERDR_ORG_ROOT" || bad "env form" "$OUT"
+OUT=$(env -u HERDR_ORG_ROOT $LC_SH "$LC" path "$L" 2>/dev/null); RC=$?; { [ "$RC" = 2 ] && [ -z "$OUT" ]; } && ok "path without a board: exit 2 and no output" || bad "path unset" "rc=$RC $OUT"
 OUT=$(cd "$T" && HERDR_ORG_ROOT=org $LC_SH "$LC" "$L" --delete 2>&1); RC=$?; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "HERDR_ORG_ROOT relative: exit 2" || bad "relative" "rc=$RC $OUT"
 lc nosuch --delete; yes "no such todo: exit 2" [ "$RC" = 2 ]
 mv "$T/org/todos/$L.md" "$T/moved"; lc "$L" --delete; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "the todo is gone: exit 2, the scratch dir stays" || bad "todo gone" "rc=$RC $OUT"
