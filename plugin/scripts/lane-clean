@@ -4,7 +4,7 @@
 #
 # Usage:
 #   lane-clean path SLUG        create the lane's scratch dir and print it
-#   lane-clean SLUG [--keep NAME ...] [--build-dirs [--cwd TREE]]
+#   lane-clean SLUG [--keep] [--build-dirs [--cwd TREE]]
 #                               LIST what would go, with sizes; deletes nothing
 #   lane-clean SLUG --delete [the same options]
 #                               delete it and file one [CLEANED: ...] line on the todo
@@ -12,8 +12,9 @@
 #
 # It needs HERDR_ORG_ROOT (absolute) and a readable todo SLUG on that board. It
 # deletes these four and nothing else:
-#   1. $HERDR_ORG_ROOT/scratch/SLUG. --keep NAME leaves an entry of it (a gate log
-#      or report the orchestrator still needs); NAME has to exist.
+#   1. $HERDR_ORG_ROOT/scratch/SLUG. --keep leaves the evidence in it until ACCEPT:
+#      review*.diff, gate_*.log, and each entry on a comment line `keep: <name>`. A
+#      worker and dispatch-worker --park pass it, the orchestrator at ACCEPT does not.
 #   2. the agent's own Claude scratchpad, from a comment line `scratch: <path>` of
 #      the shape /private/tmp/claude-<own uid>/s/<digits>[/scratchpad].
 #   3. what the agent made elsewhere under /private/tmp, from comment lines
@@ -30,7 +31,7 @@
 # on disk; one that is not the caller's own; /private/tmp, claude-<uid> and
 # claude-<uid>/s themselves; anything of a Claude session on a created: line; the
 # files all lanes share (skylence-build*, cc-socks*, claude-herdr-org-*); a mounted
-# volume; and a path that another todo of the board names, or names a parent or a
+# volume; with --keep, a keep: line that names no entry; and a path that another todo of the board names, or names a parent or a
 # part of (its [CLEANED: ...] lines do not count: those paths are gone). When a line on
 # the todo is wrong, correct it in the todo file.
 #
@@ -83,13 +84,13 @@ case "${1:-}" in
 esac
 
 SLUG=$1; shift
-DELETE=0; BUILD=0; TREE=""; KEEP=""
+DELETE=0; BUILD=0; TREE=""; KEEP=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --delete) DELETE=1; shift ;;
     --build-dirs) BUILD=1; shift ;;
     --cwd) [ "$#" -ge 2 ] || die2 "--cwd needs a value"; TREE=$2; shift 2 ;;
-    --keep) [ "$#" -ge 2 ] || die2 "--keep needs a value"; KEEP="$KEEP$2$NL"; shift 2 ;;
+    --keep) KEEP=1; shift ;;
     *) die2 "unknown argument $1" ;;
   esac
 done
@@ -189,18 +190,23 @@ tmp_path() {
   add "$p"
 }
 
+# The comment lines of the todo; the last heading counts, as in dispatch-worker.
 comments() { awk '{ l[NR] = $0 } $0 == "## Comments" { c = NR } END { for (i = c + 1; c && i <= NR; i++) print l[i] }' "$TODO_F" | tr -d '\r'; }
 
 # 1. The lane's scratch dir.
 unsafe "$SCRATCH" "$ROOT"
 if [ -n "$WHY" ]; then refuse "$SCRATCH" "$WHY"
 elif not_shared "$SCRATCH" "/scratch/$SLUG"; then add "$SCRATCH"; fi
-while IFS= read -r k; do
-  [ -n "$k" ] || continue
-  case "$k" in .|..|*/*) refuse "--keep $k" "it takes the name of one entry of $SCRATCH"; continue ;; esac
-  listed "$SCRATCH" "$k" || refuse "--keep $k" "$SCRATCH has no such entry"
+KEEPS=""
+[ "$KEEP" -eq 0 ] || KEEPS=$(comments | sed -n 's/^keep:[[:blank:]]*//p' | sed 's/[[:blank:]]*$//')
+[ ! -d "$SCRATCH" ] || while IFS= read -r k; do
+  case "$k" in
+    ""|none) ;;
+    .|..|*/*) refuse "keep: $k" "it takes the name of one entry of $SCRATCH" ;;
+    *) listed "$SCRATCH" "$k" || refuse "keep: $k" "$SCRATCH has no such entry" ;;
+  esac
 done <<EOF
-$KEEP
+$KEEPS
 EOF
 
 # 2 and 3. The lines the agent wrote.
@@ -247,35 +253,41 @@ fi
 
 kb() { exists "$1" || { echo 0; return; }; du -sk -- "$1" 2>/dev/null | awk 'END { print $1 + 0 }'; }
 human() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k / 1048576; else if (k >= 1024) printf "%.1f MB", k / 1024; else printf "%d KB", k }'; }
-kept() { [ -n "$KEEP" ] && printf '%s' "$KEEP" | grep -qxF -- "$1"; }
-
-# Everything in the current folder that --keep does not name: $1 is list or delete.
+kept() {
+  [ "$KEEP" -eq 1 ] || return 1
+  case "$1" in review*.diff|gate_*.log) return 0 ;; esac
+  printf '%s\n' "$KEEPS" | grep -qxF -- "$1"
+}
+# The entries of the scratch dir that --keep leaves ($1: kept), or the others (due).
 entries() {
-  e_rc=0
-  for e in * .[!.]* ..?*; do
-    exists "./$e" && ! kept "$e" || continue
-    if [ "$1" = list ]; then return 0; fi
-    rm -rf -- "./$e" || e_rc=1
-  done
-  [ "$1" = delete ] && return "$e_rc"
-  return 1
+  (
+    cd -P -- "$SCRATCH" 2>/dev/null || exit 0
+    for e in * .[!.]* ..?*; do
+      exists "./$e" || continue
+      if kept "$e"; then e_is=kept; else e_is=due; fi
+      [ "$1" != "$e_is" ] || printf '%s\n' "$e"
+    done
+  )
 }
 # Is there anything to delete at $1?
 due() {
   exists "$1" || return 1
-  { [ "$1" = "$SCRATCH" ] && [ -n "$KEEP" ]; } || return 0
-  ( cd -P -- "$1" && entries list )
+  [ "$1" != "$SCRATCH" ] || [ -z "$stays" ] || [ -n "$(entries due)" ]
 }
 # The folder is entered first and has to be the one that was checked: a parent that
 # became a link meanwhile leads nowhere. rm -r does not follow links.
 remove() {
-  if [ "$1" = "$SCRATCH" ] && [ -n "$KEEP" ]; then
-    ( cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && entries delete )
+  if [ "$1" = "$SCRATCH" ] && [ -n "$stays" ]; then
+    (
+      cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit 1
+      for e in * .[!.]* ..?*; do ! exists "./$e" || kept "$e" || rm -rf -- "./$e"; done
+    )
   else
     ( cd -P -- "${1%/*}" 2>/dev/null && [ "$(pwd -P)" = "${1%/*}" ] && rm -rf -- "./${1##*/}" )
   fi
 }
 
+stays=$(entries kept)
 n=0; total=0; done_txt=""; left=""; seen="$NL"
 while IFS= read -r p; do
   [ -n "$p" ] || continue
@@ -285,7 +297,7 @@ while IFS= read -r p; do
   size=$(kb "$p")
   if [ "$p" = "$SCRATCH" ]; then
     while IFS= read -r k; do [ -z "$k" ] || size=$((size - $(kb "$p/$k"))); done <<EOF
-$KEEP
+$stays
 EOF
     [ "$size" -ge 0 ] || size=0
   fi
@@ -299,7 +311,7 @@ EOF
 done <<EOF
 $PLAN
 EOF
-keeps=$(printf '%s' "$KEEP" | tr '\n' ' '); keeps=${keeps% }
+keeps=$(printf '%s' "$stays" | tr '\n' ' ')
 
 if [ "$DELETE" -eq 0 ]; then
   if [ "$n" -eq 0 ]; then echo "nothing to delete for $SLUG"; else echo "would delete $n path(s), $(human "$total"); --delete does it${keeps:+; kept: $keeps}"; fi

@@ -63,12 +63,15 @@ grep -qF "[CLEANED: 1 path(s), " "$T/org/todos/$L.md" && grep -qF "$S" "$T/org/t
 lc "$L" --delete
 { [ "$RC" = 0 ] && said "nothing to delete" && [ "$(cleaned "$L")" = 1 ]; } && ok "a second --delete is a no-op and files nothing" || bad "second" "rc=$RC $OUT $ERR"
 
-lane; echo g >"$S/gate 1.log"; echo h >"$S/.hidden"
-lc "$L" --delete --keep "gate 1.log"
-{ [ "$RC" = 0 ] && [ -f "$S/gate 1.log" ] && [ ! -e "$S/log" ] && [ ! -e "$S/.hidden" ] && said "kept in $S: gate 1.log"; } && ok "--keep leaves that entry and names it in the line" || bad "keep" "rc=$RC $OUT $ERR $(ls -A "$S")"
-lc "$L" --delete --keep "gate 1.log"; { [ "$RC" = 0 ] && said "nothing to delete"; } && ok "--keep twice is a no-op" || bad "keep twice" "rc=$RC $OUT $ERR"
-for k in gate.log ../x . "GATE 1.LOG"; do
-  lc "$L" --delete --keep "$k"; { [ "$RC" = 2 ] && [ -f "$S/gate 1.log" ]; } && ok "--keep '$k' names no entry: exit 2, nothing deleted" || bad "keep $k" "rc=$RC $OUT $ERR"
+lane; echo g >"$S/my report"; echo h >"$S/.hidden"; for f in gate_1.log review.diff review2.diff; do echo e >"$S/$f"; done; note "keep: my report
+keep: none"
+lc "$L" --delete --keep
+{ [ "$RC" = 0 ] && [ "$(ls -A "$S" | tr '\n' ,)" = "gate_1.log,my report,review.diff,review2.diff," ] && said "kept in $S: gate_1.log my report review.diff review2.diff"; } && ok "--keep leaves gate logs, review packages and keep: entries, and names them" || bad "keep" "rc=$RC $OUT $ERR $(ls -A "$S")"
+lc "$L" --delete --keep; { [ "$RC" = 0 ] && said "nothing to delete" && [ "$(cleaned "$L")" = 1 ]; } && ok "--keep twice is a no-op" || bad "keep twice" "rc=$RC $OUT $ERR"
+lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$S" ]; } && ok "without --keep the evidence goes too" || bad "keep off" "rc=$RC $OUT $ERR"
+lc "$L" --delete --keep; { [ "$RC" = 0 ] && said "nothing to delete"; } && ok "--keep after that: a no-op, no complaint" || bad "keep gone" "rc=$RC $OUT $ERR"
+for k in report.md ../x . LOG; do
+  lane; note "keep: $k"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "refused: keep: $k" && [ -f "$S/log" ]; } && ok "keep: $k names no entry: exit 2, nothing deleted" || bad "keep $k" "rc=$RC $OUT $ERR"
 done
 
 echo "--- scratch: and created: lines --------------------------------------------"
@@ -90,7 +93,7 @@ bd create brief-lane --body-file "$T/brief"; lc brief-lane --delete
 lane; mkdir -p "$T/outside" "$PT/links-$L"; echo keep >"$T/outside/f"
 ln -s "$T/outside" "$S/out"; ln -s "$T/outside" "$PT/links-$L/out"; ln -s "$T/outside/f" "$PT/links-$L/f"; note "created: $PT/links-$L"
 lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$S" ] && [ ! -e "$PT/links-$L" ] && [ -f "$T/outside/f" ]; } && ok "links in a deleted dir go, their targets stay" || bad "links inside" "rc=$RC $OUT $ERR"
-lane; ln -s "$T/outside" "$S/out"; lc "$L" --delete --keep log; { [ "$RC" = 0 ] && [ ! -L "$S/out" ] && [ -f "$T/outside/f" ]; } && ok "the same with --keep" || bad "links keep" "rc=$RC $OUT $ERR"
+lane; ln -s "$T/outside" "$S/out"; note "keep: log"; lc "$L" --delete --keep; { [ "$RC" = 0 ] && [ ! -L "$S/out" ] && [ -f "$T/outside/f" ]; } && ok "the same with --keep" || bad "links keep" "rc=$RC $OUT $ERR"
 
 echo "--- refused: exit 2, the reason, nothing deleted -----------------------------"
 # refused DESC REASON [VICTIM]: the lane's own scratch file is still there as well.
