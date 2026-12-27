@@ -313,13 +313,90 @@ sweep plist; printf '%s\n' "$OUT" >"$T/list.plist"; sweep plist --delete; printf
 if command -v plutil >/dev/null 2>&1; then plutil -lint "$T/list.plist" "$T/delete.plist" >/dev/null && ok "plist: plutil -lint passes for both" || bad "plutil" "$(plutil -lint "$T/list.plist" "$T/delete.plist")"; else ok "SKIP plutil: not on this system"; fi
 grep -q -- --delete "$T/list.plist" && bad "plist list-only" "$(cat "$T/list.plist")" || ok "plist lists only"
 grep -qF "<string>--delete</string>" "$T/delete.plist" && ok "plist --delete deletes" || bad "plist --delete" "$(cat "$T/delete.plist")"
-{ grep -qF "<string>$SWEEP</string>" "$T/list.plist" && [ "$(grep -cF "<string>$ORG/sweep.log</string>" "$T/list.plist")" = 2 ] && tr -d ' \n' <"$T/list.plist" | grep -qF "<key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer>"; } && ok "plist: this script, 04:30, the log" || bad "plist content" "$(cat "$T/list.plist")"
+{ ! grep -qF "<string>$SWEEP</string>" "$T/list.plist" && [ "$(grep -cF "<string>$ORG/sweep.log</string>" "$T/list.plist")" = 2 ] && tr -d ' \n' <"$T/list.plist" | grep -qF "<key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer>"; } && ok "plist: no script folder, 04:30, the log" || bad "plist content" "$(cat "$T/list.plist")"
 [ -z "$(find "$HOME" -name '*.plist')" ] && ok "plist installs nothing" || bad "plist installs" "$(find "$HOME" -name '*.plist')"
 stub uname 'echo Linux'
 OUT=$(unset LANE_SWEEP_TEST_ROOT LANE_SWEEP_TEST_HOME LANE_SWEEP_TEST_PS LANE_SWEEP_TEST_LSOF; PATH="$T/bin:$PATH" $LS_SH "$SWEEP" --roots 2>&1); RC=$?; ERR=""
 { [ "$RC" = 2 ] && [ "$OUT" = "lane-sweep: it runs on macOS only. Nothing deleted." ]; } && ok "on Linux: one clear line, exit 2" || bad "linux" "rc=$RC $OUT"
 rm "$T/bin/uname"
 mv "$ORG" "$T/noorg"; sweep --delete; { [ "$RC" = 2 ] && [ -d "$A1" ]; } && ok "no ~/.herdr-org: exit 2, nothing deleted" || bad "no org" "rc=$RC $OUT $ERR"; mv "$T/noorg" "$ORG"
+
+echo "--- the job: the installed version (1.12.2) ------------------------------------"
+# The job as launchd starts it: the arguments from the plist and nothing of this shell's
+# environment but the four variables of the suite, with the home HOME and the PATH of launchd.
+jobenv() { j_h=$1; shift; env -i HOME="$j_h" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANE_SWEEP_STDOUT_IS_LOG=1 JOB_SH="$LS_SH" LANE_SWEEP_TEST_ROOT="$T/sys" LANE_SWEEP_TEST_HOME="$j_h" LANE_SWEEP_TEST_PS="$T/ps" LANE_SWEEP_TEST_LSOF="$T/lsof" "$@"; }
+job() {   # PLIST HOME: both streams go to the log, as the plist has it; OUT is what it got
+  : >"$2/.herdr-org/sweep.log"
+  jobenv "$2" perl -e 'local $/; open my $f, "<", shift or die; my ($l) = <$f> =~ m{<key>ProgramArguments</key>\s*<array>(.*?)</array>}s or die "no arguments";
+    my @a = $l =~ m{<string>(.*?)</string>}sg; for (@a) { s/&lt;/</g; s/&gt;/>/g; s/&amp;/&/g }
+    $a[0] eq "/bin/sh" or die "not /bin/sh: $a[0]"; $a[0] = $ENV{JOB_SH}; exec @a; die' "$1" >>"$2/.herdr-org/sweep.log" 2>&1
+  RC=$?; OUT=$(cat "$2/.herdr-org/sweep.log"); ERR=""
+}
+plists() {   # HOME: the two plists of a job of that home
+  LANE_SWEEP_TEST_HOME="$1" $LS_SH "$SWEEP" plist >"$T/job.list"
+  LANE_SWEEP_TEST_HOME="$1" $LS_SH "$SWEEP" plist --delete >"$T/job.delete"
+}
+entry() { printf '{"scope":"%s","installPath":"%s","version":"%s","installedAt":"2026-12-11T22:07:21.049Z"}' "$1" "$2" "$3"; }   # SCOPE FOLDER VERSION
+plug() { p_m=$1; shift; p_l=$(IFS=,; echo "$*"); printf '"herdr-agent-org@%s":[%s]' "$p_m" "$p_l"; }   # MARKETPLACE ENTRY...
+installed() {   # HOME MEMBER...: what Claude Code says is installed
+  i_h=$1; shift; mkdir -p "$i_h/.claude/plugins"; i_l=$(IFS=,; echo "$*")
+  printf '{\n  "version": 2,\n  "plugins": {%s}\n}\n' "$i_l" >"$i_h/.claude/plugins/installed_plugins.json"
+}
+version() { mkdir -p "$1/scripts"; printf '#!/bin/sh\necho "stub %s got $# $*"\n' "$2" >"$1/scripts/lane-sweep"; }   # FOLDER NAME
+
+JH="$T/jo b's & home"; mkdir -p "$JH/.herdr-org"
+V1="$JH/cache/o'ne 1 & co"; V2="$JH/cache/2"; version "$V1" one; version "$V2" two
+plists "$JH"
+if command -v plutil >/dev/null 2>&1; then plutil -lint "$T/job.list" "$T/job.delete" >/dev/null && ok "job: plutil -lint, with a space, & and ' in the home" || bad "job plutil" "$(cat "$T/job.list")"; else ok "SKIP plutil: not on this system"; fi
+grep -qF -- "$PLUGIN" "$T/job.list" "$T/job.delete" && bad "job: no folder of this plugin" "$(cat "$T/job.list")" || ok "job: the plist names no folder of the plugin"
+
+installed "$JH" "$(plug m "$(entry user "$V1" 1.0.0)")"; job "$T/job.list" "$JH"
+{ [ "$RC" = 0 ] && said "stub one got 0 " && said "lane-sweep job: herdr-agent-org 1.0.0 runs $V1/scripts/lane-sweep" && [ "$(wc -l <"$JH/.herdr-org/sweep.log" | tr -d ' ')" = 2 ]; } && ok "job: the installed version runs without --delete, the log says which" || bad "job installed" "rc=$RC $OUT"
+installed "$JH" "$(plug m "$(entry user "$V2" 2.0.0)")"; job "$T/job.list" "$JH"
+{ [ "$RC" = 0 ] && said "stub two got 0 " && said "herdr-agent-org 2.0.0 runs $V2/scripts/lane-sweep"; } && ok "job: after an update the same plist runs the new version" || bad "job update" "rc=$RC $OUT"
+job "$T/job.delete" "$JH"
+{ [ "$RC" = 0 ] && said "stub two got 1 --delete"; } && ok "job: --delete comes from the plist that has it" || bad "job delete" "rc=$RC $OUT"
+installed "$JH" "$(plug m "$(entry project "$V1" 1.0.0)" "$(entry user "$V2" 2.0.0)" "$(entry local "$V1" 1.0.0)")" '"other@m":[]'; job "$T/job.list" "$JH"
+{ [ "$RC" = 0 ] && said "stub two got 0 "; } && ok "job: of the entries of the plugin the one with scope user wins" || bad "job scope" "rc=$RC $OUT"
+installed "$JH" "$(plug m "$(entry project "$V1" 1.0.0)" "$(entry local "$V1" 1.0.0)")" "$(plug n "$(entry user "$V1" 1.0.0)")"; job "$T/job.list" "$JH"
+{ [ "$RC" = 0 ] && said "stub one got 0 "; } && ok "job: several entries with one folder are no doubt" || bad "job same folder" "rc=$RC $OUT"
+
+# refuses DESC REASON: one line in the log with the reason, exit 2, nothing runs, and the
+# next night the same, with no new file anywhere.
+home() { find "$JH" ! -name sweep.log -exec ls -ldn {} + | sort; }
+refuses() {
+  h_1=$(home); job "$T/job.delete" "$JH"; r_1=$RC; job "$T/job.delete" "$JH"
+  if [ "$r_1" = 2 ] && [ "$RC" = 2 ] && [ "$(wc -l <"$JH/.herdr-org/sweep.log" | tr -d ' ')" = 1 ] && said " lane-sweep job: " && said "$2" && said "Nothing deleted." && [ "$h_1" = "$(home)" ]; then ok "job refuses: $1"; else bad "job refuses: $1" "rc=$r_1,$RC out=$OUT"; fi
+}
+J="$JH/.claude/plugins/installed_plugins.json"
+rm "$J"; refuses "no installed_plugins.json" "there is no $J."
+mkdir "$J"; refuses "a folder in its place" "$J cannot be read."; rmdir "$J"
+if [ "$ME" = 0 ]; then ok "SKIP unreadable installed_plugins.json: root reads everything"; else
+  installed "$JH" "$(plug m "$(entry user "$V1" 1.0.0)")"; chmod 000 "$J"; refuses "a file that cannot be read" "$J cannot be read."; chmod 644 "$J"
+fi
+for body in 'not json' '' '[]' '{"version":1,"plugins":{}}' '{"version":2,"plugins":[]}' '{"plugins":{}}'; do
+  printf '%s\n' "$body" >"$J"; refuses "another format: '$body'" "$J is not the format this job knows (version 2)."
+done
+installed "$JH" '"herdr-agent-org@m":{}'; refuses "entries that are no list" "has an entry of herdr-agent-org@m that this job does not know"
+installed "$JH" '"herdr-agent-org@m":["x"]'; refuses "an entry that is no object" "has an entry of herdr-agent-org@m that this job does not know"
+installed "$JH" '"herdr-agent-org-claude@m":[]' '"other@m":[]'; refuses "no such plugin" "names no installed herdr-agent-org."
+installed "$JH" '"herdr-agent-org@m":[{"scope":"user","version":"1.0.0"}]'; refuses "an entry without a folder" "has an entry of herdr-agent-org@m without an installPath."
+installed "$JH" "$(plug m "$(entry user relative/path 1.0.0)")"; refuses "a folder that is not absolute" "without an installPath."
+installed "$JH" "$(plug m "$(entry user "$V1" 1.0.0)")" "$(plug n "$(entry user "$V2" 2.0.0)")"; refuses "two marketplaces, two folders" "names 2 different folders for herdr-agent-org: $V2, $V1."
+installed "$JH" "$(plug m "$(entry project "$V1" 1.0.0)" "$(entry project "$V2" 2.0.0)")"; refuses "two project entries, two folders" "names 2 different folders for herdr-agent-org"
+installed "$JH" "$(plug m "$(entry user "$JH/cache/gone" 3.0.0)")"; refuses "a folder without the script" "there is no script $JH/cache/gone/scripts/lane-sweep that can be read."
+
+# The real script, installed: what a list job and a delete job do to the test roots. The
+# wrapper stops before it when a root is not the temp one.
+fresh
+RV="$T/plug in's & real"; mkdir -p "$RV/scripts"; cp "$SWEEP" "$PLUGIN/scripts/scratch-lib.sh" "$RV/scripts/"
+mv "$RV/scripts/lane-sweep" "$RV/scripts/lane-sweep.real"
+printf '#!/bin/sh\n[ "$(/bin/sh "0.real" --roots | head -1)" = "tmp=%s" ] || exit 99\nexec /bin/sh "0.real" "$@"\n' "$PT" >"$RV/scripts/lane-sweep"
+plists "$HOME"; installed "$HOME" "$(plug m "$(entry user "$RV" 9.9.9)")"
+: >"$ORG/sweep.log"; before=$(tree | grep -v sweep.log); job "$T/job.list" "$HOME"; after=$(tree | grep -v sweep.log)
+{ [ "$RC" = 0 ] && said "herdr-agent-org 9.9.9 runs $RV/scripts/lane-sweep" && said "would delete 2 path(s)" && [ "$before" = "$after" ]; } && ok "job: the list job of the real script changes nothing" || bad "job real list" "rc=$RC $OUT"
+job "$T/job.delete" "$HOME"
+{ [ "$RC" = 0 ] && gone "$A1" && gone "$B1" && said " run: deleted 2 path(s), "; } && ok "job: the delete job of the real script deletes" || bad "job real delete" "rc=$RC $OUT"
 
 echo "lane-sweep ($LS_SH): $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
