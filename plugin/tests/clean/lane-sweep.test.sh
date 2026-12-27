@@ -51,6 +51,7 @@ old() { find "$@" -exec touch -h -t 202001010000 {} +; }
 todo() { printf -- '---\nid: %s\ntitle: t\nstatus: %s\n---\n\n%s\n' "$2" "$3" "${4:-}" >"$ORG/$1/todos/$2.md"; }   # BOARD SLUG STATUS [TEXT]
 proc() { printf 'c %s %s Sun Dec 27 10:19:00 2026 %s\na %s 1 %s %s\n' "$1" "$ME" "$2" "$1" "$ME" "$2 ${3:-}" >>"$T/ps"; }   # PID COMMAND [ARGUMENTS]
 works() { printf 'p%s\nR1\nfcwd\nn%s\n' "$1" "$2" >>"$T/lsof"; }   # PID DIR
+opens() { printf 'p%s\nR1\nfcwd\nn/\nf1\nn%s\nf2\nn/dev/null\nf3\nn*:80\n' "$1" "$2" >>"$T/lsof"; }   # PID FILE
 U=00000000-0000-4000-8000-0000000000
 session() { printf '{"pid":%s,"sessionId":"%s","cwd":"/x","procStart":"%s","bridgeSessionId":"session_1"}\n' "$1" "$2" "${3:-Sun Dec 27 10:19:00 2026}" >"$CL/sessions/$1.json"; }   # PID ID [START]
 script() { printf '{"text":"Scratchpad: /private/tmp/claude-%s/s/%s/scratchpad"}\n' "$ME" "$2" >"$CL/projects/p/$1.jsonl"; }   # ID NUMBER
@@ -249,16 +250,28 @@ fresh; git init -q "$PT/done-lane-empty"; old "$PT"; goes "a git tree without a 
 echo "--- guard 7: running processes -------------------------------------------------------"
 fresh; a 108; proc 98 sh "$SC/108/scratchpad/poll.sh"; old "$PT"; kept "class A: a job runs out of it" "$SC/108" "a running process has it in its arguments"
 fresh; b job; proc 98 python3 "serve.py /tmp/done-lane-job"; old "$PT"; kept "class B: a job has it in its arguments" "$B2" "a running process has it in its arguments"
-fresh; a 108; works 98 "$SC/108/scratchpad"; old "$PT"; kept "class A: a job works in it" "$SC/108" "a running process works in it"
-fresh; b job; works 98 "$B2"; old "$PT"; kept "class B: a job works in it" "$B2" "a running process works in it"
+fresh; a 108; works 98 "$SC/108/scratchpad"; old "$PT"; kept "class A: a job works in it" "$SC/108" "a running process has it open or works in it"
+fresh; b job; works 98 "$B2"; old "$PT"; kept "class B: a job works in it" "$B2" "a running process has it open or works in it"
+fresh; a 108; opens 98 "$SC/108/scratchpad/f"; old "$PT"; kept "class A: a job has only a file in it open" "$SC/108" "a running process has it open or works in it"
+fresh; b job; opens 98 "$B2/f"; old "$PT"; kept "class B: the same" "$B2" "a running process has it open or works in it"
+fresh; b job; rm -rf "$B2"; echo x >"$B2"; opens 98 "$B2"; old "$PT"; kept "class B: the open file itself" "$B2" "a running process has it open or works in it"
+# The variables of this suite go past the lsof call, so here it is itself, with a process
+# that works in / and has one file open.
+if [ "$(uname -s)" = Darwin ]; then
+  sed -n '/^open_files()/,/^}/p' "$SWEEP" >"$T/fn"
+  ( cd / && exec sleep 60 >"$T/target/held" ) & J=$!
+  while [ ! -e "$T/target/held" ]; do sleep 0.1; done
+  OUT=$(LSOF_F=""; . "$T/fn"; open_files); RC=$?; ERR=""; kill "$J"; wait "$J" 2>/dev/null
+  if [ "$RC" = 0 ] && printf '%s\n' "$OUT" | grep -qxF "n$T/target/held"; then ok "lsof names an open file"; else bad "lsof" "rc=$RC, $(printf '%s\n' "$OUT" | wc -l) lines"; fi
+else ok "SKIP the real lsof call: macOS only"; fi
 fresh; b job; proc 98 sh "$B2-more/x"; works 98 "$B2-more"; echo "a 97 1 $((ME + 1)) sh $B2" >>"$T/ps"; old "$PT"; goes "a longer name, or a job of another user, does not keep it" "$B2"
 fresh; b job; old "$PT"
 OUT=$(sh -c 'printf "a %s 1 %s sh %s\na 96 %s %s find %s\n" $$ "$1" "$2" $$ "$1" "$2" >>"$3/ps"; printf "p%s\nR1\nfcwd\nn%s\np96\nR%s\nfcwd\nn%s\n" $$ "$2" $$ "$2" >>"$3/lsof"; exec "$4" "$5" --delete' x "$ME" "$B2" "$T" "$LS_SH" "$SWEEP" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err")
 { [ "$RC" = 0 ] && gone "$B2"; } && ok "lane-sweep and what it started do not count" || bad "own processes" "rc=$RC $OUT $ERR"
 fresh; mv "$T/ps" "$T/ps2"; nothing "no process list: nothing goes" "nothing may go: the process list cannot be read"
 fresh; : >"$T/ps"; nothing "an empty process list" "nothing may go: the process list has no process of this user"
-fresh; mv "$T/lsof" "$T/lsof2"; nothing "no list of work dirs" "nothing may go: the work dirs of the running processes cannot be read"
-fresh; : >"$T/lsof"; nothing "an empty one" "nothing may go: the list of work dirs is empty"
+fresh; mv "$T/lsof" "$T/lsof2"; nothing "no list of open files" "nothing may go: what the running processes have open cannot be read"
+fresh; : >"$T/lsof"; nothing "an empty one" "nothing may go: the list of open files is empty"
 
 echo "--- guard 6: all of it again before each delete -------------------------------------"
 # late DESC REASON CMD: CMD runs while the sizes are measured, after the first check of B2
@@ -273,7 +286,7 @@ fresh; b late; old "$PT"; late "a todo names it" "$B2" "named by two/todos/open-
 fresh; b late; old "$PT"; late "the todo is open again" "$B2" "no complete todo has its name" "sed 's/^status: .*/status: in_progress/' '$ORG/one/todos/done-lane.md' >'$T/re'; cp '$T/re' '$ORG/one/todos/done-lane.md'"
 fresh; late "a running session names it" "$A1" "session names it" "echo '/tmp/claude-$ME/s/900/' >>'$CL/projects/p/${U}71.jsonl'"
 fresh; late "a claude starts that has no file yet" "$A1" "the running claude 98" "echo 'c 98 $ME Sun Dec 27 12:00:00 2026 claude' >>'$T/ps'"
-fresh; b late; old "$PT"; late "a job starts in it" "$B2" "a running process works in it" "printf 'p98\nR1\nfcwd\nn$B2\n' >>'$T/lsof'"
+fresh; b late; old "$PT"; late "a job starts in it" "$B2" "a running process has it open or works in it" "printf 'p98\nR1\nfcwd\nn$B2\n' >>'$T/lsof'"
 fresh; late "a session is parked" "$A1" "session names it" "printf 'l\tl\t$P\t/x\tp\tt\tparked\tx\n' >'$ORG/one/sessions.tsv'; echo '/tmp/claude-$ME/s/900/' >'$CL/projects/p/$P.jsonl'"
 rm "$T/bin/du"
 # The last look at the files, after the step that gives write permission, takes long: what
@@ -284,7 +297,10 @@ last() {
   if [ "$RC" = 1 ] && [ -e "$T/opened" ] && ! gone "$2" && printf '%s\n' "$OUT" | grep -F "NOT deleted: $2: " | grep -qF -- "$3"; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi
 }
 fresh; last "a session names it during the last look at its files" "$A1" "session names it" "echo '/tmp/claude-$ME/s/900/' >>'$CL/projects/p/${U}71.jsonl'"
-fresh; last "a job starts in it during that look" "$A1" "a running process works in it" "printf 'p98\nR1\nfcwd\nn$A1\n' >>'$T/lsof'"
+fresh; last "a job starts in it during that look" "$A1" "a running process has it open or works in it" "printf 'p98\nR1\nfcwd\nn$A1\n' >>'$T/lsof'"
+stub grep 'case "${HOOK_NEW:+$1}" in -raohE) [ ! -e "$HOOK_F" ] || echo n >"$HOOK_NEW" ;; esac; exec '"$(command -v grep)"' "$@"'
+fresh; export HOOK_NEW="$A1/scratchpad/new"; last "a file is written in it while the sessions are read" "$A1" "newer than 2 days" :; unset HOOK_NEW
+rm "$T/bin/grep"
 rm "$T/bin/find"
 
 echo "--- usage, the LaunchAgent, another system ---------------------------------------------"

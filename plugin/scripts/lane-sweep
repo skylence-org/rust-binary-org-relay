@@ -34,10 +34,11 @@
 #      only the reflog has count too) or with a worktree elsewhere
 #   6. class A: there is no file in it. A resumed session has a new, empty dir, and its
 #      transcript does not name that before the next prompt
-#   7. a running process of this user has it, or something in it, in its arguments or as
-#      its work dir. lane-sweep and what it starts do not count. When the processes or
-#      their work dirs cannot be read, nothing goes in that run
-# Right before each delete all of this is looked up again, sessions and processes last.
+#   7. a running process of this user has it, or something in it, in its arguments, has it
+#      open or works in it. lane-sweep and what it starts do not count. When the processes
+#      or what they have open cannot be read, nothing goes in that run
+# Right before each delete all of this is looked up again: sessions and processes last, and
+# after them once more the dates and owners of the files.
 #
 # What it does not see:
 #   - a file that is new here but has an old date (cp -p, tar)
@@ -46,6 +47,10 @@
 #   - a class B path that only the transcript of a running session names: it goes, because
 #     conductors name every path of their lanes for days
 #   - a path in the database that is cut in two by the end of a database page
+#   - a relative path in the arguments of a process that works above it (cd /private/tmp;
+#     python3 some-lane/run.py), unless the process has something in it open
+#   - a process that only works in a class B path, or has it open, when the name of that path
+#     has a backslash in it: lsof writes two
 #
 # Exit: 0 done or nothing to do, 1 something could not be deleted or logged, 2 usage, or
 # it cannot run here.
@@ -65,7 +70,7 @@ usage() {
 }
 
 # These four are for the test suite only, and only together: a dir that stands in for /, a
-# home, and files with the process list and with the work dirs of the processes.
+# home, and files with the process list and with what the processes have open.
 case "${LANE_SWEEP_TEST_ROOT:+x}${LANE_SWEEP_TEST_HOME:+x}${LANE_SWEEP_TEST_PS:+x}${LANE_SWEEP_TEST_LSOF:+x}" in
   "") [ "$(uname -s)" = Darwin ] || die2 "it runs on macOS only. Nothing deleted."
     SYS=""; H=${HOME:-}; PS_F=""; LSOF_F="" ;;
@@ -187,25 +192,27 @@ processes() {
   p_c=$(TZ=UTC ps -axo pid=,uid=,lstart=,comm=) && p_a=$(LC_ALL=en_US.UTF-8 ps -axwwo pid=,ppid=,uid=,args=) || return 1
   printf '%s\n' "$p_c" | sed 's/^/c /'; printf '%s\n' "$p_a" | sed 's/^/a /'
 }
-work_dirs() {   # for each process of this user a line "p<pid>", "R<parent>" and "n<dir>"
+# For each process of this user a line "p<pid>", "R<parent>", and an "n<path>" for its work
+# dir and for each open file. -nP: no lookup of host and port names, that is slow.
+open_files() {
   if [ -n "$LSOF_F" ]; then cat -- "$LSOF_F"; return; fi
-  PATH="$PATH:/usr/sbin" LC_ALL=en_US.UTF-8 lsof -a -d cwd -u "$ME" -FpRn 2>/dev/null
+  PATH="$PATH:/usr/sbin" LC_ALL=en_US.UTF-8 lsof -nP -u "$ME" -FpRn 2>/dev/null
 }
-# ARGS and DIRS: the arguments and the work dirs of the running processes of this user,
-# without this one and what it started. BLIND: why they are not known.
+# ARGS and FILES: the arguments of the running processes of this user, and their work dirs
+# and open files, without this one and what it started. BLIND: why they are not known.
 not_mine='
   function mine(p,  k) { for (k = 0; k < 99; k++) { if (p == self) return 1; if (!(p in up)) return 0; p = up[p] } return 0 }
   END { for (p in txt) if (!mine(p)) print txt[p]; exit !n }'
 running() {
-  BLIND=""; ARGS=""; DIRS=""
+  BLIND=""; ARGS=""; FILES=""
   r_l=$(processes) || { BLIND="the process list cannot be read"; return; }
   ARGS=$(printf '%s\n' "$r_l" | awk -v self="$$" -v me="$ME" '
     $1 == "a" { up[$2] = $3; if ($4 == me) { n++; txt[$2] = $0 } }'"$not_mine") || { BLIND="the process list has no process of this user"; return; }
-  r_l=$(work_dirs) || { BLIND="the work dirs of the running processes cannot be read"; return; }
-  DIRS=$(printf '%s\n' "$r_l" | awk -v self="$$" '
+  r_l=$(open_files) || { BLIND="what the running processes have open cannot be read"; return; }
+  FILES=$(printf '%s\n' "$r_l" | awk -v self="$$" '
     /^p/ { pid = substr($0, 2) }
     /^R/ { up[pid] = substr($0, 2) }
-    /^n/ { n++; txt[pid] = substr($0, 2) }'"$not_mine") || { BLIND="the list of work dirs is empty"; return; }
+    /^n\// { n++; txt[pid] = txt[pid] substr($0, 2) "\n" }'"$not_mine") || { BLIND="the list of open files is empty"; return; }
 }
 
 # --- what the sessions say -----------------------------------------------------------
@@ -394,12 +401,12 @@ in_use() {
     case "$NUMBERS" in *"$NL${2##*/}$NL"*) WHY="a running or parked session names it"; return ;; esac
   fi
   [ -z "$(printf '%s\n' "$ARGS" | named_in "/tmp/$c_rel" "" "-none-" -)" ] || { WHY="a running process has it in its arguments"; return; }
-  [ -z "$(printf '%s\n' "$DIRS" | named_in "/tmp/$c_rel" "" "-none-" -)" ] || WHY="a running process works in it"
+  [ -z "$(printf '%s\n' "$FILES" | named_in "/tmp/$c_rel" "" "-none-" -)" ] || WHY="a running process has it open or works in it"
 }
 recheck() {
   boards; check "$KIND" "$1"; [ -z "$WHY" ] || return
   [ "$KIND" != A ] || sessions
-  running; in_use "$KIND" "$1"
+  running; in_use "$KIND" "$1"; [ -n "$WHY" ] || inside "$1"
 }
 
 # --- the run -------------------------------------------------------------------------
