@@ -31,9 +31,10 @@
 # on disk; one that is not the caller's own; /private/tmp, claude-<uid> and
 # claude-<uid>/s themselves; anything of a Claude session on a created: line; the
 # files all lanes share (skylence-build*, cc-socks*, claude-herdr-org-*); a mounted
-# volume; with --keep, a keep: line that names no entry; and a path that another todo of the board names, or names a parent or a
-# part of (its [CLEANED: ...] lines do not count: those paths are gone). When a line on
-# the todo is wrong, correct it in the todo file.
+# volume; a path the board lies in; with --keep, a keep: line that names no entry; and a
+# path that another todo of the board names, or names a parent or a part of (its
+# [CLEANED: ...] lines do not count: those paths are gone). When a line on the todo is
+# wrong, correct it in the todo file.
 #
 # A path that is gone is no error, so a second --delete does nothing. A link inside a
 # deleted dir goes, its target stays.
@@ -179,6 +180,7 @@ tmp_path() {
       claude-herdr-org-*|cc-socks*|skylence-build*) refuse "$2" "all lanes share it"; return ;;
       claude-[0-9]*) refuse "$2" "it belongs to Claude sessions; only a scratch: line names one"; return ;;
     esac
+    case "$ROOT/" in "$p"/*) refuse "$2" "the board lies in it"; return ;; esac
   fi
   not_shared "$2" "/tmp/$in" || return
   up=$in

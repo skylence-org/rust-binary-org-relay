@@ -231,6 +231,9 @@
 # pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
 # todo, state park-failed. The status is read once more right before the close: an
 # agent that went to work meanwhile keeps its pane (exit 1, [PARK-FAILED], live).
+# Then `lane-clean <todo> --delete --keep` runs (1.11.6): what the verdict needs stays, and
+# so do the build dirs. Not while another agent is on the todo: it may use the same files. A cleanup that did not run, or was
+# refused, is one [CLEAN-SKIPPED: ...] line on the todo; the lane is parked all the same.
 #
 # RESUME (1.10.22, marketplace#20): --resume SLUG brings the agent of that todo back
 # with its context: `claude --resume <uuid>` in the lane tree, in a split of the
@@ -250,7 +253,7 @@
 # has a name for it; that id has to be in the comments or its transcript has to
 # start with this todo's pointer, and sessions.tsv must not have it on another todo.
 # It files [RESUMED: <pane>] and sets state live. Default prompt: read the
-# comments since you were parked and your relay_inbox, and go on. No --fork-session, so the id stays
+# comments since you were parked and your relay_inbox, the scratch may be gone, and go on. No --fork-session, so the id stays
 # valid for the next park; a resume whose start fails puts the old state back.
 # Refused (exit 2, nothing split): the name or the session is live, or a pane of the
 # workspace labelled '<anyone>: SLUG' holds an agent; the message says to park or
@@ -526,6 +529,15 @@ name_pane() {
     if (.result.agents | type) != "array" then "unknown"
     else ([.result.agents[] | select(.name == $n or (.agent_session.value // "" | ascii_downcase) == ($n | ascii_downcase))] | .[0] | if . == null then "none" else .pane_id end) end' 2>/dev/null || echo unknown
 }
+# The agent on todo TODO by the pane labels, under any name or none: "PANE (LABEL)",
+# "none", or nothing when herdr's lists cannot be read.
+todo_agent() {
+  { $HERDR pane list --workspace "$HERDR_WORKSPACE_ID" && $HERDR agent list; } 2>/dev/null | jq -rs --arg t ": $TODO" '
+    if (.[0].result.panes | type) != "array" or (.[1].result.agents | type) != "array" then error("no lists") else
+      [.[1].result.agents[].pane_id] as $live
+      | [.[0].result.panes[] | select((.label // "") | endswith($t)) | select(.pane_id | IN($live[]))]
+      | .[0] | if . == null then "none" else "\(.pane_id) (\(.label))" end end' 2>/dev/null
+}
 # The id of the next start ($1, else a new one), in START_ARGS. A session the
 # agent args pick stays.
 next_session() {
@@ -728,13 +740,8 @@ if [ -n "$RESUME" ]; then
       *) refuse_live "$who is live in pane $at" ;;
     esac
   done
-  # Anybody else on this todo, by the pane labels: under another name, or an agent
-  # herdr has not named (yet).
-  at=$( { $HERDR pane list --workspace "$HERDR_WORKSPACE_ID" && $HERDR agent list; } 2>/dev/null | jq -rs --arg t ": $TODO" '
-    if (.[0].result.panes | type) != "array" or (.[1].result.agents | type) != "array" then error("no lists") else
-      [.[1].result.agents[].pane_id] as $live
-      | [.[0].result.panes[] | select((.label // "") | endswith($t)) | select(.pane_id | IN($live[]))]
-      | .[0] | if . == null then "none" else "\(.pane_id) (\(.label))" end end' 2>/dev/null) || at=""
+  # Anybody else on this todo: under another name, or an agent herdr has not named (yet).
+  at=$(todo_agent) || at=""
   case "$at" in
     none) ;;
     "") refuse_resume "herdr's pane list could not be read, so nothing says that nobody else is on this todo" ;;
@@ -910,6 +917,18 @@ if [ -n "$PARK" ]; then
     sleep 1; pk_i=$((pk_i + 1))
   done
   jq -nc --arg a "$NAME" --arg t "$TODO" --arg s "$SESSION" --arg c "$CWD" --arg p "$OLD_PANE" '{parked: true, agent: $a, todo: $t, session: $s, cwd: $c, pane_id: $p}'
+  # Parked, and said so. The cleanup (header) changes neither the exit code nor stdout.
+  at=$(todo_agent) || at=""
+  why=""
+  case "$at" in
+    none)
+      cl_rc=0; why=$("$HERE/lane-clean" "$TODO" --delete --keep 2>&1 >/dev/null </dev/null) || cl_rc=$?
+      # With 1 lane-clean has filed its own line, with what is left.
+      case "$cl_rc" in 0|1) why="" ;; *) why="lane-clean $TODO --delete --keep: exit $cl_rc: $why" ;; esac ;;
+    "") why="herdr's lists could not be read, so nothing says that no other agent is on this todo" ;;
+    *) why="an agent is on this todo in pane $at" ;;
+  esac
+  [ -z "$why" ] || "$BOARD" comment "$TODO" "[CLEAN-SKIPPED: the scratch of $NAME is still there] $(printf '%s' "$why" | tr '\n' ' ')" >/dev/null 2>&1 || true
   exit 0
 fi
 # One folder for the start, the trust check and the records: a symlink that is switched
@@ -1143,7 +1162,7 @@ BOARD_USE="(minus get, that is your board command in every shell, skyline-routed
 LEAD=""
 if [ -z "$PROMPT" ] && [ -n "$RESUME" ]; then
   LEAD="You were parked and are back on todo ${TODO}."
-  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. ${RELAY_TXT}"
+  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. Your scratch files may be gone. ${RELAY_TXT}"
 elif [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
   case "$BOUNCE_N" in
     "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;

@@ -247,6 +247,10 @@ chmod +x "$WBIN/board"
 export HERDR_BIN_PATH="$STUBBIN/herdr" HERDR_STUB_LOG="$TMP/herdr.log" HERDR_ENV=1 HERDR_PANE_ID="dwtest-$$:p1"
 trap 'rm -rf "$TMP" "/tmp/claude-herdr-org-pane-dwtest-${$}_p1"' EXIT
 export HERDR_ORG_ROOT="$TMP/org"
+# --park runs lane-clean: its /private/tmp is a temp dir here, never the real one.
+LANE_CLEAN_TEST_ROOT=$(cd "$TMP" && pwd -P)/sys; export LANE_CLEAN_TEST_ROOT
+PT="$LANE_CLEAN_TEST_ROOT/private/tmp"; mkdir -p "$PT"
+[ "$(sh "$PLUGIN/scripts/lane-clean" --roots | sed -n 1p)" = "tmp=$PT" ] || { echo "FAIL lane-clean does not see the temp root; nothing was run"; exit 1; }
 export PATH="$PLUGIN/scripts:$PATH"
 sh "$PLUGIN/scripts/board" init "$HERDR_ORG_ROOT" >/dev/null 2>&1
 printf 'Implement the thing. Use good judgment about the schema.\n' >"$TMP/brief.md"
@@ -1335,7 +1339,7 @@ bd set-status lane-w in_progress
 # The good case. lane-w has a line in sessions.tsv from --park only, so no args:
 # the last model and effort come from the transcript.
 dw --resume lane-w; S=$(start1)
-if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and your relay_inbox(agent="lane-w"), and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
+if [ $RC -eq 0 ] && printf '%s' "$S" | grep -q "^agent start lane-w .* --permission-mode bypassPermissions --model claude-haiku-5-5 --effort low --resume $UW " && ! printf '%s' "$S" | grep -qE -- '--(session-id|fork-session)' && printf '%s' "$S" | grep -q 'Your scratch files may be gone' && printf '%s' "$S" | grep -q 'Read the comments on it since you were parked, .* get lane-w, and your relay_inbox(agent="lane-w"), and go on'; then ok "R3 the parked session is resumed under its name, last model and effort from the transcript, default prompt"; else bad "R3 resume" "rc=$RC err=$ERR start=$S"; fi
 if grep '^pane split' "$HERDR_STUB_LOG" | grep -q -- "--cwd $RLANE --env HERDR_ORG_ROOT=$HERDR_ORG_ROOT --env PATH=.* --env CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1" && grep -q '^pane rename w1:p9 lane-w: lane-w$' "$HERDR_STUB_LOG" && wtodo | grep -q '^\[RESUMED: w1:p9\]' && [ "$(tsv $UW 7) $(tsv $UW 5)" = "live w1:p9" ] && [ "$(meta lane-w)" = "$m0" ] && printf '%s' "$OUT" | jq -e --arg u "$UW" '.session == $u and .pane_id == "w1:p9"' >/dev/null; then ok "R3 same tree, env and label, [RESUMED: w1:p9] filed, state live in the new pane"; else bad "R3 bookkeeping" "out=$OUT row=$(awk -v u=$UW '$3 == u' "$SESS") log=$(cat "$HERDR_STUB_LOG")"; fi
 dw --resume lane-w --prompt "the review is in"
 [ $RC -eq 0 ] && start1 | grep -q -- "--resume $UW the review is in$" && ok "R3 --prompt replaces the default prompt" || bad "R3 prompt" "rc=$RC err=$ERR start=$(start1)"
@@ -1384,6 +1388,22 @@ lane() {
   PL=$(lst panes "$(pn w1:p5 "$T: $T")"); AL=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$I")")
   export HERDR_STUB_PANES=$PL
 }
+# CL: the cleanup after a park (1.11.6). cl GREP: how many lines of the todo match.
+cl() { sh "$PLUGIN/scripts/board" get "$T" | grep -c "$1"; }
+scr() { SCR=$(sh "$PLUGIN/scripts/lane-clean" path "$T"); echo x >"$SCR/log"; echo x >"$SCR/review.diff"; }
+lane lane-k1; scr; mkdir -p "$PT/probe-k1" "$RLANE/target"; bd comment $T "created: $PT/probe-k1"
+HERDR_STUB_AGENTS=$AL dw --park $T
+if [ $RC -eq 0 ] && [ "$(printf '%s\n' "$OUT" | jq -r .parked)" = true ] && [ ! -e "$SCR/log" ] && [ ! -e "$PT/probe-k1" ] && [ -f "$SCR/review.diff" ] && [ -d "$RLANE/target" ] && [ "$(cl '^\[CLEANED: 2 path')" = 1 ] && [ "$(cl CLEAN-SKIPPED)" = 0 ]; then ok "CL1 a parked lane is cleaned: scratch and created: go, the review package and the build dirs stay, stdout is the JSON alone"; else bad "CL1 clean" "rc=$RC out=$OUT err=$ERR scr=$(ls "$SCR") todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"; fi
+rmdir "$RLANE/target"
+lane lane-k2; scr; mkdir -p "$TMP/not-yours"; bd comment $T "created: $TMP/not-yours"
+HERDR_STUB_AGENTS=$AL dw --park $T
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && [ -f "$SCR/log" ] && [ -d "$TMP/not-yours" ] && [ "$(cl '^\[CLEAN-SKIPPED: .*refused: ')" = 1 ] && ok "CL2 a refused cleanup: parked all the same, nothing deleted, one line on the todo" || bad "CL2 refused" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
+lane lane-k3; scr
+HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")" "$(pn w1:p6 "rev-$T: $T")") HERDR_STUB_AGENTS=$(lst agents "$(ag "\"$T\"" w1:p5 idle "$I")" "$(ag "\"rev-$T\"" w1:p6 working "$UX")") dw --park $T
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && [ -f "$SCR/log" ] && [ "$(cl '^\[CLEAN-SKIPPED: .*an agent is on this todo in pane w1:p6')" = 1 ] && ok "CL3 another agent on the todo: no cleanup, one line says so" || bad "CL3 other agent" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
+lane lane-k4; scr; rm -f "$SCR/review.diff"; mkdir "$SCR/ro"; echo x >"$SCR/ro/f"; chmod 555 "$SCR/ro"
+HERDR_STUB_AGENTS=$AL dw --park $T; chmod 755 "$SCR/ro" 2>/dev/null
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && { [ ! -e "$SCR/ro" ] || [ "$(cl '^\[CLEANED: 0 path.*NOT deleted') $(cl CLEAN-SKIPPED)" = "1 0" ]; } && ok "CL4 a cleanup that fails: parked, one line on the todo" || bad "CL4 failed" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
 # Q1: a worker and a reviewer on ONE todo, both orders.
 for T in two-a two-b; do
   bd create "$T" --title t --body-file "$TMP/brief.md"

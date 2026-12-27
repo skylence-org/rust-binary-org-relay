@@ -167,6 +167,12 @@ other "a neighbour is another path" "created: $PT/shared/ab and $PT/shared/a.log
 lane; bd create other-s --title o; bd comment other-s "log in $S/gate_1.log"; refused "another todo names the scratch dir" "another todo names it: other-s.md"; rm "$T/org/todos/other-s.md"
 bd create "$L-b" --title o; bd comment "$L-b" "log in $S-b/gate_1.log"; lc "$L"; yes "the scratch dir of a longer slug is another one" [ "$RC" = 0 ]
 
+# The board itself under /private/tmp: a created: line that holds it.
+mkdir -p "$PT/holder"; cp -R "$T/org" "$PT/holder/org"; lane; note "created: $PT/holder"; cp "$T/org/todos/$L.md" "$PT/holder/org/todos/"
+OUT=$(HERDR_ORG_ROOT="$PT/holder/org" $LC_SH "$LC" "$L" --delete 2>"$T/err"); RC=$?; ERR=$(cat "$T/err")
+{ [ "$RC" = 2 ] && said "the board lies in it" && [ -f "$PT/holder/org/todos/$L.md" ]; } && ok "a path the board lies in" || bad "board inside" "rc=$RC $OUT $ERR"
+drop
+
 # One refused path stops all of it, whatever the order.
 mkdir -p "$PT/good"; lane; note "created: $PT/good
 created: $T/outside"; refused "one refused path, and the good ones stay too" "does not lie under" "$PT/good"
