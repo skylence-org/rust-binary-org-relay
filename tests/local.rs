@@ -241,7 +241,9 @@ fn a_linked_database_is_private_where_it_really_is() {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
                 .unwrap();
             db.execute_batch("CREATE TABLE old (x)").unwrap();
-            files.map(|file| relay.set_mode(file, 0o644));
+            for file in files {
+                relay.set_mode(file, 0o644);
+            }
             db
         });
 
