@@ -381,7 +381,7 @@ fn same_token(presented: &[u8], token: &[u8]) -> bool {
 }
 
 /// The rule rmcp applies to /mcp (allowed_hosts), for every route.
-fn host_matches(headers: &HeaderMap, host: &str) -> bool {
+pub fn host_matches(headers: &HeaderMap, host: &str) -> bool {
     let mut values = headers.get_all(header::HOST).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return false;

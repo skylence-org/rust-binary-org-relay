@@ -107,6 +107,52 @@ should not need an MCP handshake: `GET /health` ("ok") and `GET /status`
 (the relay_status payload; `relay-ctl status` uses it). Wire an agent with
 `claude mcp add --transport http relay http://127.0.0.1:7431/mcp`.
 
+**Who can use the local port (1.12.0):** programs of the user that runs the
+daemon. 127.0.0.1 is open to every user of a machine, so before the first request
+of a connection the daemon asks the system about the other end: on macOS which
+process holds it (libproc), on Linux which user made it (`/proc/net/tcp`). Another
+user gets 403 with the reason,
+nothing is queued or read, and the audit stream gets a `local_refused` line (20 a
+minute at most, the next line says how many were left out). When the system gives
+no answer, that is a no too. `/health` is open to all. No token, nothing to set up.
+
+A browser is a program of that user as well, with every page that is open in it.
+So a request with an `Origin` header, or with a `Host` other than `localhost`,
+`127.0.0.1` or `[::1]` (any port), gets 403 and the same audit line, on Windows
+too. Claude Code, `curl` and `relay-ctl` send no `Origin`. A client that reaches
+the port under another name, a container through `host.docker.internal` for
+example, has to send `Host: localhost`.
+
+At the start, on macOS and Linux, the daemon looks up a connection it has with
+itself: it must be found, and not under another user. If that fails, on a new
+macOS that describes sockets differently for example, it says so in one line and
+exits with 1, because it would refuse everybody. `relay-ctl install-daemon` then
+goes back to the version before.
+
+What it does not do:
+
+- It does not tell the programs of one user apart. Each can send under any name,
+  read any inbox and consume it. A proxy or port forward that runs as that user
+  lets in whoever can reach it.
+- On Windows it does not check the user, and the daemon says so when it starts.
+- A browser sends no `Origin` with a plain GET, an image for example. A page can
+  have it ask for `/status` that way, and cannot read the answer.
+- A client that closes its connection right after sending, without waiting for the
+  answer, can be gone before the daemon looks. Then its message is refused.
+- `sudo curl ...` comes from root, which is another user.
+- On macOS a connection counts as yours while a program of yours holds it. One that
+  takes over sockets from other users and keeps them lets those users in.
+- Another user can still open so many connections, about 2000, that yours have to
+  wait for an answer.
+- It does not ask who made the database. One that another user put there first is
+  used as it is, and that user can read it. So `ORG_RELAY_DB` belongs in a folder
+  that only you can write to.
+
+The database with its `-wal` and `-shm`, the JSONL streams with their backups and
+`relay-observability.json` are readable by that user only (0600), from the moment
+they are made. A daemon that starts puts right the ones an older version left
+open. It changes no folder and no file of another user. Windows has no such modes.
+
 Client-side env worth exporting in org pane shells (Board bootstrap):
 `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` high enough that a held await is never
 idle-aborted before the harness backgrounds it.
@@ -163,8 +209,9 @@ exist, and the local port works as before.
 4. Put a Cloudflare Access service token in front of the hostname, before the
    tunnel leads anywhere.
 5. Then point the tunnel at `http://127.0.0.1:7432`, **never at 7431**: that
-   port has no login. It refuses requests that carry Cloudflare's
-   `CF-Connecting-IP` header, which is a safety net and no lock.
+   port asks for no token, and it lets in what your own user runs, `cloudflared`
+   too. It refuses requests that carry Cloudflare's `CF-Connecting-IP` header,
+   which is a safety net and no lock.
 6. On the other device, next to its own local relay:
 
    ```sh
@@ -247,11 +294,12 @@ cut a long one. Give it a short `timeout_s`.
 Layout: `src/queue.rs` (data plane + awaiter and last-seen registries + stats),
 `src/server.rs` (rmcp handler + guide gate + SEP-2663 tasks), `src/guide.rs`
 (guide text + pinned refusal), `src/nudge.rs` (watchdog), `src/devices.rs`
-(the listener for other devices: config, login, names), `src/main.rs`
-(axum serve + /health + /status + /send), `relay-ctl` (daemon control,
+(the listener for other devices: config, login, names), `src/peer.rs` and
+`src/sys.rs` (who may use the local port; the system calls for it),
+`src/main.rs` (axum serve + /health + /status + /send), `relay-ctl` (daemon control,
 `send`, `purge`), `test/` (concurrency and remote smokes, nudge classify,
 relay-ctl send and purge suites), `tests/remote.rs` (the remote listener, black
-box).
+box), `tests/local.rs` (the local port and the file modes, black box).
 
 Status: 1.5.0 — gate: `cargo test` and the concurrency smoke in the
 org-relay CI job, plus the relay-ctl send and purge suites. History,
