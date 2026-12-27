@@ -188,6 +188,14 @@ there you write to `orch-foo@laptop`, from the laptop to `orch-foo`.
 - relay_observability_set/status — stream toggles (audit ON, access OFF,
   nudge ON by default).
 
+## Who can use the local port (1.12.0)
+
+Programs of the user that runs the daemon, and nobody else: the daemon asks the
+system who holds the other end of each connection. Any other user of the machine
+(a CI runner with its own account, sudo) gets 403 with the reason on everything
+but /health. Among the programs of that one user nothing is checked: each can
+send under any name and read any inbox. On Windows nothing is checked at all.
+
 ## Environment
 
 ORG_RELAY_DB (db path; on macOS the launchd plist pins the box-wide default,

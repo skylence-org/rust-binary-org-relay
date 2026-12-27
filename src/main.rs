@@ -12,6 +12,8 @@
 //! Transport: rmcp streamable HTTP behind axum (the binary-skyline stack),
 //! serving POST/GET/DELETE /mcp plus a bare GET /health. Wire an agent with:
 //! `claude mcp add --transport http relay http://127.0.0.1:7431/mcp`
+//! It serves the programs of the user it runs as and nobody else (peer.rs);
+//! on Windows it does not check.
 //! A second listener, for other devices, exists only with a remote.json
 //! (devices.rs).
 //!
@@ -25,14 +27,23 @@
 //! coverage, where task-backed coverage requires tasks/get poll liveness
 //! (nudge.rs, queue.rs).
 
+#![deny(unsafe_code)]
+
 mod devices;
 mod guide;
 mod nudge;
+#[cfg(not(windows))]
+mod peer;
 mod queue;
 mod server;
+#[cfg(not(windows))]
+mod sys;
 // Pure helper shared with build.rs (include!); compiled here for its tests.
 #[cfg(test)]
 mod remote;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+compile_error!("no way to ask this system who holds a connection (peer.rs)");
 
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -92,17 +103,18 @@ fn build_router() -> axum::Router {
     }
     // Plain-HTTP mirror of relay_send for non-MCP producers on this box —
     // CI notify steps, shell hooks — that have one message to drop and no
-    // business doing an MCP handshake. Loopback bind is the trust boundary,
-    // exactly as for /mcp (any local process can already speak the full tool
-    // surface); the guide gate is a session contract and sessions do not
-    // exist here. Same op layer as the tool: durable enqueue + audit event +
-    // in-process wake of a live awaiter.
+    // business doing an MCP handshake. Who may call it is settled before this,
+    // for /mcp and /status too: a program of the user that runs the daemon
+    // (peer.rs), and there any of them can use everything. On Windows nothing
+    // checks, so there it is every program on the machine. The guide gate is a
+    // session contract and sessions do not exist here. Same op layer as the
+    // tool: durable enqueue + audit event + in-process wake of a live awaiter.
     async fn send(body: String) -> impl axum::response::IntoResponse {
         send_message(body, None).await
     }
-    // A tunnel belongs on the remote port (devices.rs). One pointed here by
-    // mistake would open /send and /status, which check nothing: refuse what
-    // Cloudflare marks as its own.
+    // A tunnel belongs on the remote port (devices.rs). cloudflared runs as the
+    // same user, so the check on the user lets one pointed here by mistake
+    // through, with whoever is behind it: refuse what Cloudflare marks as its own.
     async fn refuse_tunnel(
         req: axum::extract::Request,
         next: axum::middleware::Next,
@@ -224,6 +236,7 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(7431);
+    queue::make_private();
     if let Err(e) = queue::open_db() {
         eprintln!("org-relay: cannot open {}: {e}", queue::db_path());
         std::process::exit(1);
@@ -280,7 +293,18 @@ async fn main() {
         });
     }
 
-    if let Err(e) = axum::serve(listener, build_router())
+    #[cfg(not(windows))]
+    let service = peer::guard(build_router(), peer::held_by_this_user, |line| {
+        queue::log_event("audit", line)
+    });
+    #[cfg(windows)]
+    let service = build_router().into_make_service();
+    #[cfg(windows)]
+    eprintln!(
+        "org-relay: Windows: nothing checks who connects to {addr}, every user of this \
+         machine can read and send messages there"
+    );
+    if let Err(e) = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
     {
