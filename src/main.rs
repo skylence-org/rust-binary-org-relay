@@ -12,8 +12,9 @@
 //! Transport: rmcp streamable HTTP behind axum (the binary-skyline stack),
 //! serving POST/GET/DELETE /mcp plus a bare GET /health. Wire an agent with:
 //! `claude mcp add --transport http relay http://127.0.0.1:7431/mcp`
-//! It serves the programs of the user it runs as and nobody else (peer.rs);
-//! on Windows it does not check.
+//! It serves the programs of the user it runs as and nobody else (peer.rs; on
+//! Windows it does not check that), and no web page in that user's browser
+//! (local.rs).
 //! A second listener, for other devices, exists only with a remote.json
 //! (devices.rs).
 //!
@@ -31,6 +32,7 @@
 
 mod devices;
 mod guide;
+mod local;
 mod nudge;
 #[cfg(not(windows))]
 mod peer;
@@ -70,7 +72,7 @@ pub(crate) fn build_info() -> serde_json::Value {
     })
 }
 
-fn build_router() -> axum::Router {
+fn build_router(refusals: Arc<local::Refusals>) -> axum::Router {
     use axum::routing::{get, post};
 
     // JSON with status:"ok" so relay-ctl's `grep -q ok` liveness probe keeps
@@ -105,10 +107,11 @@ fn build_router() -> axum::Router {
     // CI notify steps, shell hooks — that have one message to drop and no
     // business doing an MCP handshake. Who may call it is settled before this,
     // for /mcp and /status too: a program of the user that runs the daemon
-    // (peer.rs), and there any of them can use everything. On Windows nothing
-    // checks, so there it is every program on the machine. The guide gate is a
-    // session contract and sessions do not exist here. Same op layer as the
-    // tool: durable enqueue + audit event + in-process wake of a live awaiter.
+    // (peer.rs), and there any of them can use everything, but for the web pages
+    // in its browser (local.rs). On Windows the user is not checked, so there it
+    // is every program on the machine. The guide gate is a session contract and
+    // sessions do not exist here. Same op layer as the tool: durable enqueue +
+    // audit event + in-process wake of a live awaiter.
     async fn send(body: String) -> impl axum::response::IntoResponse {
         send_message(body, None).await
     }
@@ -139,6 +142,10 @@ fn build_router() -> axum::Router {
         .route("/status", get(status))
         .route("/send", post(send))
         .layer(body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            refusals,
+            local::refuse_web_pages,
+        ))
         .layer(axum::middleware::from_fn(refuse_tunnel))
 }
 
@@ -236,6 +243,14 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(7431);
+    #[cfg(not(windows))]
+    if let Err(why) = peer::self_check(peer::held_by) {
+        eprintln!(
+            "org-relay: not started: the check on who connects does not work on this system \
+             ({why}), so every request would be refused"
+        );
+        std::process::exit(1);
+    }
     queue::make_private();
     if let Err(e) = queue::open_db() {
         eprintln!("org-relay: cannot open {}: {e}", queue::db_path());
@@ -293,16 +308,16 @@ async fn main() {
         });
     }
 
+    let refusals = local::Refusals::new(|line| queue::log_event("audit", line));
+    let router = build_router(refusals.clone());
     #[cfg(not(windows))]
-    let service = peer::guard(build_router(), peer::held_by_this_user, |line| {
-        queue::log_event("audit", line)
-    });
+    let service = peer::guard(router, peer::held_by_this_user, refusals);
     #[cfg(windows)]
-    let service = build_router().into_make_service();
+    let service = router.into_make_service();
     #[cfg(windows)]
     eprintln!(
-        "org-relay: Windows: nothing checks who connects to {addr}, every user of this \
-         machine can read and send messages there"
+        "org-relay: Windows: nothing checks which user connects to {addr}, every user of \
+         this machine can read and send messages there"
     );
     if let Err(e) = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())

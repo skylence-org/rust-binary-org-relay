@@ -115,12 +115,27 @@ nothing is queued or read, and the audit stream gets a `local_refused` line (20 
 minute at most, the next line says how many were left out). When the system gives
 no answer, that is a no too. `/health` is open to all. No token, nothing to set up.
 
+A browser is a program of that user as well, with every page that is open in it.
+So a request with an `Origin` header, or with a `Host` other than `localhost`,
+`127.0.0.1` or `[::1]` (any port), gets 403 and the same audit line, on Windows
+too. Claude Code, `curl` and `relay-ctl` send no `Origin`. A client that reaches
+the port under another name, a container through `host.docker.internal` for
+example, has to send `Host: localhost`.
+
+At the start, on macOS and Linux, the daemon looks up a connection it has with
+itself: it must be found, and not under another user. If that fails, on a new
+macOS that describes sockets differently for example, it says so in one line and
+exits with 1, because it would refuse everybody. `relay-ctl install-daemon` then
+goes back to the version before.
+
 What it does not do:
 
 - It does not tell the programs of one user apart. Each can send under any name,
   read any inbox and consume it. A proxy or port forward that runs as that user
   lets in whoever can reach it.
-- On Windows it checks nothing, and the daemon says so when it starts.
+- On Windows it does not check the user, and the daemon says so when it starts.
+- A browser sends no `Origin` with a plain GET, an image for example. A page can
+  have it ask for `/status` that way, and cannot read the answer.
 - A client that closes its connection right after sending, without waiting for the
   answer, can be gone before the daemon looks. Then its message is refused.
 - `sudo curl ...` comes from root, which is another user.

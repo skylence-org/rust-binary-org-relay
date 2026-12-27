@@ -194,7 +194,11 @@ Programs of the user that runs the daemon, and nobody else: the daemon asks the
 system who holds the other end of each connection. Any other user of the machine
 (a CI runner with its own account, sudo) gets 403 with the reason on everything
 but /health. Among the programs of that one user nothing is checked: each can
-send under any name and read any inbox. On Windows nothing is checked at all.
+send under any name and read any inbox. On Windows the user is not checked.
+
+A browser is a program of that user too, so web pages are kept out by what they
+send, on Windows as well: a request with an Origin header, or with a Host other
+than localhost, 127.0.0.1 or [::1], gets 403.
 
 ## Environment
 

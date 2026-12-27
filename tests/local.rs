@@ -84,8 +84,12 @@ impl Relay {
         let time = Some(Duration::from_secs(30));
         stream.set_read_timeout(time).unwrap();
         let length = body.len();
+        let host = match headers.contains("Host: ") {
+            true => "",
+            false => "Host: localhost\r\n",
+        };
         let request = format!(
-            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+            "{method} {path} HTTP/1.0\r\n{host}Content-Type: application/json\r\n\
              Accept: application/json, text/event-stream\r\n{headers}Content-Length: {length}\r\n\r\n{body}"
         );
         stream.write_all(request.as_bytes()).unwrap();
@@ -103,13 +107,17 @@ impl Relay {
 
     /// One tool call in the 2026-07-28 protocol, which needs no session.
     fn call(&self, tool: &str, args: Value) {
+        self.call_with("", tool, args);
+    }
+
+    fn call_with(&self, headers: &str, tool: &str, args: Value) {
         let message = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": tool, "arguments": args, "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
                 "io.modelcontextprotocol/clientCapabilities": {}}}});
         let headers = format!(
-            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: {tool}\r\n"
+            "{headers}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: {tool}\r\n"
         );
         let (status, body) = self.http("POST", "/mcp", &headers, &message.to_string());
         assert_eq!(status, 200, "{tool}: {body}");
@@ -236,6 +244,74 @@ fn a_tunnel_to_this_port_is_refused_though_cloudflared_is_the_same_user() {
     for (method, path) in [("POST", "/send"), ("GET", "/status"), ("POST", "/mcp")] {
         assert_eq!(relay.http(method, path, through, "{}").0, 403, "{path}");
     }
+}
+
+const ROUTES: &[(&str, &str)] = &[
+    ("POST", "/mcp"),
+    ("GET", "/mcp"),
+    ("DELETE", "/mcp"),
+    ("POST", "/send"),
+    ("OPTIONS", "/send"),
+    ("GET", "/status"),
+    ("GET", "/no-such-path"),
+];
+
+/// Every route refuses a request with these headers, and /health does not.
+fn refused_everywhere(all: &[String], why: &str) {
+    let relay = Relay::new().start();
+    let message = r#"{"sender":"orch","to":"victim","kind":"doorbell","body":"FROM-A-PAGE"}"#;
+    for headers in all {
+        for (method, path) in ROUTES {
+            let (status, body) = relay.http(method, path, headers, message);
+            assert_eq!(status, 403, "{method} {path} {headers}: {body}");
+            assert!(body.contains(why), "{method} {path} {headers}: {body}");
+        }
+        assert_eq!(relay.http("GET", "/health", headers, "").0, 200);
+    }
+    assert_eq!(relay.queued("victim"), 0);
+    let audit = std::fs::read_to_string(relay.dir.join("audit.jsonl")).unwrap();
+    let lines = audit.matches("local_refused").count();
+    assert_eq!(lines, (all.len() * ROUTES.len()).min(20), "{audit}");
+    assert!(!audit.contains("FROM-A-PAGE"), "{audit}");
+}
+
+#[test]
+fn a_request_with_an_origin_is_refused_on_every_route() {
+    let origins = ["https://evil.example", "null", "", "http://localhost:3000"];
+    refused_everywhere(
+        &origins.map(|o| format!("Origin: {o}\r\n")),
+        "an Origin header",
+    );
+}
+
+#[test]
+fn a_request_for_another_host_is_refused_on_every_route() {
+    let hosts = [
+        "evil.example",
+        "evil.example:7431",
+        "localhost.evil.example",
+        "127.0.0.2",
+        "localhost\r\nHost: evil.example",
+    ];
+    refused_everywhere(&hosts.map(|h| format!("Host: {h}\r\n")), "the Host header");
+}
+
+#[test]
+fn the_names_of_this_machine_are_served_with_and_without_a_port() {
+    let relay = Relay::new().start();
+    let message = json!({"sender": "a", "to": "b", "kind": "peer", "body": "x"}).to_string();
+    let names = ["localhost", "127.0.0.1", "[::1]"];
+    for name in names {
+        for host in [name.to_string(), format!("{name}:{}", relay.port)] {
+            let headers = format!("Host: {host}\r\n");
+            let (status, body) = relay.http("POST", "/send", &headers, &message);
+            assert_eq!(status, 200, "{host}: {body}");
+            let (status, body) = relay.http("GET", "/status", &headers, "");
+            assert_eq!(status, 200, "{host}: {body}");
+            relay.call_with(&headers, "relay_status", json!({}));
+        }
+    }
+    assert_eq!(relay.queued("b"), 2 * names.len());
 }
 
 /// The real thing. It needs a sudo that asks for no password, as on the GitHub

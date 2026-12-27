@@ -9,19 +9,18 @@
 //! runs as that user can do everything here, a proxy that lets others in too.
 
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use axum::extract::connect_info::{ConnectInfo, Connected, IntoMakeServiceWithConnectInfo};
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::serve::IncomingStream;
-use serde_json::{json, Value};
 use tokio::sync::{OnceCell, Semaphore};
+
+use crate::local::{forbidden, Refusals};
 
 const STRANGER: &str = "this port serves only the user that runs org-relay, \
     and no process of that user holds the other end of this connection";
@@ -31,39 +30,13 @@ const UNKNOWN: &str = "this port serves only the user that runs org-relay, \
 /// Lookups at one time. Each reads the sockets of all processes of the user.
 static LOOKUPS: Semaphore = Semaphore::const_new(4);
 
-/// Audit lines in a minute. The stream keeps its last 10 MB and two backups, and
-/// whoever is refused must not be able to push everything else out of them.
-const LINES_A_MINUTE: u32 = 20;
-
 /// Whether a process of this user holds the socket from the first address to the
 /// second one.
 type Lookup = dyn Fn(SocketAddr, SocketAddr) -> io::Result<bool> + Send + Sync;
 
 struct Check {
     lookup: Box<Lookup>,
-    audit: Box<dyn Fn(Value) + Send + Sync>,
-    lines: Mutex<Lines>,
-}
-
-struct Lines {
-    since: Instant,
-    written: u32,
-    left_out: u64,
-}
-
-impl Lines {
-    /// How many were left out before this one; None to leave this one out too.
-    fn next(&mut self, now: Instant) -> Option<u64> {
-        if now.duration_since(self.since) >= Duration::from_secs(60) {
-            (self.since, self.written) = (now, 0);
-        }
-        if self.written == LINES_A_MINUTE {
-            self.left_out += 1;
-            return None;
-        }
-        self.written += 1;
-        Some(std::mem::take(&mut self.left_out))
-    }
+    refusals: Arc<Refusals>,
 }
 
 /// The connection that a request came in on.
@@ -92,16 +65,11 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Caller {
 pub fn guard(
     router: axum::Router,
     lookup: impl Fn(SocketAddr, SocketAddr) -> io::Result<bool> + Send + Sync + 'static,
-    audit: impl Fn(Value) + Send + Sync + 'static,
+    refusals: Arc<Refusals>,
 ) -> IntoMakeServiceWithConnectInfo<axum::Router, Caller> {
     let check = Arc::new(Check {
         lookup: Box::new(lookup),
-        audit: Box::new(audit),
-        lines: Mutex::new(Lines {
-            since: Instant::now(),
-            written: 0,
-            left_out: 0,
-        }),
+        refusals,
     });
     router
         .layer(axum::middleware::from_fn_with_state(check, only_this_user))
@@ -117,21 +85,11 @@ async fn only_this_user(
     if req.uri().path() == "/health" {
         return next.run(req).await;
     }
-    let (line, path) = (caller.0, req.uri().path().chars().take(64).collect());
+    let (line, path) = (caller.0, req.uri().path().to_string());
     let verdict = line.verdict.get_or_init(|| ask(check, line.clone(), path));
     match verdict.await {
         Ok(()) => next.run(req).await,
-        // Closed after it, so that a client that is refused by mistake is asked
-        // about again when it comes back.
-        Err(why) => (
-            StatusCode::FORBIDDEN,
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CONNECTION, "close"),
-            ],
-            json!({"error": why}).to_string(),
-        )
-            .into_response(),
+        Err(why) => forbidden(why),
     }
 }
 
@@ -144,21 +102,11 @@ async fn ask(check: Arc<Check>, line: Arc<Line>, path: String) -> Result<(), Str
         let socket = line.socket.lock().unwrap().take();
         let verdict = judge(socket, &check.lookup);
         if let Err(why) = &verdict {
-            check.refused(line.client, path, why);
+            check.refusals.log(&path, why, &line.client.to_string());
         }
         verdict
     });
     judged.await.unwrap_or_else(|_| Err(UNKNOWN.into()))
-}
-
-impl Check {
-    fn refused(&self, client: SocketAddr, path: String, why: &str) {
-        let left_out = self.lines.lock().unwrap().next(Instant::now());
-        if let Some(left_out) = left_out {
-            (self.audit)(json!({"event": "local_refused", "peer": client.to_string(),
-                "path": path, "reason": why, "left_out_before": left_out}));
-        }
-    }
 }
 
 fn judge(socket: Option<TcpStream>, lookup: &Lookup) -> Result<(), String> {
@@ -188,11 +136,34 @@ pub fn held_by_this_user(client: SocketAddr, daemon: SocketAddr) -> io::Result<b
     Ok(held_by(uid, client, daemon)? || held_by(uid, client, daemon)?)
 }
 
+/// Before the daemon serves: ask the lookup about a connection that this process
+/// has with itself. On a system where it does not work everybody would get 403
+/// while /health says ok.
+pub fn self_check(
+    lookup: impl Fn(u32, SocketAddr, SocketAddr) -> io::Result<bool>,
+) -> Result<(), String> {
+    let uid = crate::sys::euid();
+    let ask = || -> io::Result<(bool, bool)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        // The kernel sets the connection up, nobody has to accept it.
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (ours, daemon) = (client.local_addr()?, client.peer_addr()?);
+        let other = uid.wrapping_add(1);
+        Ok((lookup(uid, ours, daemon)?, lookup(other, ours, daemon)?))
+    };
+    match ask() {
+        Ok((true, false)) => Ok(()),
+        Ok((false, _)) => Err("it does not find a connection of its own".into()),
+        Ok((true, true)) => Err("it finds a connection of its own under another user".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(target_os = "macos")]
-use crate::sys::held_by;
+pub use crate::sys::held_by;
 
 #[cfg(target_os = "linux")]
-fn held_by(uid: u32, client: SocketAddr, daemon: SocketAddr) -> io::Result<bool> {
+pub fn held_by(uid: u32, client: SocketAddr, daemon: SocketAddr) -> io::Result<bool> {
     let table = std::fs::read_to_string("/proc/net/tcp")?;
     if in_table(&table, uid, client, daemon) {
         return Ok(true);
@@ -245,10 +216,11 @@ fn address(text: &str) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     async fn serve(
         router: axum::Router,
@@ -257,7 +229,7 @@ mod tests {
     ) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let service = guard(router, lookup, audit);
+        let service = guard(router, lookup, Refusals::new(audit));
         tokio::spawn(async move { axum::serve(listener, service).await });
         addr
     }
@@ -309,7 +281,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stranger_gets_403_on_every_route_but_health() {
-        let addr = serve(crate::build_router(), |_, _| Ok(false), |_| {}).await;
+        let router = crate::build_router(Refusals::new(|line| panic!("{line}")));
+        let addr = serve(router, |_, _| Ok(false), |_| {}).await;
         for (method, path) in [
             ("POST", "/mcp"),
             ("GET", "/mcp"),
@@ -347,7 +320,7 @@ mod tests {
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert_eq!(lines[0]["event"], "local_refused");
             assert_eq!(lines[0]["path"], "/send");
-            assert_eq!(lines[0]["peer"], stream.local_addr().unwrap().to_string());
+            assert_eq!(lines[0]["from"], stream.local_addr().unwrap().to_string());
             assert!(!lines[0].to_string().contains("SECRET"), "{}", lines[0]);
         }
     }
@@ -454,6 +427,19 @@ mod tests {
     }
 
     #[test]
+    fn the_self_check_wants_its_own_connection_and_no_other_user() {
+        self_check(held_by).unwrap();
+        let uid = crate::sys::euid();
+        self_check(|asked, _, _| Ok(asked == uid)).unwrap();
+        let no = self_check(|_, _, _| Ok(false)).unwrap_err();
+        assert!(no.contains("does not find"), "{no}");
+        let everybody = self_check(|_, _, _| Ok(true)).unwrap_err();
+        assert!(everybody.contains("another user"), "{everybody}");
+        let error = self_check(|_, _, _| Err(io::Error::other("another size"))).unwrap_err();
+        assert!(error.contains("another size"), "{error}");
+    }
+
+    #[test]
     fn a_client_on_an_ipv6_socket_is_found() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let daemon = listener.local_addr().unwrap();
@@ -495,20 +481,5 @@ mod tests {
         ] {
             assert!(!found(ends, state, uid, inode), "{what}");
         }
-    }
-
-    #[test]
-    fn a_stranger_cannot_fill_the_audit_stream() {
-        let start = Instant::now();
-        let mut lines = Lines {
-            since: start,
-            written: 0,
-            left_out: 0,
-        };
-        let written = (0..1000).filter_map(|_| lines.next(start)).count();
-        assert_eq!(written, LINES_A_MINUTE as usize);
-        let later = start + Duration::from_secs(60);
-        assert_eq!(lines.next(later), Some(1000 - LINES_A_MINUTE as u64));
-        assert_eq!(lines.next(later), Some(0));
     }
 }
