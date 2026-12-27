@@ -1392,11 +1392,11 @@ lane() {
 # CL: the cleanup after a park (1.11.6). cl GREP: how many lines of the todo match.
 cl() { sh "$PLUGIN/scripts/board" get "$T" | grep -c "$1"; }
 scr() { SCR=$(sh "$PLUGIN/scripts/lane-clean" path "$T"); echo x >"$SCR/log"; echo x >"$SCR/review.diff"; }
-lane lane-k1; scr; mkdir -p "$PT/probe-k1" "$RLANE/target"; bd comment $T "created: $PT/probe-k1"
+lane lane-k1; scr; mkdir -p "$PT/probe-k1" "$RLANE/target"; sh "$PLUGIN/scripts/lane-clean" add $T "$PT/probe-k1" >/dev/null; echo e >"$SCR/keep/e"
 HERDR_STUB_AGENTS=$AL dw --park $T
-if [ $RC -eq 0 ] && [ "$(printf '%s\n' "$OUT" | jq -r .parked)" = true ] && [ ! -e "$SCR/log" ] && [ ! -e "$PT/probe-k1" ] && [ -f "$SCR/review.diff" ] && [ -d "$RLANE/target" ] && [ "$(cl '^\[CLEANED: 2 path')" = 1 ] && [ "$(cl CLEAN-SKIPPED)" = 0 ]; then ok "CL1 a parked lane is cleaned: scratch and created: go, the review package and the build dirs stay, stdout is the JSON alone"; else bad "CL1 clean" "rc=$RC out=$OUT err=$ERR scr=$(ls "$SCR") todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"; fi
+if [ $RC -eq 0 ] && [ "$(printf '%s\n' "$OUT" | jq -r .parked)" = true ] && [ ! -e "$SCR/log" ] && [ ! -e "$PT/probe-k1" ] && [ -f "$SCR/review.diff" ] && [ -f "$SCR/keep/e" ] && [ -d "$RLANE/target" ] && [ "$(cl '^\[CLEANED: 2 path')" = 1 ] && [ "$(cl CLEAN-SKIPPED)" = 0 ]; then ok "CL1 a parked lane is cleaned: scratch and added paths go, the review package, keep/ and the build dirs stay, stdout is the JSON alone"; else bad "CL1 clean" "rc=$RC out=$OUT err=$ERR scr=$(ls "$SCR") todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"; fi
 rmdir "$RLANE/target"
-lane lane-k2; scr; mkdir -p "$TMP/not-yours"; bd comment $T "created: $TMP/not-yours"
+lane lane-k2; scr; mkdir -p "$TMP/not-yours"; echo "$TMP/not-yours" >"$SCR/paths.list"
 HERDR_STUB_AGENTS=$AL dw --park $T
 [ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && [ -f "$SCR/log" ] && [ -d "$TMP/not-yours" ] && [ "$(cl '^\[CLEAN-SKIPPED: .*refused: ')" = 1 ] && ok "CL2 a refused cleanup: parked all the same, nothing deleted, one line on the todo" || bad "CL2 refused" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
 lane lane-k3; scr
