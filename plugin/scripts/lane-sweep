@@ -14,8 +14,9 @@
 #   A. the scratch dir of a Claude session, /private/tmp/claude-<own uid>/s/<digits>
 #   B. what lies right under /private/tmp and has the slug of a complete todo as its name,
 #      or as the start of it with "_", "-" or "." behind it. The todos are those of every
-#      board under ~/.herdr-org. A slug shorter than 6 characters does not count, nor does
-#      one that is also a slug, or starts with one, of a todo that is not complete
+#      board under ~/.herdr-org. A slug counts with 6 characters or more and a "-" in it,
+#      because other files have a plain word as their name too. It does not count when it
+#      is also a slug, or starts with one, of a todo that is not complete
 # Of what else is old, the ten biggest groups are reported, by the start of the name.
 #
 # Each of these keeps a path, and when something cannot be read, it stays:
@@ -29,14 +30,21 @@
 #   4. a todo that is not complete, a pad or the skylore database names it
 #   5. the checks of lane-clean on the path (scratch-lib.sh), a board in it, files of
 #      another user, a socket, pipe or device in it, a name that is not ours, and a git
-#      tree or bare repo anywhere in it with uncommitted or unpushed work or with a
-#      worktree elsewhere
-# Right before each delete all of this is looked up again.
+#      tree or bare repo anywhere in it with uncommitted or unpushed work (commits that
+#      only the reflog has count too) or with a worktree elsewhere
+#   6. class A: there is no file in it. A resumed session has a new, empty dir, and its
+#      transcript does not name that before the next prompt
+#   7. a running process of this user has it, or something in it, in its arguments or as
+#      its work dir. lane-sweep and what it starts do not count. When the processes or
+#      their work dirs cannot be read, nothing goes in that run
+# Right before each delete all of this is looked up again, sessions and processes last.
 #
 # What it does not see:
 #   - a file that is new here but has an old date (cp -p, tar)
 #   - what git ignores in a git tree counts as no work
 #   - a board outside ~/.herdr-org
+#   - a class B path that only the transcript of a running session names: it goes, because
+#     conductors name every path of their lanes for days
 #   - a path in the database that is cut in two by the end of a database page
 #
 # Exit: 0 done or nothing to do, 1 something could not be deleted or logged, 2 usage, or
@@ -56,13 +64,13 @@ usage() {
   exit 2
 }
 
-# These three are for the test suite only, and only together: a dir that stands in for /,
-# a home, and a file with the process list.
-case "${LANE_SWEEP_TEST_ROOT:+x}${LANE_SWEEP_TEST_HOME:+x}${LANE_SWEEP_TEST_PS:+x}" in
+# These four are for the test suite only, and only together: a dir that stands in for /, a
+# home, and files with the process list and with the work dirs of the processes.
+case "${LANE_SWEEP_TEST_ROOT:+x}${LANE_SWEEP_TEST_HOME:+x}${LANE_SWEEP_TEST_PS:+x}${LANE_SWEEP_TEST_LSOF:+x}" in
   "") [ "$(uname -s)" = Darwin ] || die2 "it runs on macOS only. Nothing deleted."
-    SYS=""; H=${HOME:-}; PS_F="" ;;
-  xxx) SYS=$LANE_SWEEP_TEST_ROOT; H=$LANE_SWEEP_TEST_HOME; PS_F=$LANE_SWEEP_TEST_PS ;;
-  *) die2 "LANE_SWEEP_TEST_ROOT, _HOME and _PS go together. Nothing deleted." ;;
+    SYS=""; H=${HOME:-}; PS_F=""; LSOF_F="" ;;
+  xxxx) SYS=$LANE_SWEEP_TEST_ROOT; H=$LANE_SWEEP_TEST_HOME; PS_F=$LANE_SWEEP_TEST_PS; LSOF_F=$LANE_SWEEP_TEST_LSOF ;;
+  *) die2 "LANE_SWEEP_TEST_ROOT, _HOME, _PS and _LSOF go together. Nothing deleted." ;;
 esac
 TMPROOT="$SYS/private/tmp"
 case "$H" in /*) ;; *) die2 "HOME '$H' is not an absolute path. Nothing deleted." ;; esac
@@ -100,7 +108,7 @@ EOF
 
 DELETE=0; DAYS=2
 case "${1:-}" in
-  --roots) [ "$#" -eq 1 ] || usage; printf 'tmp=%s\nhome=%s\nps=%s\nuid=%s\n' "$TMPROOT" "$H" "${PS_F:-ps}" "$ME"; exit 0 ;;
+  --roots) [ "$#" -eq 1 ] || usage; printf 'tmp=%s\nhome=%s\nps=%s\nlsof=%s\nuid=%s\n' "$TMPROOT" "$H" "${PS_F:-ps}" "${LSOF_F:-lsof}" "$ME"; exit 0 ;;
   plist) case "$#${2:-}" in 1) plist "" ;; 2--delete) plist --delete ;; *) usage ;; esac ;;
 esac
 while [ "$#" -gt 0 ]; do
@@ -165,20 +173,44 @@ by_slug() {
       for (i = 2; i <= length($0) + 1; i++) if (i > length($0) || substr($0, i, 1) ~ /[_.-]/) {
         p = substr($0, 1, i - 1)
         if (p in open) o = p
-        if ((p in done) && length(p) >= 6) d = 1
+        if ((p in done) && length(p) >= 6 && p ~ /-/) d = 1
       }
       if (d) print (o == "" ? "D\t" $0 : "K\t" $0 "\t" o)
     }'
 }
 
+# --- what the processes say ----------------------------------------------------------
+# Two lines per process: "c pid uid start command" and "a pid parent uid arguments". In
+# the C locale ps and lsof write a letter like é as an escape, and the path is not found.
+processes() {
+  if [ -n "$PS_F" ]; then cat -- "$PS_F"; return; fi
+  p_c=$(TZ=UTC ps -axo pid=,uid=,lstart=,comm=) && p_a=$(LC_ALL=en_US.UTF-8 ps -axwwo pid=,ppid=,uid=,args=) || return 1
+  printf '%s\n' "$p_c" | sed 's/^/c /'; printf '%s\n' "$p_a" | sed 's/^/a /'
+}
+work_dirs() {   # for each process of this user a line "p<pid>", "R<parent>" and "n<dir>"
+  if [ -n "$LSOF_F" ]; then cat -- "$LSOF_F"; return; fi
+  PATH="$PATH:/usr/sbin" LC_ALL=en_US.UTF-8 lsof -a -d cwd -u "$ME" -FpRn 2>/dev/null
+}
+# ARGS and DIRS: the arguments and the work dirs of the running processes of this user,
+# without this one and what it started. BLIND: why they are not known.
+not_mine='
+  function mine(p,  k) { for (k = 0; k < 99; k++) { if (p == self) return 1; if (!(p in up)) return 0; p = up[p] } return 0 }
+  END { for (p in txt) if (!mine(p)) print txt[p]; exit !n }'
+running() {
+  BLIND=""; ARGS=""; DIRS=""
+  r_l=$(processes) || { BLIND="the process list cannot be read"; return; }
+  ARGS=$(printf '%s\n' "$r_l" | awk -v self="$$" -v me="$ME" '
+    $1 == "a" { up[$2] = $3; if ($4 == me) { n++; txt[$2] = $0 } }'"$not_mine") || { BLIND="the process list has no process of this user"; return; }
+  r_l=$(work_dirs) || { BLIND="the work dirs of the running processes cannot be read"; return; }
+  DIRS=$(printf '%s\n' "$r_l" | awk -v self="$$" '
+    /^p/ { pid = substr($0, 2) }
+    /^R/ { up[pid] = substr($0, 2) }
+    /^n/ { n++; txt[pid] = substr($0, 2) }'"$not_mine") || { BLIND="the list of work dirs is empty"; return; }
+}
+
 # --- what the sessions say -----------------------------------------------------------
 # NUMBERS: the scratch dirs that a running or parked session names. SKIP_A: why that is
 # not known. GONE: how many parked sessions have no transcript.
-processes() {
-  if [ -n "$PS_F" ]; then cat -- "$PS_F"; return; fi
-  p_c=$(TZ=UTC ps -axo pid=,uid=,lstart=,comm=) && p_a=$(ps -axo pid=,args=) || return 1
-  printf '%s\n' "$p_c" | sed 's/^/c /'; printf '%s\n' "$p_a" | sed 's/^/a /'
-}
 json() { tr -d '\n' <"$1" | sed -n "s/.*\"$2\":[ ]*\"\([^\"]*\)\".*/\1/p" | tr -s ' '; }
 is_id() { [ "${#1}" -eq 36 ] && case "$1" in *[!0-9a-fA-F-]*) false ;; esac; }
 # The scratch numbers that the transcript of session $1 names, in SEEN. 1: it has no
@@ -213,7 +245,7 @@ sessions() {
       if (c ~ /(^|\/)claude( |$)/ || c ~ /\/claude\/versions\/[^\/]+$/) is[$2] = 1
       else if (c ~ /(^|\/)(node|bun|deno)$/) js[$2] = 1
     }
-    $1 == "a" && ($2 in js) && $0 ~ /([ \/]claude( |$)|claude-code\/)/ { is[$2] = 1 }
+    $1 == "a" && ($2 in js) && $0 ~ /([ \/]claude( |$)|claude-(code|agent-sdk)\/)/ { is[$2] = 1 }
     END { for (p in at) print p "\t" ((p in is) ? "claude" : "other") "\t" at[p]; exit !n }') || { SKIP_A="the process list has no process of this user"; return; }
   while IFS="$TAB" read -r pid kind start; do
     f="$CL/sessions/$pid.json"; sid=""; at=""
@@ -274,7 +306,7 @@ unpushed() {   # REPO, with the git arguments that name it behind it
   u_at=$1; shift
   u_head=HEAD; g "$@" rev-parse -q --verify HEAD >/dev/null || u_head=""
   # $u_head bare: no argument when nothing was committed yet
-  u_c=$(g "$@" rev-list -n 1 --all $u_head --not --remotes) || { WHY="git cannot read $u_at"; return; }
+  u_c=$(g "$@" rev-list -n 1 --all --reflog $u_head --not --remotes) || { WHY="git cannot read $u_at"; return; }
   [ -z "$u_c" ] || { WHY="$u_at has work that is not pushed"; return; }
   u_d=$(g "$@" rev-parse --git-dir) || { WHY="git cannot read $u_at"; return; }
   case "$u_d" in /*) ;; *) u_d="$u_at/$u_d" ;; esac
@@ -323,7 +355,7 @@ named() {   # the path below TMPROOT
     [ -z "$(tr '\000-\010\013-\037' '\n' <"$n_db" | named_in "/tmp/$1" "" "-none-" -)" ] || { WHY="named by ${n_db##*/}"; return; }
   done
 }
-# Everything against $2 of class $1, from what boards and sessions found last.
+# What boards and the disk have against $2 of class $1. The slow part.
 check() {
   unsafe "$2" "$TMPROOT"; [ -z "$WHY" ] || return
   [ -z "$BAD" ] || { WHY=$BAD; return; }
@@ -331,8 +363,6 @@ check() {
   if [ "$1" = A ]; then
     c_no=${c_rel#"claude-$ME/s/"}
     case "$c_no" in ""|*[!0-9]*) WHY="it is no scratch dir"; return ;; esac
-    [ -z "$SKIP_A" ] || { WHY="class A is skipped: $SKIP_A"; return; }
-    case "$NUMBERS" in *"$NL$c_no$NL"*) WHY="a running or parked session names it"; return ;; esac
   else
     shared_name "$c_rel"; [ -z "$WHY" ] || return
     case "$c_rel" in claude-[0-9]*|lima-*|com.*|mysql*|skycastle*) WHY="its name is not one of ours"; return ;; esac
@@ -351,10 +381,26 @@ check() {
 $BOARDS
 EOF
   inside "$2"; [ -z "$WHY" ] || return
+  [ "$1" != A ] || [ -n "$(find "$2" ! -type d -print -quit 2>/dev/null)" ] || { WHY="there is no file in it"; return; }
   git_work "$2"; [ -z "$WHY" ] || return
   named "$c_rel"
 }
-recheck() { boards; [ "$KIND" != A ] || sessions; check "$KIND" "$1"; }
+# What sessions and running have against it.
+in_use() {
+  WHY=""; c_rel=${2#"$TMPROOT/"}
+  [ -z "$BLIND" ] || { WHY=$BLIND; return; }
+  if [ "$1" = A ]; then
+    [ -z "$SKIP_A" ] || { WHY="class A is skipped: $SKIP_A"; return; }
+    case "$NUMBERS" in *"$NL${2##*/}$NL"*) WHY="a running or parked session names it"; return ;; esac
+  fi
+  [ -z "$(printf '%s\n' "$ARGS" | named_in "/tmp/$c_rel" "" "-none-" -)" ] || { WHY="a running process has it in its arguments"; return; }
+  [ -z "$(printf '%s\n' "$DIRS" | named_in "/tmp/$c_rel" "" "-none-" -)" ] || WHY="a running process works in it"
+}
+recheck() {
+  boards; check "$KIND" "$1"; [ -z "$WHY" ] || return
+  [ "$KIND" != A ] || sessions
+  running; in_use "$KIND" "$1"
+}
 
 # --- the run -------------------------------------------------------------------------
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -367,16 +413,16 @@ note() {   # a line for the log, and for the reader when he does not read the lo
 }
 [ "$DELETE" -eq 0 ] || { : >>"$LOG"; } 2>/dev/null || die2 "cannot write $LOG. Nothing deleted."
 
-boards; sessions
+boards; sessions; running
 echo "lane-sweep $(now): older than $DAYS days in $TMPROOT, $([ "$DELETE" -eq 1 ] && echo delete || echo 'list only')"
-[ -z "$BAD" ] || echo "nothing may go: $BAD"
+[ -z "$BAD$BLIND" ] || echo "nothing may go: ${BAD:-$BLIND}"
 [ -z "$SKIP_A" ] || echo "class A is skipped, no session scratch goes: $SKIP_A"
 [ "$GONE" -eq 0 ] || echo "parked sessions without a transcript, they protect nothing: $GONE"
 
 PLAN=""; SEEN_P=$NL; n=0; total=0; kept=0
 look() {   # CLASS PATH
   SEEN_P="$SEEN_P$2$NL"
-  check "$1" "$2"
+  in_use "$1" "$2"; [ -n "$WHY" ] || check "$1" "$2"
   if [ -n "$WHY" ]; then kept=$((kept + 1)); echo "kept: $2: $WHY"; return; fi
   l_k=$(kb "$2"); n=$((n + 1)); total=$((total + l_k))
   PLAN="$PLAN$1$TAB$l_k$TAB$2$NL"
@@ -389,7 +435,7 @@ entries() {
     case "$e" in *[[:cntrl:]]*) ;; *) printf '%s\n' "$e" ;; esac
   done
 }
-if [ -z "$BAD" ]; then
+if [ -z "$BAD$BLIND" ]; then
   if [ -z "$SKIP_A" ]; then
     while IFS= read -r p; do case "${p##*/}" in ""|*[!0-9]*) ;; *) look A "$p" ;; esac; done <<EOF
 $(entries "$TMPROOT/claude-$ME/s")

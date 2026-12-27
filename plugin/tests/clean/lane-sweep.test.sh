@@ -1,8 +1,8 @@
 #!/bin/sh
 # lane-sweep.test.sh: scripts/lane-sweep over throwaway boards, a throwaway home, a made-up
 # process list and a throwaway stand-in for /private/tmp. It never touches the real ones:
-# LANE_SWEEP_TEST_ROOT, _HOME and _PS move all three, and the first check is that the
-# script sees them moved. No herdr, no key, no network, no launchctl.
+# LANE_SWEEP_TEST_ROOT, _HOME, _PS and _LSOF move all of them, and the first check is that
+# the script sees them moved. No herdr, no key, no network, no launchctl.
 #
 # Run: sh plugin/tests/clean/lane-sweep.test.sh
 # lane-sweep runs under the shell this suite was started with; LS_SH names another one.
@@ -20,8 +20,8 @@ T=$(cd "$TMP" && pwd -P)
 case "$T" in ""|/|/private/tmp/*) echo "FAIL temp root '$T' is under the real /private/tmp: set TMPDIR to another place"; exit 1 ;; esac
 trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 unset CDPATH HERDR_ORG_ROOT LANE_SWEEP_STDOUT_IS_LOG
-HOME="$T/home"; LANE_SWEEP_TEST_ROOT="$T/sys"; LANE_SWEEP_TEST_HOME="$T/home"; LANE_SWEEP_TEST_PS="$T/ps"
-export HOME LANE_SWEEP_TEST_ROOT LANE_SWEEP_TEST_HOME LANE_SWEEP_TEST_PS
+HOME="$T/home"; LANE_SWEEP_TEST_ROOT="$T/sys"; LANE_SWEEP_TEST_HOME="$T/home"; LANE_SWEEP_TEST_PS="$T/ps"; LANE_SWEEP_TEST_LSOF="$T/lsof"
+export HOME LANE_SWEEP_TEST_ROOT LANE_SWEEP_TEST_HOME LANE_SWEEP_TEST_PS LANE_SWEEP_TEST_LSOF
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 ME=$(id -u)
@@ -36,19 +36,21 @@ said() { printf '%s\n%s\n' "$OUT" "$ERR" | grep -qF -- "$1"; }
 yes() { d=$1; shift; if "$@"; then ok "$d"; else bad "$d" "rc=$RC out=$OUT err=$ERR"; fi; }
 
 # Nothing runs before this: the roots are the temp ones.
-: >"$T/ps"
+: >"$T/ps"; : >"$T/lsof"
 sweep --roots
 if [ "$OUT" = "tmp=$PT
 home=$HOME
 ps=$T/ps
+lsof=$T/lsof
 uid=$ME" ]; then ok "the script sees the temp roots ($LS_SH)"; else echo "FAIL the script does not see the temp roots, nothing was run: $OUT $ERR"; exit 1; fi
 OUT=$(unset LANE_SWEEP_TEST_PS; $LS_SH "$SWEEP" --roots 2>&1); RC=$?; ERR=""
-yes "one of the three alone: exit 2" [ "$RC" = 2 ]
+yes "three of the four: exit 2" [ "$RC" = 2 ]
 
 # --- what the cases are made of ----------------------------------------------------
 old() { find "$@" -exec touch -h -t 202001010000 {} +; }
 todo() { printf -- '---\nid: %s\ntitle: t\nstatus: %s\n---\n\n%s\n' "$2" "$3" "${4:-}" >"$ORG/$1/todos/$2.md"; }   # BOARD SLUG STATUS [TEXT]
-proc() { echo "c $1 $ME Sun Dec 27 10:19:00 2026 $2" >>"$T/ps"; }   # PID COMMAND
+proc() { printf 'c %s %s Sun Dec 27 10:19:00 2026 %s\na %s 1 %s %s\n' "$1" "$ME" "$2" "$1" "$ME" "$2 ${3:-}" >>"$T/ps"; }   # PID COMMAND [ARGUMENTS]
+works() { printf 'p%s\nR1\nfcwd\nn%s\n' "$1" "$2" >>"$T/lsof"; }   # PID DIR
 U=00000000-0000-4000-8000-0000000000
 session() { printf '{"pid":%s,"sessionId":"%s","cwd":"/x","procStart":"%s","bridgeSessionId":"session_1"}\n' "$1" "$2" "${3:-Sun Dec 27 10:19:00 2026}" >"$CL/sessions/$1.json"; }   # PID ID [START]
 script() { printf '{"text":"Scratchpad: /private/tmp/claude-%s/s/%s/scratchpad"}\n' "$ME" "$2" >"$CL/projects/p/$1.jsonl"; }   # ID NUMBER
@@ -61,9 +63,10 @@ fresh() {
   rm -rf "$PT" "$ORG/one" "$ORG/two" "$ORG/sweep.log" "$CL" "$HOME/.skylence"
   mkdir -p "$SC" "$ORG/one/todos" "$ORG/one/pads" "$ORG/two/todos" "$CL/sessions" "$CL/projects/p" "$HOME/.skylence"
   echo "c 1 0 Sun Dec 20 10:00:00 2026 /sbin/launchd" >"$T/ps"
+  : >"$T/lsof"; works 70 /; works 71 /x
   proc 70 /bin/zsh; proc 71 claude; session 71 "${U}71"; script "${U}71" 100
   todo one done-lane complete; todo two open-lane in_progress
-  mkdir -p "$A1/scratchpad" "$SC/100"; echo x >"$A1/scratchpad/f"; echo x >"$B1"; old "$PT"
+  mkdir -p "$A1/scratchpad"; echo x >"$A1/scratchpad/f"; a 100; echo x >"$B1"; old "$PT"
 }
 gone() { ! { [ -e "$1" ] || [ -L "$1" ]; }; }
 # kept DESC PATH REASON: --delete leaves PATH and says why; A1 and B1 go all the same.
@@ -82,6 +85,7 @@ goes() {
   for p in "$@"; do gone "$p" || g_no="$g_no $p"; done
   if [ "$RC" = 0 ] && [ -z "$g_no" ]; then ok "$d"; else bad "$d" "still there:$g_no rc=$RC out=$OUT err=$ERR"; fi
 }
+a() { mkdir -p "$SC/$1/scratchpad"; echo x >"$SC/$1/scratchpad/f"; }   # another scratch dir, not aged yet
 b() { B2="$PT/done-lane-$1"; mkdir -p "$B2"; echo x >"$B2/f"; }   # another path of class B, not aged yet
 
 # stays DESC PATH: --delete leaves PATH, which is of no class; A1 and B1 go.
@@ -90,6 +94,8 @@ ago() { perl -e '$t = time - $ARGV[0] * 60; utime $t, $t, $ARGV[1]' "$1" "$2"; }
 # A parked session, the file of the paused agents, a program that stands in for another one.
 P="${U}81"
 paused() { printf '{"result":{"agents":[{"agent_session":{"kind":"id","value":"%s"}}]}}\n' "$1" >"$CL/herdr-paused-agents.json"; }
+# nothing DESC REASON: a run in which nothing goes, and that says so.
+nothing() { sweep --delete; if [ "$RC" = 0 ] && [ -d "$A1" ] && [ -f "$B1" ] && said "$2"; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi; }
 REAL=$PATH; LS=$(command -v ls)
 stub() { printf '#!/bin/sh\n%s\n' "$2" >"$T/bin/$1"; chmod +x "$T/bin/$1"; }
 # B2 with a git tree R in it, whose only commit is pushed.
@@ -130,8 +136,10 @@ fresh; mkdir -p "$SC/12ab" "$SC/-5" "$PT/claude-$ME/-Users-x"; old "$PT"; stays 
 { [ -d "$SC/-5" ] && [ -d "$PT/claude-$ME/-Users-x" ]; } && ok "A: nothing else of a Claude dir" || bad "claude dir" "$OUT"
 fresh; mkdir "$PT/done-lanes" "$PT/x-done-lane"; old "$PT"; stays "B: the slug has to end there" "$PT/done-lanes"
 [ -d "$PT/x-done-lane" ] && ok "B: the slug has to stand at the start" || bad "slug start" "$OUT"
-fresh; todo one short complete; mkdir "$PT/short_x"; old "$PT"; stays "B: a slug of 5 characters does not count" "$PT/short_x"
-fresh; todo one six666 complete; mkdir "$PT/six666_x"; old "$PT"; goes "B: one of 6 does" "$PT/six666_x"
+fresh; todo one ab-cd complete; mkdir "$PT/ab-cd_x"; old "$PT"; stays "B: a slug of 5 characters does not count" "$PT/ab-cd_x"
+fresh; todo one ab-cde complete; mkdir "$PT/ab-cde_x"; old "$PT"; goes "B: one of 6 does" "$PT/ab-cde_x"
+fresh; for s in coverage memory messages; do todo one "$s" complete; done; mkdir "$PT/coverage" "$PT/memory-notes"; echo x >"$PT/messages.db"; old "$PT"; stays "B: a slug that is one plain word does not count" "$PT/coverage"
+{ [ -d "$PT/memory-notes" ] && [ -f "$PT/messages.db" ]; } && ok "nor when more stands behind it" || bad "plain word" "$OUT"
 for s in pending in_progress blocked verified; do fresh; todo one other-lane "$s"; mkdir "$PT/other-lane_x"; old "$PT"; stays "B: a todo that is $s does not count" "$PT/other-lane_x"; done
 fresh; todo two done-lane-b in_progress; b b_log; old "$PT"; kept "B: a longer slug that is not complete keeps its own" "$B2" "the todo done-lane-b is not complete"
 fresh; todo one twice-lane complete; todo two twice-lane pending; mkdir "$PT/twice-lane"; old "$PT"; kept "B: complete on one board, open on another" "$PT/twice-lane" "the todo twice-lane is not complete"
@@ -150,36 +158,37 @@ fi
 
 echo "--- guard 2: running sessions ---------------------------------------------------"
 fresh; kept "a scratch dir that a running session names" "$SC/100" "a running or parked session names it"
-fresh; mkdir -p "$CL/projects/p/${U}71/subagents" "$SC/101"; echo "see /tmp/claude-$ME/s/101/x" >"$CL/projects/p/${U}71/subagents/a.jsonl"; old "$PT"; kept "one that its subagent names" "$SC/101" "session names it"
-fresh; session 99 "${U}99"; script "${U}99" 102; mkdir "$SC/102"; old "$PT"; goes "a session file whose pid is dead protects nothing" "$SC/102"
-fresh; session 99 "${U}99"; script "${U}99" 102; proc 99 /usr/bin/vim; sed -i.bak '/^c 99/s/10:19:00/11:11:11/' "$T/ps"; mkdir "$SC/102"; old "$PT"; goes "nor one whose pid another program has now" "$SC/102"
-fresh; session 99 "${U}99"; script "${U}99" 102; proc 99 /opt/renamed; mkdir "$SC/102"; old "$PT"; kept "a claude by another name, with the start of its file" "$SC/102" "session names it"
+fresh; mkdir -p "$CL/projects/p/${U}71/subagents"; a 101; echo "see /tmp/claude-$ME/s/101/x" >"$CL/projects/p/${U}71/subagents/a.jsonl"; old "$PT"; kept "one that its subagent names" "$SC/101" "session names it"
+fresh; session 99 "${U}99"; script "${U}99" 102; a 102; old "$PT"; goes "a session file whose pid is dead protects nothing" "$SC/102"
+fresh; session 99 "${U}99"; script "${U}99" 102; proc 99 /usr/bin/vim; sed -i.bak '/^c 99/s/10:19:00/11:11:11/' "$T/ps"; a 102; old "$PT"; goes "nor one whose pid another program has now" "$SC/102"
+fresh; session 99 "${U}99"; script "${U}99" 102; proc 99 /opt/renamed; a 102; old "$PT"; kept "a claude by another name, with the start of its file" "$SC/102" "session names it"
 fresh; proc 99 /usr/local/bin/claude; skipped "a running claude without a session file" "the running claude 99 has no session file that fits"
 fresh; proc 99 claude; session 99 "${U}99" "Sat Dec 26 01:00:00 2026"; script "${U}99" 102; skipped "one whose file is of an earlier process" "the running claude 99"
 fresh; proc 99 claude; echo '{"pid":99' >"$CL/sessions/99.json"; skipped "one whose file has no id" "the running claude 99"
 fresh; proc 99 "/x y/share/claude/versions/2.1.358"; skipped "a claude started by its version" "the running claude 99"
 fresh; proc 99 "claude --resume x"; skipped "a claude with arguments in its name" "the running claude 99"
-fresh; proc 99 node; echo "a 99 node /opt/bin/claude --x" >>"$T/ps"; skipped "a claude that runs in node" "the running claude 99"
-fresh; proc 99 node; echo "a 99 node server.js" >>"$T/ps"; goes "another node program does not count" "$A1"
+fresh; proc 99 node; echo "a 99 1 $ME node /opt/bin/claude --x" >>"$T/ps"; skipped "a claude that runs in node" "the running claude 99"
+fresh; proc 99 node "/x/@anthropic-ai/claude-agent-sdk/cli.js"; skipped "one of the agent sdk" "the running claude 99"
+fresh; proc 99 node; echo "a 99 1 $ME node server.js" >>"$T/ps"; goes "another node program does not count" "$A1"
 fresh; echo "c 99 $((ME + 1)) Sun Dec 27 10:19:00 2026 claude" >>"$T/ps"; goes "nor the claude of another user" "$A1"
 fresh; proc 99 claude; session 99 "${U}99"; skipped "a running session without a transcript" "the running session ${U}99 has no transcript"
 fresh; proc 99 claude; session 99 "${U}99"; echo '{}' >"$CL/projects/p/${U}99.jsonl"; skipped "a transcript that names no scratch dir" "names no scratch dir"
-fresh; : >"$T/ps"; skipped "an empty process list" "the process list"
-fresh; mv "$T/ps" "$T/ps2"; skipped "no process list" "the process list cannot be read"; mv "$T/ps2" "$T/ps"
 if [ "$ME" = 0 ]; then ok "SKIP unreadable transcripts: root reads everything"; else
   fresh; chmod 000 "$CL/projects/p/${U}71.jsonl"; skipped "a transcript that cannot be read" "cannot be read"
   fresh; mkdir "$CL/projects/q"; chmod 000 "$CL/projects/q"; skipped "a project dir that cannot be read" "$CL/projects/q cannot be read"
   fresh; chmod 000 "$CL/sessions/71.json"; skipped "a session file that cannot be read" "the running claude 71"
 fi
 
+fresh; mkdir -p "$SC/107/scratchpad"; old "$PT"; kept "a scratch dir without a file, as a resumed session has it" "$SC/107" "there is no file in it"
+
 echo "--- guard 3: parked sessions ----------------------------------------------------"
-fresh; parked "$P"; script "$P" 103; mkdir "$SC/103"; old "$PT"; kept "a scratch dir that a parked session names" "$SC/103" "session names it"
-fresh; parked "$P" closed; script "$P" 103; mkdir "$SC/103"; old "$PT"; goes "a closed one protects nothing" "$SC/103"
+fresh; parked "$P"; script "$P" 103; a 103; old "$PT"; kept "a scratch dir that a parked session names" "$SC/103" "session names it"
+fresh; parked "$P" closed; script "$P" 103; a 103; old "$PT"; goes "a closed one protects nothing" "$SC/103"
 fresh; parked "$P"; parked "${U}82"; goes "a parked session whose transcript is gone does not hold up class A" "$A1"
 yes "the run counts them in one line" said "parked sessions without a transcript, they protect nothing: 2"
 fresh; parked "no-id"; skipped "a parked row without an id" "has the id 'no-id'"
 fresh; echo "half a line" >"$ORG/one/sessions.tsv"; skipped "a sessions.tsv that is broken" "sessions.tsv has a line that is no session"
-fresh; paused "$P"; script "$P" 104; mkdir "$SC/104"; old "$PT"; kept "a scratch dir of a paused agent" "$SC/104" "session names it"
+fresh; paused "$P"; script "$P" 104; a 104; old "$PT"; kept "a scratch dir of a paused agent" "$SC/104" "session names it"
 fresh; printf '{"result":{"agents":[{"agent_session":{"value":"%s"}},' "$P" >"$CL/herdr-paused-agents.json"; skipped "a paused file that is cut off" "is no whole JSON"
 fresh; paused ""; skipped "a paused file with a session without an id" "has sessions without an id"
 fresh; echo '{"result":{"agents":[]}}' >"$CL/herdr-paused-agents.json"; goes "a paused file without agents" "$A1"
@@ -193,13 +202,12 @@ echo "--- guard 4: named somewhere ---------------------------------------------
 fresh; b note; todo two open-lane in_progress "see $B2/f"; old "$PT"; kept "an open todo names something in it" "$B2" "named by two/todos/open-lane.md"
 fresh; b note; todo two open-lane in_progress "see /tmp/done-lane-note."; old "$PT"; kept "an open todo names it by /tmp" "$B2" "named by two/todos/open-lane.md"
 fresh; b note; todo two open-lane in_progress "rm /private/tmp/done-lane-n*"; old "$PT"; kept "an open todo names it by a pattern" "$B2" "named by the pattern /tmp/done-lane-n*"
-fresh; mkdir "$SC/105"; todo two open-lane in_progress "log in /private/tmp/claude-$ME/s/105/scratchpad"; old "$PT"; kept "class A: an open todo names it" "$SC/105" "named by two/todos/open-lane.md"
+fresh; a 105; todo two open-lane in_progress "log in /private/tmp/claude-$ME/s/105/scratchpad"; old "$PT"; kept "class A: an open todo names it" "$SC/105" "named by two/todos/open-lane.md"
 fresh; b note; mkdir "$ORG/one/pads/sub"; echo "keep $B2" >"$ORG/one/pads/sub/p.md"; old "$PT"; kept "a pad names it" "$B2" "named by one/pads/sub/p.md"
 fresh; b note; printf 'SQLite\000\001x\000see %s\000\002' "$B2" >"$HOME/.skylence/skylore.db"; old "$PT"; kept "the skylore database names it" "$B2" "named by skylore.db"
 fresh; b note; printf 'x\000see %s\000' "$B2" >"$HOME/.skylence/skylore.db-wal"; old "$PT"; kept "its write-ahead log names it" "$B2" "named by skylore.db-wal"
 fresh; b note; todo one said-lane complete "see $B2"; todo two open-lane in_progress "see $B2-more and $PT/done-lane-notes"; old "$PT"; goes "a complete todo, or a longer name, does not keep it" "$B2"
 if [ "$ME" = 0 ]; then ok "SKIP unreadable names: root reads everything"; else
-  nothing() { sweep --delete; if [ "$RC" = 0 ] && [ -d "$A1" ] && [ -f "$B1" ] && said "$2"; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi; }
   fresh; echo x >"$HOME/.skylence/skylore.db"; chmod 000 "$HOME/.skylence/skylore.db"; nothing "a database that cannot be read keeps everything" "skylore.db cannot be read"
   fresh; chmod 000 "$ORG/two/todos/open-lane.md"; nothing "so does a todo" "nothing may go: a todo cannot be read"
   fresh; echo x >"$ORG/one/pads/p.md"; chmod 000 "$ORG/one/pads/p.md"; nothing "and a pad" "cannot be read"
@@ -211,14 +219,15 @@ fresh; ln -s "$T/target" "$PT/done-lane_link"; old "$PT"; kept "a link" "$PT/don
 fresh; ln -s "$T/target" "$SC/106"; old "$PT"; kept "a link in class A" "$SC/106" "is a link"
 fresh; b fifo; mkfifo "$B2/p"; old "$PT"; kept "a pipe in it" "$B2" "is a socket, a pipe or a device"
 fresh; b sock; ( cd "$B2" && perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => "s", Listen => 1) or die' ); old "$PT"; kept "a socket in it" "$B2" "is a socket, a pipe or a device"
-fresh; todo one skylence-build complete; todo one lima-lane complete; todo one com.lane complete; todo one skycastle complete; mkdir "$PT/skylence-build.lock" "$PT/lima-lane" "$PT/com.lane" "$PT/skycastle-1"; old "$PT"; kept "a name that all lanes share" "$PT/skylence-build.lock" "all lanes share it"
-{ [ -d "$PT/lima-lane" ] && [ -d "$PT/com.lane" ] && [ -d "$PT/skycastle-1" ] && [ "$(printf '%s\n' "$OUT" | grep -c 'its name is not one of ours')" = 3 ]; } && ok "names of other programs" || bad "other programs" "$OUT"
+fresh; todo one skylence-build complete; todo one lima-lane complete; todo one com.a-lane complete; todo one skycastle-lane complete; mkdir "$PT/skylence-build.lock" "$PT/lima-lane" "$PT/com.a-lane" "$PT/skycastle-lane"; old "$PT"; kept "a name that all lanes share" "$PT/skylence-build.lock" "all lanes share it"
+{ [ -d "$PT/lima-lane" ] && [ -d "$PT/com.a-lane" ] && [ -d "$PT/skycastle-lane" ] && [ "$(printf '%s\n' "$OUT" | grep -c 'its name is not one of ours')" = 3 ]; } && ok "names of other programs" || bad "other programs" "$OUT"
 fresh; b holds; mv "$ORG/two" "$B2/board"; ln -s "$B2/board" "$ORG/two"; old "$PT"; kept "a board lies in it" "$B2" "a board lies in it"; rm "$ORG/two"
 fresh; b vol; mkdir "$B2/m"; old "$PT"; stub mount "echo 'disk on $B2/m (apfs)'"; PATH="$T/bin:$REAL"; kept "a volume mounted in it" "$B2" "a volume is mounted there"; PATH=$REAL; rm "$T/bin/mount"
 # A file of another user takes root to make, so here the caller is somebody else.
-fresh; stub id "echo $((ME + 1))"; PATH="$T/bin:$REAL"; sweep --delete; { [ -f "$B1" ] && said "kept: $B1: $B1 belongs to another user"; } && ok "a path of another user" || bad "other user" "rc=$RC $OUT $ERR"
+other() { echo "a 97 1 $((ME + 1)) sh" >>"$T/ps"; }   # the caller needs a process
+fresh; other; stub id "echo $((ME + 1))"; PATH="$T/bin:$REAL"; sweep --delete; { [ -f "$B1" ] && said "kept: $B1: $B1 belongs to another user"; } && ok "a path of another user" || bad "other user" "rc=$RC $OUT $ERR"
 stub ls "case \"\$1\" in -ldn) $LS \"\$@\" | sed 's/ $ME / $((ME + 1)) /' ;; *) exec $LS \"\$@\" ;; esac"
-fresh; b theirs; old "$PT"; sweep --delete; { [ -d "$B2" ] && said "kept: $B2: $B2 belongs to another user"; } && ok "a file of another user in it" || bad "other user inside" "rc=$RC $OUT $ERR"
+fresh; other; b theirs; old "$PT"; sweep --delete; { [ -d "$B2" ] && said "kept: $B2: $B2 belongs to another user"; } && ok "a file of another user in it" || bad "other user inside" "rc=$RC $OUT $ERR"
 PATH=$REAL; rm "$T/bin/id"
 stub ls "case \"\$1 \$3\" in '-ldn $SC') echo 'drwxr-xr-x 3 $((ME + 1)) 0 96 Jan 1 2020 s' ;; *) exec $LS \"\$@\" ;; esac"
 fresh; PATH="$T/bin:$REAL"; sweep --delete; PATH=$REAL; { [ -d "$A1" ] && gone "$B1" && said "kept: $A1: $SC belongs to another user"; } && ok "a folder of another user above it" || bad "other user above" "rc=$RC $OUT $ERR"
@@ -230,11 +239,26 @@ fresh; repo git; echo b >"$R/new"; old "$PT"; kept "a file that git does not kno
 fresh; repo git; git -C "$R" commit -q --allow-empty -m y; old "$PT"; kept "a commit that is not pushed" "$B2" "has work that is not pushed"
 fresh; repo git; git -C "$R" checkout -q -b side; git -C "$R" commit -q --allow-empty -m y; git -C "$R" checkout -q main; old "$PT"; kept "one on another branch" "$B2" "has work that is not pushed"
 fresh; repo git; git -C "$R" checkout -q --detach; git -C "$R" commit -q --allow-empty -m y; old "$PT"; kept "one on no branch" "$B2" "has work that is not pushed"
+fresh; repo git; git -C "$R" commit -q --allow-empty -m y; git -C "$R" reset -q --hard HEAD~1; old "$PT"; kept "a commit that only the reflog has" "$B2" "has work that is not pushed"
 fresh; repo git; echo b >>"$R/a"; git -C "$R" stash -q; old "$PT"; kept "a stash" "$B2" "has work that is not pushed"
 fresh; repo git; git clone -q --bare "$R" "$B2/bare"; rm -rf "$R"; old "$PT"; kept "a bare repo" "$B2" "has work that is not pushed"
 fresh; repo git; echo "ref: broken" >"$R/.git/HEAD"; old "$PT"; kept "a git tree that git cannot read" "$B2" "git cannot read"
 fresh; repo git; git -C "$R" worktree add -q --detach "$T/wt" 2>/dev/null; old "$PT"; kept "a git tree with a worktree elsewhere" "$B2" "has a worktree elsewhere"; rm -rf "$T/wt"
 fresh; git init -q "$PT/done-lane-empty"; old "$PT"; goes "a git tree without a commit or a file" "$PT/done-lane-empty"
+
+echo "--- guard 7: running processes -------------------------------------------------------"
+fresh; a 108; proc 98 sh "$SC/108/scratchpad/poll.sh"; old "$PT"; kept "class A: a job runs out of it" "$SC/108" "a running process has it in its arguments"
+fresh; b job; proc 98 python3 "serve.py /tmp/done-lane-job"; old "$PT"; kept "class B: a job has it in its arguments" "$B2" "a running process has it in its arguments"
+fresh; a 108; works 98 "$SC/108/scratchpad"; old "$PT"; kept "class A: a job works in it" "$SC/108" "a running process works in it"
+fresh; b job; works 98 "$B2"; old "$PT"; kept "class B: a job works in it" "$B2" "a running process works in it"
+fresh; b job; proc 98 sh "$B2-more/x"; works 98 "$B2-more"; echo "a 97 1 $((ME + 1)) sh $B2" >>"$T/ps"; old "$PT"; goes "a longer name, or a job of another user, does not keep it" "$B2"
+fresh; b job; old "$PT"
+OUT=$(sh -c 'printf "a %s 1 %s sh %s\na 96 %s %s find %s\n" $$ "$1" "$2" $$ "$1" "$2" >>"$3/ps"; printf "p%s\nR1\nfcwd\nn%s\np96\nR%s\nfcwd\nn%s\n" $$ "$2" $$ "$2" >>"$3/lsof"; exec "$4" "$5" --delete' x "$ME" "$B2" "$T" "$LS_SH" "$SWEEP" 2>"$T/err"); RC=$?; ERR=$(cat "$T/err")
+{ [ "$RC" = 0 ] && gone "$B2"; } && ok "lane-sweep and what it started do not count" || bad "own processes" "rc=$RC $OUT $ERR"
+fresh; mv "$T/ps" "$T/ps2"; nothing "no process list: nothing goes" "nothing may go: the process list cannot be read"
+fresh; : >"$T/ps"; nothing "an empty process list" "nothing may go: the process list has no process of this user"
+fresh; mv "$T/lsof" "$T/lsof2"; nothing "no list of work dirs" "nothing may go: the work dirs of the running processes cannot be read"
+fresh; : >"$T/lsof"; nothing "an empty one" "nothing may go: the list of work dirs is empty"
 
 echo "--- guard 6: all of it again before each delete -------------------------------------"
 # late DESC REASON CMD: CMD runs while the sizes are measured, after the first check of B2
@@ -249,8 +273,19 @@ fresh; b late; old "$PT"; late "a todo names it" "$B2" "named by two/todos/open-
 fresh; b late; old "$PT"; late "the todo is open again" "$B2" "no complete todo has its name" "sed 's/^status: .*/status: in_progress/' '$ORG/one/todos/done-lane.md' >'$T/re'; cp '$T/re' '$ORG/one/todos/done-lane.md'"
 fresh; late "a running session names it" "$A1" "session names it" "echo '/tmp/claude-$ME/s/900/' >>'$CL/projects/p/${U}71.jsonl'"
 fresh; late "a claude starts that has no file yet" "$A1" "the running claude 98" "echo 'c 98 $ME Sun Dec 27 12:00:00 2026 claude' >>'$T/ps'"
+fresh; b late; old "$PT"; late "a job starts in it" "$B2" "a running process works in it" "printf 'p98\nR1\nfcwd\nn$B2\n' >>'$T/lsof'"
 fresh; late "a session is parked" "$A1" "session names it" "printf 'l\tl\t$P\t/x\tp\tt\tparked\tx\n' >'$ORG/one/sessions.tsv'; echo '/tmp/claude-$ME/s/900/' >'$CL/projects/p/$P.jsonl'"
 rm "$T/bin/du"
+# The last look at the files, after the step that gives write permission, takes long: what
+# starts meanwhile still counts. last DESC PATH REASON CMD.
+stub find 'case "$*" in *"-perm -200"*) : >"$HOOK_F" ;; "$HOOK_AT "*-mmin*) [ ! -e "$HOOK_F" ] || sh -c "$HOOK" ;; esac; exec '"$(command -v find)"' "$@"'
+last() {
+  rm -f "$T/opened"; OUT=$(HOOK=$4 HOOK_AT=$2 HOOK_F="$T/opened" PATH="$T/bin:$PATH" $LS_SH "$SWEEP" --delete 2>"$T/err"); RC=$?; ERR=$(cat "$T/err")
+  if [ "$RC" = 1 ] && [ -e "$T/opened" ] && ! gone "$2" && printf '%s\n' "$OUT" | grep -F "NOT deleted: $2: " | grep -qF -- "$3"; then ok "$1"; else bad "$1" "rc=$RC out=$OUT err=$ERR"; fi
+}
+fresh; last "a session names it during the last look at its files" "$A1" "session names it" "echo '/tmp/claude-$ME/s/900/' >>'$CL/projects/p/${U}71.jsonl'"
+fresh; last "a job starts in it during that look" "$A1" "a running process works in it" "printf 'p98\nR1\nfcwd\nn$A1\n' >>'$T/lsof'"
+rm "$T/bin/find"
 
 echo "--- usage, the LaunchAgent, another system ---------------------------------------------"
 fresh
@@ -265,7 +300,7 @@ grep -qF "<string>--delete</string>" "$T/delete.plist" && ok "plist --delete del
 { grep -qF "<string>$SWEEP</string>" "$T/list.plist" && [ "$(grep -cF "<string>$ORG/sweep.log</string>" "$T/list.plist")" = 2 ] && tr -d ' \n' <"$T/list.plist" | grep -qF "<key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer>"; } && ok "plist: this script, 04:30, the log" || bad "plist content" "$(cat "$T/list.plist")"
 [ -z "$(find "$HOME" -name '*.plist')" ] && ok "plist installs nothing" || bad "plist installs" "$(find "$HOME" -name '*.plist')"
 stub uname 'echo Linux'
-OUT=$(unset LANE_SWEEP_TEST_ROOT LANE_SWEEP_TEST_HOME LANE_SWEEP_TEST_PS; PATH="$T/bin:$PATH" $LS_SH "$SWEEP" --roots 2>&1); RC=$?; ERR=""
+OUT=$(unset LANE_SWEEP_TEST_ROOT LANE_SWEEP_TEST_HOME LANE_SWEEP_TEST_PS LANE_SWEEP_TEST_LSOF; PATH="$T/bin:$PATH" $LS_SH "$SWEEP" --roots 2>&1); RC=$?; ERR=""
 { [ "$RC" = 2 ] && [ "$OUT" = "lane-sweep: it runs on macOS only. Nothing deleted." ]; } && ok "on Linux: one clear line, exit 2" || bad "linux" "rc=$RC $OUT"
 rm "$T/bin/uname"
 mv "$ORG" "$T/noorg"; sweep --delete; { [ "$RC" = 2 ] && [ -d "$A1" ]; } && ok "no ~/.herdr-org: exit 2, nothing deleted" || bad "no org" "rc=$RC $OUT $ERR"; mv "$T/noorg" "$ORG"
