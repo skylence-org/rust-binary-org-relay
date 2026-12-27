@@ -276,7 +276,7 @@ fn another_user_of_this_machine_gets_403() {
         (&gets, &status, "403"),
         (&gets, &health, "200"),
     ] {
-        let args = [&as_nobody[..], curl, &[url.as_str()]].concat();
+        let args = [&as_nobody[..], &curl[..], &[url.as_str()]].concat();
         let out = run("sudo", &args);
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.ends_with(want), "{url} as nobody: {said}");

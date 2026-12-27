@@ -117,21 +117,8 @@ async fn only_this_user(
     if req.uri().path() == "/health" {
         return next.run(req).await;
     }
-    let line = caller.0;
-    let verdict = line.verdict.get_or_init(|| async {
-        let slot = LOOKUPS.acquire().await.expect("never closed");
-        let (line, path) = (line.clone(), req.uri().path().chars().take(64).collect());
-        let judged = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let socket = line.socket.lock().unwrap().take();
-            let verdict = judge(socket, &check.lookup);
-            if let Err(why) = &verdict {
-                check.refused(line.client, path, why);
-            }
-            verdict
-        });
-        judged.await.unwrap_or_else(|_| Err(UNKNOWN.into()))
-    });
+    let (line, path) = (caller.0, req.uri().path().chars().take(64).collect());
+    let verdict = line.verdict.get_or_init(|| ask(check, line.clone(), path));
     match verdict.await {
         Ok(()) => next.run(req).await,
         // Closed after it, so that a client that is refused by mistake is asked
@@ -148,6 +135,22 @@ async fn only_this_user(
     }
 }
 
+/// The verdict on a connection, away from the async threads. `path` is what its
+/// first request wanted, for the audit line.
+async fn ask(check: Arc<Check>, line: Arc<Line>, path: String) -> Result<(), String> {
+    let slot = LOOKUPS.acquire().await.expect("never closed");
+    let judged = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let socket = line.socket.lock().unwrap().take();
+        let verdict = judge(socket, &check.lookup);
+        if let Err(why) = &verdict {
+            check.refused(line.client, path, why);
+        }
+        verdict
+    });
+    judged.await.unwrap_or_else(|_| Err(UNKNOWN.into()))
+}
+
 impl Check {
     fn refused(&self, client: SocketAddr, path: String, why: &str) {
         let left_out = self.lines.lock().unwrap().next(Instant::now());
@@ -159,7 +162,7 @@ impl Check {
 }
 
 fn judge(socket: Option<TcpStream>, lookup: &Lookup) -> Result<(), String> {
-    let ask = |socket: TcpStream| -> io::Result<bool> {
+    let held = |socket: TcpStream| -> io::Result<bool> {
         let (client, daemon) = (socket.peer_addr()?, socket.local_addr()?);
         if !lookup(client, daemon)? {
             return Ok(false);
@@ -171,7 +174,7 @@ fn judge(socket: Option<TcpStream>, lookup: &Lookup) -> Result<(), String> {
         socket.peer_addr().map(|_| true)
     };
     let socket = socket.ok_or_else(|| io::Error::other("no handle on the connection"));
-    match socket.and_then(ask) {
+    match socket.and_then(held) {
         Ok(true) => Ok(()),
         Ok(false) => Err(STRANGER.into()),
         Err(e) => Err(format!("{UNKNOWN}: {e}")),
@@ -267,12 +270,17 @@ mod tests {
     }
 
     /// One request on a connection that stays open: status, head, body.
-    fn ask(stream: &mut TcpStream, method: &str, path: &str, body: &str) -> (u16, String, String) {
+    fn request(
+        stream: &mut TcpStream,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String, String) {
         let length = body.len();
-        let request = format!(
+        let text = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n{body}"
         );
-        stream.write_all(request.as_bytes()).unwrap();
+        stream.write_all(text.as_bytes()).unwrap();
         let mut head = Vec::new();
         let mut byte = [0];
         while !head.ends_with(b"\r\n\r\n") {
@@ -313,12 +321,12 @@ mod tests {
             ("GET", "/health/"),
             ("GET", "//health"),
         ] {
-            let (status, head, body) = ask(&mut connect(addr), method, path, "{}");
+            let (status, head, body) = request(&mut connect(addr), method, path, "{}");
             assert_eq!(status, 403, "{method} {path}: {body}");
             assert!(body.contains(STRANGER), "{method} {path}: {body}");
             assert!(head.contains("connection: close"), "{method} {path}");
         }
-        let (status, _, body) = ask(&mut connect(addr), "GET", "/health", "");
+        let (status, _, body) = request(&mut connect(addr), "GET", "/health", "");
         assert_eq!(status, 200, "{body}");
     }
 
@@ -330,7 +338,7 @@ mod tests {
             let lookup = move |_, _| answer.ok_or_else(|| io::Error::other("table unreadable"));
             let addr = serve(router, lookup, move |line| tell.send(line).unwrap()).await;
             let mut stream = connect(addr);
-            let (status, _, body) = ask(&mut stream, "POST", "/send", r#"{"body":"SECRET"}"#);
+            let (status, _, body) = request(&mut stream, "POST", "/send", r#"{"body":"SECRET"}"#);
             assert_eq!(status, 403, "{body}");
             assert!(body.contains(why), "{body}");
             assert_eq!(reached.load(Ordering::SeqCst), 0);
@@ -354,13 +362,13 @@ mod tests {
         };
         let addr = serve(router, lookup, |line| panic!("{line}")).await;
         let mut first = connect(addr);
-        assert_eq!(ask(&mut first, "GET", "/health", "").0, 200);
+        assert_eq!(request(&mut first, "GET", "/health", "").0, 200);
         assert_eq!(asked.try_iter().count(), 0, "/health needs no lookup");
         for _ in 0..3 {
-            assert_eq!(ask(&mut first, "POST", "/send", "{}").0, 200);
+            assert_eq!(request(&mut first, "POST", "/send", "{}").0, 200);
         }
         let mut second = connect(addr);
-        assert_eq!(ask(&mut second, "POST", "/send", "{}").0, 200);
+        assert_eq!(request(&mut second, "POST", "/send", "{}").0, 200);
         let want = [&first, &second].map(|s| (s.local_addr().unwrap(), addr));
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), want);
         assert_eq!(reached.load(Ordering::SeqCst), 5);
@@ -378,9 +386,9 @@ mod tests {
             Ok(true)
         };
         let addr = serve(counting().0, lookup, |_| {}).await;
-        let slow = std::thread::spawn(move || ask(&mut connect(addr), "GET", "/status", "").0);
+        let slow = std::thread::spawn(move || request(&mut connect(addr), "GET", "/status", "").0);
         looking.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert_eq!(ask(&mut connect(addr), "GET", "/health", "").0, 200);
+        assert_eq!(request(&mut connect(addr), "GET", "/health", "").0, 200);
         go.send(()).unwrap();
         assert_eq!(slow.join().unwrap(), 200);
     }
