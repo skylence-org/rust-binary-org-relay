@@ -83,7 +83,7 @@ lane; lc "$L" --delete --keep; { [ "$RC" = 0 ] && [ -d "$S/keep" ] && ! said "ke
 lane; echo x >"$S/a
 b"; lc "$L" --delete --keep; { [ "$RC" = 2 ] && said "control character" && [ -f "$S/log" ]; } && ok "--keep: an entry with a newline in its name is refused" || bad "newline entry" "rc=$RC $OUT $ERR"
 if [ "$(id -u)" = 0 ]; then ok "SKIP undeletable entry: root deletes everything"; else
-  lane; mkdir "$S/ro"; echo x >"$S/ro/f"; chmod 555 "$S/ro"; echo z >"$S/zz"; lc "$L" --delete --keep; chmod 755 "$S/ro"
+  lane; mkdir "$S/ro"; echo x >"$S/ro/f"; chmod 000 "$S/ro"; echo z >"$S/zz"; lc "$L" --delete --keep; chmod 755 "$S/ro"
   { [ "$RC" = 1 ] && [ ! -e "$S/log" ] && [ ! -e "$S/zz" ] && [ -d "$S/ro" ] && grep -q "^\[CLEANED: 2 path(s), .*\] scratch/$L/log, scratch/$L/zz; NOT deleted: scratch/$L/ro\$" "$T/org/todos/$L.md"; } && ok "--keep: the line has the entries that went and the one that did not, exit 1" || bad "undeletable entry" "rc=$RC $OUT $ERR"
 fi
 
@@ -120,6 +120,29 @@ lane; rm -rf "$S"; mkdir -p "$PT/nodir"; add "$PT/nodir"; { [ -f "$S/paths.list"
 lane; for q in 1 2 3 4 5 6 7 8 9 10 11 12; do mkdir -p "$PT/par/$q"; $LC_SH "$LC" add "$L" "$PT/par/$q" >/dev/null 2>&1 & done; wait
 [ "$(sort "$S/paths.list" | uniq | grep -c "^$PT/par/[0-9]*$") $(wc -l <"$S/paths.list" | tr -d ' ')" = "12 12" ] && ok "twelve adds at once: twelve whole lines" || bad "parallel add" "$(cat "$S/paths.list")"
 lc "$L" --delete; { [ "$RC" = 0 ] && [ -z "$(ls "$PT/par")" ] && [ ! -e "$S" ]; } && ok "and all twelve go" || bad "parallel delete" "rc=$RC $OUT $ERR"
+
+# A path that went is off the list: what is made there later is somebody else's. again DESC
+# PATH: somebody else makes it now, and neither a run with --keep nor the last one takes it.
+again() {
+  mkdir -p "$2"; echo theirs >"$2/wip"; lc "$L" --delete --keep; a_rc=$RC; lc "$L" --delete
+  { [ "$a_rc$RC" = 00 ] && [ -f "$2/wip" ] && [ ! -e "$S" ]; } && ok "$1" || bad "$1" "rc=$a_rc/$RC $OUT $ERR"
+}
+lane; mkdir "$PT/probe1"; add "$PT/probe1"; lc "$L" --delete --keep; [ ! -e "$PT/probe1" ] || bad "probe1" "$OUT $ERR"
+again "deleted by us, then made again by somebody else: it stays" "$PT/probe1"
+lane; mkdir "$PT/probe2"; add "$PT/probe2"; rmdir "$PT/probe2"; lc "$L" --delete --keep; said "not there as written: $PT/probe2" || bad "probe2" "$OUT $ERR"
+again "removed by the lane itself and seen gone by a --delete run: the next one there stays" "$PT/probe2"
+lane; mkdir -p "$PT/nest/in"; add "$PT/nest"; add "$PT/nest/in"; lc "$L" --delete --keep
+again "a listed path that went with the dir around it is off the list too" "$PT/nest/in"
+lane; mkdir "$PT/claude-probe"; add "$PT/claude-probe"; lc "$L" --delete --keep
+again "a probe called claude-something is no scratchpad: off the list" "$PT/claude-probe"
+lane; mkdir "$PT/probe3"; add "$PT/probe3"; lc "$L" --delete --keep; mkdir "$PT/probe3"; add "$PT/probe3"; said "recorded: $PT/probe3" || bad "add anew" "$OUT"
+lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/probe3" ]; } && ok "added again after it went: on the list again, and it goes" || bad "add anew" "rc=$RC $OUT $ERR"
+lane; add "$PT/probe4"; lc "$L"; mkdir "$PT/probe4"; lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/probe4" ]; } && ok "a run without --delete takes nothing off the list" || bad "list only marks" "rc=$RC $OUT $ERR"
+
+# The comment of an add could not be filed: the next add files it.
+mkdir "$T/fb"; cp "$LC" "$PLUGIN/scripts/scratch-lib.sh" "$T/fb/"; printf '#!/bin/sh\nexit 1\n' >"$T/fb/board"; chmod +x "$T/fb/board"
+lane; mkdir "$PT/nocomment"; $LC_SH "$T/fb/lane-clean" add "$L" "$PT/nocomment" >/dev/null 2>&1; r=$?; lc add "$L" "$PT/nocomment"
+{ [ "$r$RC" = 10 ] && [ "$(wc -l <"$S/paths.list" | tr -d ' ')" = 1 ] && [ "$(grep -cxF "lane-clean add: $PT/nocomment" "$T/org/todos/$L.md")" = 1 ]; } && ok "add again after its comment failed: files the comment, one line on the list" || bad "add comment later" "rc=$r/$RC $OUT $ERR"
 
 # Text on the todo changes nothing, whatever it looks like. F is a fence.
 F='```'
@@ -252,8 +275,12 @@ tree_line "the tree named before a quoted '## Comments'" "$PT/ws" "$SES$PT/ws/tr
 ## Comments
 x"
 tree_line "only a [PARKED-SESSION: ...] line names the tree" "$PT/ws/tree" "[PARKED-SESSION: uuid=85c03edd name=x cwd=$PT/ws/tree] idle, waiting"
-tree_line "a bullet before the session: line" "$PT/ws/tree" "- $SES$PT/ws/tree"
-tree_line "in quotes, in a sentence" "$PT/ws/tree" "it ran with (cwd=\"$PT/ws/tree\"), see above"
+# Any other line with a cwd= counts by the git tree it is in.
+gt() { wip; git init -q "$PT/ws/tree"; tree_line "$@"; rm -rf "$PT/ws/tree/.git"; }
+gt "a bullet before the session: line" "$PT/ws/tree" "- $SES$PT/ws/tree"
+gt "in quotes, in a sentence" "$PT/ws/tree" "it ran with (cwd=\"$PT/ws/tree\"), see above"
+gt "a dir in the git tree, in a sentence" "$PT/ws" "it ran with cwd=$PT/ws/tree/sub"
+for e in . ": 5 passed" "|" "}"; do gt "'$e' behind it" "$PT/ws/tree" "it ran with cwd=$PT/ws/tree$e"; done
 tree_line "words behind it" "$PT/ws/tree" "$SES$PT/ws/tree resumed"
 if [ -d "$PT/WS" ]; then wip; tree_line "the tree in capitals" "$PT/ws" "$SES$PT/WS/Tree"; else ok "SKIP capitals: this disk tells WS from ws"; fi
 if [ -d "/System/Volumes/Data$PT" ]; then wip; tree_line "the tree by /System/Volumes/Data" "$PT/ws" "$SES/System/Volumes/Data$PT/ws/tree"; else ok "SKIP /System/Volumes/Data: not on this system"; fi
@@ -261,6 +288,10 @@ wip; git init -q "$PT/ws/tree"; tree_line "the cwd is a dir in the git tree, the
 mkdir -p "$PT/w s/t cwd=1"; tree_line "' cwd=' in the name of the tree" "$PT/w s" "$SES$PT/w s/t cwd=1"
 lane; note "$SES$S"; refused "the scratch dir is the lane tree" "lane tree of this todo"
 wip; lane; note "$SES$PT/ws/tree"; add "$PT/ws-2"; lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/ws-2" ] && [ -f "$PT/ws/tree/sub/wip" ]; } && ok "the neighbour of the tree goes" || bad "tree neighbour" "rc=$RC $OUT $ERR"
+
+git init -q "$T/org"; lane; mkdir -p "$PT/claude-$ME/s/1731/scratchpad/x" "$S/probe" "$PT/plain/x"; add "$PT/claude-$ME/s/1731/scratchpad"; add "$PT/plain"
+note "5 passed, cwd=$PT/claude-$ME/s/1731/scratchpad/x and cwd=$S/probe and cwd=$PT/plain/x, the daemon has cwd=/ "; lc "$L" --delete; rm -rf "$T/org/.git"
+{ [ "$RC" = 0 ] && [ ! -e "$PT/claude-$ME/s/1731/scratchpad" ] && [ ! -e "$PT/plain" ] && [ ! -e "$S" ]; } && ok "a cwd= of a probe in a sentence is no lane tree" || bad "cwd of a probe" "rc=$RC $OUT $ERR"
 
 # Another user: id says so, the files are the real user's.
 mkdir -p "$T/bin"; printf '#!/bin/sh\necho %s\n' "$((ME + 1))" >"$T/bin/id"; chmod +x "$T/bin/id"
@@ -332,6 +363,7 @@ OUT=$(env -u HERDR_ORG_ROOT sh -c "env HERDR_ORG_ROOT='$T/org' '$LC' path '$L'")
 OUT=$(env -u HERDR_ORG_ROOT $LC_SH "$LC" path "$L" 2>/dev/null); RC=$?; { [ "$RC" = 2 ] && [ -z "$OUT" ]; } && ok "path without a board: exit 2 and no output" || bad "path unset" "rc=$RC $OUT"
 OUT=$(cd "$T" && HERDR_ORG_ROOT=org $LC_SH "$LC" "$L" --delete 2>&1); RC=$?; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "HERDR_ORG_ROOT relative: exit 2" || bad "relative" "rc=$RC $OUT"
 lc nosuch --delete; yes "no such todo: exit 2" [ "$RC" = 2 ]
+lc path nosuch; { [ "$RC" = 2 ] && [ -z "$OUT" ] && [ ! -e "$T/org/scratch/nosuch" ]; } && ok "path without a todo: exit 2, nothing made" || bad "path nosuch" "rc=$RC $OUT"
 lc add nosuch "$PT/real"; { [ "$RC" = 2 ] && [ ! -e "$T/org/scratch/nosuch" ]; } && ok "add without a todo: exit 2, nothing made" || bad "add nosuch" "rc=$RC $OUT"
 lc add "$L"; yes "add without a path: exit 2" [ "$RC" = 2 ]
 mv "$T/org/todos/$L.md" "$T/moved"; lc "$L" --delete; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "the todo is gone: exit 2, the scratch dir stays" || bad "todo gone" "rc=$RC $OUT"
@@ -344,12 +376,28 @@ lc path ../x; yes "path ../x: exit 2" [ "$RC" = 2 ]
 lc "$L" --delte; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "an unknown flag: exit 2" || bad "flag" "rc=$RC"
 
 echo "--- a delete that fails -------------------------------------------------------"
-lane; mkdir -p "$PT/locked/in"; echo x >"$PT/locked/in/f"; chmod 555 "$PT/locked/in"; add "$PT/locked"
+mode() { ls -ld "$1" | cut -c1-10; }
+# The folder around it is read-only, and that one is outside the path.
+lane; mkdir -p "$PT/locked/in"; echo x >"$PT/locked/in/f"; add "$PT/locked/in"; chmod 555 "$PT/locked"
 lc "$L" --delete
-if [ ! -e "$PT/locked" ]; then ok "SKIP failed delete: this user deletes everything"
-else { [ "$RC" = 1 ] && said "NOT deleted: $PT/locked" && [ -f "$S/paths.list" ] && grep -q "^\[CLEANED: 0 path(s).*NOT deleted: $PT/locked" "$T/org/todos/$L.md"; } && ok "exit 1, said on stderr and in the line; the list stays with it" || bad "failed delete" "rc=$RC $OUT $ERR"; fi
-chmod 755 "$PT/locked/in"
-lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/locked" ]; } && ok "the next run finishes it" || bad "retry" "rc=$RC $OUT $ERR"
+if [ ! -e "$PT/locked/in" ]; then ok "SKIP failed delete: this user deletes everything"
+else { [ "$RC" = 1 ] && said "NOT deleted: $PT/locked/in" && [ -f "$S/paths.list" ] && grep -q "^\[CLEANED: 0 path(s).*NOT deleted: $PT/locked/in" "$T/org/todos/$L.md"; } && ok "exit 1, said on stderr and in the line; the list stays with it" || bad "failed delete" "rc=$RC $OUT $ERR"; fi
+[ "$(mode "$PT/locked")" = dr-xr-xr-x ] && ok "the folder around it keeps its mode" || bad "parent mode" "$(mode "$PT/locked")"
+chmod 755 "$PT/locked"
+lc "$L" --delete; { [ "$RC" = 0 ] && [ ! -e "$PT/locked/in" ]; } && ok "the next run finishes it" || bad "retry" "rc=$RC $OUT $ERR"
+
+# Read-only dirs, as the Go module cache has them.
+ro() { mkdir -p "$1/m@v1/sub"; echo x >"$1/m@v1/sub/f"; ln -s "$T/rodir" "$1/m@v1/link"; chmod -R a-w "$1/m@v1/sub"; chmod a-w "$1/m@v1"; }
+mkdir "$T/rodir"; echo c >"$T/rodir/c"; chmod 555 "$T/rodir"
+lane; ro "$S/gomod"; ro "$PT/gomod"; add "$PT/gomod"; lc "$L" --delete --keep
+{ [ "$RC" = 0 ] && [ ! -e "$S/gomod" ] && [ ! -e "$PT/gomod" ]; } && ok "a tree with read-only dirs goes" || bad "read-only tree" "rc=$RC $OUT $ERR"
+{ [ -f "$T/rodir/c" ] && [ "$(mode "$T/rodir")" = dr-xr-xr-x ]; } && ok "a read-only dir that a link in it points to keeps its mode" || bad "link target mode" "$(mode "$T/rodir")"
+drop
+if [ "$(id -u)" = 0 ]; then ok "SKIP claim at the first try: root needs no second one"; else
+  lane; ro "$PT/gomod"; add "$PT/gomod"; bd create late --title o; during rm "echo 'see $PT/gomod' >>'$T/org/todos/late.md'" --delete
+  { [ "$RC" = 1 ] && said "another todo names it: late.md" && [ -f "$PT/gomod/m@v1/sub/f" ] && [ "$(mode "$PT/gomod/m@v1/sub")" = dr-xr-xr-x ]; } && ok "claimed before the write permission is given: it stays as it is" || bad "claim before chmod" "rc=$RC $OUT $ERR"
+  chmod -R u+w "$PT/gomod"; rm "$T/org/todos/late.md"
+fi
 
 echo "--- --build-dirs ---------------------------------------------------------------"
 G="$T/tree one"; git init -q -b main "$G"; printf 'target/\nnode_modules/\n' >"$G/.gitignore"; echo a >"$G/a"; git -C "$G" add .gitignore a; git -C "$G" commit -q -m x

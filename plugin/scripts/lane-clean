@@ -19,7 +19,9 @@
 # It deletes these three and nothing else:
 #   1. the paths on the lane's list, scratch/SLUG/paths.list, which only `add` writes:
 #      /private/tmp/claude-<own uid>/s/<digits>[/scratchpad], and what lies elsewhere
-#      under /private/tmp (/tmp on a disk without it, Linux).
+#      under /private/tmp (/tmp on a disk without it, Linux). What a --delete run deleted
+#      or found gone is off the list (a `gone` line there): the next thing at that path
+#      stays until `add` records it again. Only the Claude scratchpad stays on it.
 #   2. $HERDR_ORG_ROOT/scratch/SLUG. --keep leaves the evidence in it until ACCEPT:
 #      keep/, review*.diff and gate_*.log; the list stays too. A worker and
 #      dispatch-worker --park pass it, the orchestrator at ACCEPT does not.
@@ -37,19 +39,26 @@
 #   - /private/tmp, claude-<uid> and claude-<uid>/s themselves; anything else of a Claude
 #     session; the files all lanes share (skylence-build*, cc-socks*,
 #     claude-herdr-org-*); a path that holds the board or lies in it
-#   - a path that holds, is or lies in a tree of this lane: each cwd=<path> anywhere on
-#     its todo, and the top of the git tree that path is in
+#   - a path that holds, is or lies in a tree of this lane: the cwd=<path> of a `session:`
+#     or [PARKED-SESSION: line of its todo, and the top of the git tree that any
+#     cwd=<path> on its todo is in
 #   - a path that another todo of the board names, or names a parent or a part of. A
 #     todo with status complete does not count, nor do [CLEANED: ...] lines
 #
 # Right before each delete all of this is checked again. What fails then stays, and the
 # exit code is 1. A path that is gone is no error, so a second --delete does nothing. A
-# link inside a deleted dir goes, its target stays.
+# link inside a deleted dir goes, its target stays. When read-only dirs stop a delete (the
+# Go module cache has them), those in the path get write permission, and it tries again.
 #
 # What it does not see:
 #   - two boards do not know each other: a path that a todo of another board names goes
 #   - --build-dirs on the todo of a reviewer hits the tree of the lane under review,
 #     because that is the reviewer's cwd
+#   - a listed path that the lane removed itself and somebody else made again goes, when
+#     no --delete run came in between
+#   - a tree that the todo names only as `cwd: /x`, `cwd = /x` or `CWD=/x`
+#   - two adds at the same moment: board can lose one of the two comments, the list loses
+#     no path. The same add again files the comment
 #
 # Exit: 0 done or nothing to do, 1 something could not be deleted or filed, 2 refused
 # or usage.
@@ -109,12 +118,11 @@ make_scratch() {
   # The board commits all of its folder on every write; scratch stays out of that.
   [ -f "$ROOT/scratch/.gitignore" ] || echo '*' >"$ROOT/scratch/.gitignore"
 }
-if [ "$CMD" = path ]; then make_scratch; lane_scratch "$SLUG"; exit 0; fi
-
 TODO_F="$ROOT/todos/$SLUG.md"
 { [ -f "$TODO_F" ] && [ -r "$TODO_F" ]; } || die2 "no readable todo $SLUG on the board $ROOT. Nothing deleted."
 # A disk that ignores case finds the todo `a` for the slug `A`.
 grep -qxF -- "id: $SLUG" "$TODO_F" || die2 "$TODO_F has no line 'id: $SLUG', so it is not the todo of this lane. Nothing deleted."
+if [ "$CMD" = path ]; then make_scratch; lane_scratch "$SLUG"; exit 0; fi
 ME=$(id -u)
 case "$ME" in ""|*[!0-9]*) die2 "id -u gives no user id" ;; esac
 
@@ -122,6 +130,19 @@ REFUSED=0; PLAN=""
 refuse() { echo "refused: $1: $2" >&2; REFUSED=1; }
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 listed() { ls -a -- "$1" 2>/dev/null | grep -qxF -- "$2"; }   # DIR has an entry spelled NAME
+
+# The paths on the list, each once, without those whose last line is a gone-line.
+live() {
+  [ ! -e "$LIST" ] || awk '
+    { gone = sub(/^gone /, ""); if (!($0 in on)) p[++k] = $0; on[$0] = !gone }
+    END { for (i = 1; i <= k; i++) if (on[p[i]]) print p[i] }' "$LIST"
+}
+# $1 of the list is not there any more. MARKED=0 when that could not be written down.
+MARKED=1
+went() {
+  case "$1" in "$TMPROOT/claude-$ME/s/"*) return ;; esac
+  [ ! -f "$LIST" ] || printf 'gone %s\n' "$1" >>"$LIST" || { MARKED=0; echo "lane-clean: $1 went, but cannot be taken off $LIST" >&2; }
+}
 
 # The checks below put in WHY what is against a path; empty means nothing is.
 
@@ -181,21 +202,23 @@ elsewhere() {   # NEEDLE [parent]
   [ -z "$e_by" ] || WHY="another todo names it: $(basename -- "$e_by")"
 }
 
-# The dirs that a cwd= anywhere on the todo names, whatever stands before it. What stands
-# behind the path is not known, so each cut at a space, bracket, quote or comma that
-# gives a dir counts, and with it the top of the git tree that dir is in.
+# The trees that a cwd= on the todo names. What stands behind the path is not known, so
+# each cut at a space, bracket, quote or the like that gives a dir counts. Of that dir the
+# top of its git tree counts. The dir itself does so only on the two lines that name the
+# tree of a lane (a + before it): any other line may quote the cwd of a probe.
 own_trees() {
   tr -d '\r' <"$TODO_F" | awk '
     {
+      m = ($0 ~ /^(session: |\[PARKED-SESSION: )/) ? "+" : "-"
       while ((i = index($0, "cwd=")) > 0) {
         $0 = substr($0, i + 4); s = $0; sub(/^["\047`]/, "", s)
         if (s !~ /^\//) continue
-        print s
-        for (j = 2; j <= length(s); j++) if (substr(s, j, 1) ~ /[][ \t"\047`(),;<>]/) print substr(s, 1, j - 1)
+        print m s
+        for (j = 2; j <= length(s); j++) if (substr(s, j) ~ /^([][ \t"\047`(),;<>:|}]|\.([ \t]|$))/) print m substr(s, 1, j - 1)
       }
-    }' | sort -u | while IFS= read -r o_t; do
-    o_t=$(cd -P -- "$o_t" 2>/dev/null && pwd -P) || continue
-    printf '%s\n' "$o_t"
+    }' | sort -u | while IFS= read -r o_l; do
+    o_t=$(cd -P -- "${o_l#?}" 2>/dev/null && pwd -P) || continue
+    case "$o_l" in +*) printf '%s\n' "$o_t" ;; esac
     git -C "$o_t" rev-parse --show-toplevel 2>/dev/null
   done | sort -u
 }
@@ -280,19 +303,30 @@ if [ "$CMD" = add ]; then
   check listed "$p"
   [ -z "$WHY" ] || { refuse "$NEW" "$WHY"; die2 "not recorded"; }
   make_scratch
-  if [ -f "$LIST" ] && grep -qxF -- "$p" "$LIST"; then echo "on the list already: $p"; exit 0; fi
-  # One short write at the end of the file: two at once both land.
-  printf '%s\n' "$p" >>"$LIST" || { echo "lane-clean: cannot write $LIST" >&2; exit 1; }
+  a_did="on the list already"
+  if ! live | grep -qxF -- "$p"; then
+    # One short write at the end of the file: two at once both land.
+    printf '%s\n' "$p" >>"$LIST" || { echo "lane-clean: cannot write $LIST" >&2; exit 1; }
+    a_did=recorded
+  fi
   exists "$p" || echo "not there as written, yet: $p"
-  HERDR_ORG_ROOT=$ROOT "$HERE/board" comment "$SLUG" "lane-clean add: $p" >/dev/null || { echo "lane-clean: $p is on the list, but the comment could not be filed on todo $SLUG" >&2; exit 1; }
-  echo "recorded: $p"
+  if ! grep -qxF -- "lane-clean add: $p" "$TODO_F"; then
+    HERDR_ORG_ROOT=$ROOT "$HERE/board" comment "$SLUG" "lane-clean add: $p" >/dev/null || { echo "lane-clean: $p is on the list, but the comment could not be filed on todo $SLUG" >&2; exit 1; }
+    a_did=recorded
+  fi
+  echo "$a_did: $p"
   exit 0
 fi
 
 # 1. The list. It goes before the scratch dir it lies in.
 if exists "$LIST"; then
   if [ -L "$SCRATCH" ] || [ -L "$LIST" ] || [ ! -f "$LIST" ] || [ ! -r "$LIST" ]; then refuse "$LIST" "it is a link, or no readable file"
-  else while IFS= read -r p || [ -n "$p" ]; do plan listed "$p"; done <"$LIST"; fi
+  else
+    ! grep -qx '' "$LIST" || plan listed ""   # the here-document below would drop it
+    while IFS= read -r p; do [ -z "$p" ] || plan listed "$p"; done <<EOF
+$(live)
+EOF
+  fi
 fi
 
 # 2. The scratch dir: whole, or with --keep one by one what is no evidence.
@@ -330,19 +364,31 @@ fi
 kb() { du -sk -- "$1" 2>/dev/null | awk 'END { print $1 + 0 }'; }
 human() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k / 1048576; else if (k >= 1024) printf "%.1f MB", k / 1024; else printf "%d KB", k }'; }
 still_listed() {   # the first path of the list that is on disk
-  [ ! -e "$LIST" ] || while IFS= read -r s_p || [ -n "$s_p" ]; do ! exists "$s_p" || { printf '%s\n' "$s_p"; break; }; done <"$LIST"
+  live | while IFS= read -r s_p; do ! exists "$s_p" || { printf '%s\n' "$s_p"; break; }; done
 }
 # Delete $2 of class $1; nothing slow comes between a check and its delete. The folder is
 # entered first and has to be the one that was checked: a parent that became a link
-# meanwhile leads nowhere. rm -r does not follow links.
+# meanwhile leads nowhere. rm -r does not follow links, nor does find. When the first rm
+# leaves something, the caller's own dirs in it get write permission, and a second rm
+# follows; each of the three steps has the whole check right before it.
 remove() {
-  check "$1" "$2"
-  if [ "$1" = lane ] && [ -z "$WHY" ]; then
-    s_p=$(still_listed); [ -z "$s_p" ] || WHY="its list has $s_p, which is still there"
-  fi
-  [ -z "$WHY" ] || return 1
-  ( cd -P -- "${2%/*}" 2>/dev/null && [ "$(pwd -P)" = "${2%/*}" ] && rm -rf -- "./${2##*/}" )
-  ! exists "$2"
+  for r_step in try open rm; do
+    check "$1" "$2"
+    if [ "$1" = lane ] && [ -z "$WHY" ]; then
+      s_p=$(still_listed); [ -z "$s_p" ] || WHY="its list has $s_p, which is still there"
+    fi
+    [ -z "$WHY" ] || return 1
+    (
+      cd -P -- "${2%/*}" 2>/dev/null && [ "$(pwd -P)" = "${2%/*}" ] || exit 1
+      case "$r_step" in
+        try) rm -rf -- "./${2##*/}" 2>/dev/null ;;
+        open) find "./${2##*/}" -type d -user "$ME" ! -perm -200 -exec chmod u+w {} + 2>/dev/null; exit 1 ;;
+        rm) rm -rf -- "./${2##*/}" ;;
+      esac
+    ) && return 0
+    exists "$2" || return 0
+  done
+  return 1
 }
 
 # The sizes come first, all of them: du on a big dir takes long.
@@ -350,19 +396,27 @@ SIZES=""
 while IFS="$TAB" read -r kind p; do
   [ -n "$p" ] || continue
   if exists "$p"; then SIZES="$SIZES$(kb "$p")$TAB$kind$TAB$p$NL"
-  else [ "$kind" = lane ] || echo "not there as written: $p"; fi
+  else
+    [ "$kind" = lane ] || echo "not there as written: $p"
+    [ "$DELETE$kind" != 1listed ] || went "$p"
+  fi
 done <<EOF
 $PLAN
 EOF
 
 n=0; total=0; done_txt=""; left=""
 while IFS="$TAB" read -r size kind p; do
-  [ -n "$p" ] && exists "$p" || continue   # it went with a dir before it
+  [ -n "$p" ] || continue
+  if ! exists "$p"; then   # it went with a dir before it
+    [ "$DELETE$kind" != 1listed ] || went "$p"
+    continue
+  fi
   name=$p; [ "$kind" != entry ] || name="scratch/$SLUG/${p##*/}"
   if [ "$DELETE" -eq 1 ]; then
     if ! remove "$kind" "$p"; then
       left="${left:+$left, }$name${WHY:+ ($WHY)}"; echo "NOT deleted: $name${WHY:+: $WHY}" >&2; continue
     fi
+    [ "$kind" != listed ] || went "$p"
     done_txt="${done_txt:+$done_txt, }$name"
   fi
   n=$((n + 1)); total=$((total + size))
@@ -375,8 +429,8 @@ if [ "$DELETE" -eq 0 ]; then
   if [ "$n" -eq 0 ]; then echo "nothing to delete for $SLUG"; else echo "would delete $n path(s), $(human "$total"); --delete does it${stays:+; kept:$stays}"; fi
   exit 0
 fi
-[ -n "$done_txt$left" ] || { echo "nothing to delete for $SLUG"; exit 0; }
+[ -n "$done_txt$left" ] || { echo "nothing to delete for $SLUG"; [ "$MARKED" -eq 1 ]; exit; }
 line="[CLEANED: $n path(s), $(human "$total")]${done_txt:+ $done_txt}${stays:+; kept in $SCRATCH:$stays}${left:+; NOT deleted: $left}"
 echo "$line"
 printf '%s\n' "$line" | HERDR_ORG_ROOT=$ROOT "$HERE/board" comment "$SLUG" --stdin >/dev/null || { echo "lane-clean: the line above could not be filed on todo $SLUG" >&2; exit 1; }
-[ -z "$left" ]
+[ -z "$left" ] && [ "$MARKED" -eq 1 ]
