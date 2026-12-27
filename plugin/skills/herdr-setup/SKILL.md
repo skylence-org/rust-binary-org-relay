@@ -86,6 +86,19 @@ The db is box-wide (`~/.config/herdr/org-relay/relay.db`) BY DESIGN — one
 server serves every org on the box, which is what makes peer-orchestrator
 relay messages deliverable; do not point it at a per-org path.
 
+From 1.12.0 the port serves only programs of the user that runs the daemon: run
+the daemon as the user whose sessions use it. Another account on the box (a CI
+runner, `sudo`) gets 403 with the reason on everything but `/health`, so `/health`
+says ok there too: test with `/status`. Programs of that one user are not told
+apart, each can send and read under any name. The database and the logs next to it
+are 0600. Web pages in that user's browser are kept out: a request with an `Origin`
+header, or a `Host` that is not `localhost`, `127.0.0.1` or `[::1]`, gets 403.
+
+A daemon that exits at once with `not started: the check on who connects does not
+work on this system` tried that check on itself and failed: this version does not
+know this macOS or Linux. `install-daemon` then puts the version before back. Look
+for a newer release.
+
 **Windows, 1.9.5.** `relay-ctl install-daemon` puts the daemon under launchd, and Windows has no counterpart yet: nothing installs, supervises or restarts it there. The plugin ships `bin/org-relay-windows-x64.exe` (x64, static C runtime, so it needs neither Rust nor the Visual C++ redistributable). Start it by hand in a terminal that stays open, on the same box-wide db:
 
 ```powershell
@@ -95,7 +108,7 @@ $env:ORG_RELAY_DB = "$HOME\.config\herdr\org-relay\relay.db"
 & $exe
 ```
 
-It prints `serving MCP on http://127.0.0.1:7431/mcp` and the db path. The client side is the plugin's `.mcp.json`, as above; check the daemon with `curl.exe -s http://127.0.0.1:7431/health`. `ORG_RELAY_DB` is required here: without it the path is built from `HERDR_ORG_ROOT` or `HOME`, PowerShell sets neither, and the daemon exits with `cannot open /.herdr-org/default/relay.db`. The nudge watchdog reports OFF: `nudge-deliver` belongs to the herdr plugin and is not next to this binary, and the watchdog runs it with `/bin/sh`. Measured 2026-12-11 on Windows 11 with the binary built from this tree: started from PowerShell 7 it answers `/health` with `ok`, a Claude Code 2.1.345 session connects through `.mcp.json`, and a `relay_send`, `relay_inbox`, `relay_consume` round trip leaves the queue empty. Not run on Windows: nudges, wakers, `dispatch-worker`.
+It prints `serving MCP on http://127.0.0.1:7431/mcp` and the db path. The client side is the plugin's `.mcp.json`, as above; check the daemon with `curl.exe -s http://127.0.0.1:7431/health`. `ORG_RELAY_DB` is required here: without it the path is built from `HERDR_ORG_ROOT` or `HOME`, PowerShell sets neither, and the daemon exits with `cannot open /.herdr-org/default/relay.db`. Which user connects is not checked on Windows: every user of that machine can read and send messages there, and the daemon says so when it starts. Web pages are refused there too. The nudge watchdog reports OFF: `nudge-deliver` belongs to the herdr plugin and is not next to this binary, and the watchdog runs it with `/bin/sh`. Measured 2026-12-11 on Windows 11 with the binary built from this tree: started from PowerShell 7 it answers `/health` with `ok`, a Claude Code 2.1.345 session connects through `.mcp.json`, and a `relay_send`, `relay_inbox`, `relay_consume` round trip leaves the queue empty. Not run on Windows: nudges, wakers, `dispatch-worker`.
 
 ## S2b Org-waker wiring (legacy: crash-net for pre-relay lanes only)
 
