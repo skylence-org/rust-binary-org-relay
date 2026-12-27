@@ -7,15 +7,17 @@
 #   review-package --slug S --cwd TREE --from F --to T [--base B] [--round N] [--out PATH] [--force]    (delta)
 #
 # Whole PR (round 1, templates/reviewer-brief.md): `git log --oneline B..H`,
-# `git diff --stat B...H`, `git diff -U10 B...H` into /tmp/<slug>_review.diff.
+# `git diff --stat B...H`, `git diff -U10 B...H` into review.diff.
 # THREE dots on both diffs, from the merge base, so a main that moved on never
 # pulls another merged PR's files into the review; two dots on the log.
 # Delta (round 2+, templates/reviewer-delta-brief.md): the same three parts
 # with TWO dots throughout (F..T: the previous round's tip to the fix tip, not
-# the merge base) into /tmp/<slug>_review<N>.diff, N = --round (default 2), so
+# the merge base) into review<N>.diff, N = --round (default 2), so
 # each round's package survives the next. F must be an ancestor of T: after a
 # rebase F..T would drag in whatever the rebase brought, so it is refused
 # (exit 2); compare with `git range-diff`, or re-review the whole PR.
+# The file goes in the lane's scratch dir (1.11.6), $HERDR_ORG_ROOT/scratch/<slug>/,
+# or without HERDR_ORG_ROOT to /tmp/<slug>_review.diff and /tmp/<slug>_review<N>.diff.
 # --out PATH overrides the file; its directory must exist. An existing
 # package is never replaced silently: refused (exit 2) unless --force.
 # Each part is headed by a `# <command>` line.
@@ -45,6 +47,8 @@
 # Prints `<path> <n> lines`. Exit 2 on usage errors and unresolvable refs.
 set -u
 
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/scratch-lib.sh"   # lane_file
 SLUG=""; CWD=""; BASE=""; HEAD_REF=""; FROM=""; TO=""; OUTP=""; ROUND=""; FORCE=0; BASE_GIVEN=0
 
 usage() {
@@ -71,7 +75,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$SLUG" ] || die2 "--slug required"
-printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names /tmp/<slug>_review.diff)"
+printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names the scratch dir of the lane)"
 [ -n "$CWD" ] || die2 "--cwd required"
 [ "$(git -C "$CWD" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || die2 "--cwd '$CWD' is not a git working tree"
 
@@ -79,18 +83,21 @@ if [ -n "$HEAD_REF" ] && [ -n "$FROM$TO" ]; then
   die2 "pass one range: --base/--head (whole PR) or --from/--to (delta), not both"
 elif [ -n "$BASE" ] && [ -n "$HEAD_REF" ]; then
   [ -z "$ROUND" ] || die2 "--round names a delta package (round 2 or later); a whole-PR package is round 1"
-  A=$BASE; B=$HEAD_REF; DIFFDOTS="..."; DEFAULT="/tmp/${SLUG}_review.diff"; KIND="whole PR"; TIPFLAG="--head"
+  A=$BASE; B=$HEAD_REF; DIFFDOTS="..."; DEFAULT="review.diff"; KIND="whole PR"; TIPFLAG="--head"
 elif [ -n "$FROM" ] && [ -n "$TO" ]; then
   ROUND=${ROUND:-2}
   case "$ROUND" in [2-9]|[1-9][0-9]) ;; *) die2 "--round takes a round number of 2 or more (no leading zero), got '$ROUND'" ;; esac
-  A=$FROM; B=$TO; DIFFDOTS=".."; DEFAULT="/tmp/${SLUG}_review${ROUND}.diff"; KIND="delta round $ROUND"; TIPFLAG="--to"
+  A=$FROM; B=$TO; DIFFDOTS=".."; DEFAULT="review${ROUND}.diff"; KIND="delta round $ROUND"; TIPFLAG="--to"
   # The base only classifies merges in the range (MERGES IN A DELTA, header).
   BASE=${BASE:-origin/main}
 else
   die2 "pass --base B --head H (whole PR) or --from F --to T [--base B] (delta)"
 fi
-OUTP=${OUTP:-$DEFAULT}
-[ ! -d "$OUTP" ] || die2 "--out $OUTP is a directory; name the package file (e.g. $OUTP/$(basename -- "$DEFAULT")). Nothing written."
+if [ -z "$OUTP" ]; then
+  [ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" --no-todo >/dev/null || die2 "no scratch dir for $SLUG (above); --out PATH names another place. Nothing written."
+  OUTP=$(lane_file "$SLUG" "$DEFAULT")
+fi
+[ ! -d "$OUTP" ] || die2 "--out $OUTP is a directory; name the package file (e.g. $OUTP/$DEFAULT). Nothing written."
 OUTDIR=$(dirname -- "$OUTP")
 [ -d "$OUTDIR" ] || die2 "the --out directory $OUTDIR does not exist; nothing written"
 

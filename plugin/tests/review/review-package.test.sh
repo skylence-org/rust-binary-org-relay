@@ -19,9 +19,10 @@ TMP=$(mktemp -d)
 SLUG="rptest-$$"
 cleanup() {
   rm -rf "$TMP"
-  for f in "/tmp/${SLUG}_review.diff" "/tmp/${SLUG}_review2.diff" "/tmp/${SLUG}_review3.diff"; do [ -e "$f" ] && ls -la "$f" >/dev/null && rm -f "$f"; done
 }
 trap cleanup EXIT
+export HERDR_ORG_ROOT="$TMP/org"; mkdir "$HERDR_ORG_ROOT"
+SCR="$HERDR_ORG_ROOT/scratch/$SLUG"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
@@ -47,18 +48,34 @@ c c.txt two "feat f2 subject"
 
 echo "--- review-package -------------------------------------------------------"
 rp --slug "$SLUG" --cwd "$R" --base main --head feat
-P="/tmp/${SLUG}_review.diff"
-if [ $RC -eq 0 ] && [ -s "$P" ] && printf '%s' "$OUT" | grep -qF "$P" && printf '%s' "$OUT" | grep -q "$(wc -l <"$P" | tr -d ' ') lines"; then ok "whole PR: /tmp/<slug>_review.diff written, path and line count printed"; else bad "pr package" "rc=$RC out=$OUT err=$ERR"; fi
+P="$SCR/review.diff"
+if [ $RC -eq 0 ] && [ -s "$P" ] && printf '%s' "$OUT" | grep -qF "$P" && printf '%s' "$OUT" | grep -q "$(wc -l <"$P" | tr -d ' ') lines"; then ok "whole PR: review.diff written in the scratch dir of the lane, path and line count printed"; else bad "pr package" "rc=$RC out=$OUT err=$ERR"; fi
 if grep -qF 'git diff --stat main...feat' "$P" && grep -qF 'git diff -U10 main...feat' "$P" && grep -qF 'git log --oneline main..feat' "$P"; then ok "whole PR: THREE dots on both diffs, two dots on the log (named in the package)"; else bad "pr dots" "$(grep '^#' "$P")"; fi
 if grep -q 'b.txt' "$P" && grep -q 'c.txt' "$P" && ! grep -q 'main-only.txt' "$P" && grep -q 'feat f2 subject' "$P" && ! grep -q 'main m1 subject' "$P"; then ok "whole PR: a main that moved on contributes no file and no commit"; else bad "pr content" "$(cat "$P")"; fi
 grep -q '^@@' "$P" && [ "$(grep -c '^ ' "$P")" -ge 0 ] && ok "whole PR: full -U10 diff body present" || bad "pr body" "$(cat "$P")"
 
 rp --slug "$SLUG" --cwd "$R" --from "$F1" --to feat
-P2="/tmp/${SLUG}_review2.diff"
-if [ $RC -eq 0 ] && [ -s "$P2" ] && printf '%s' "$OUT" | grep -qF "$P2" && grep -qF "git diff -U10 $F1..feat" "$P2" && grep -qF "git diff --stat $F1..feat" "$P2" && grep -qF "git log --oneline $F1..feat" "$P2"; then ok "delta: /tmp/<slug>_review2.diff, two dots on the log and both diffs"; else bad "delta package" "rc=$RC out=$OUT err=$ERR head=$(grep '^#' "$P2" 2>/dev/null)"; fi
+P2="$SCR/review2.diff"
+if [ $RC -eq 0 ] && [ -s "$P2" ] && printf '%s' "$OUT" | grep -qF "$P2" && grep -qF "git diff -U10 $F1..feat" "$P2" && grep -qF "git diff --stat $F1..feat" "$P2" && grep -qF "git log --oneline $F1..feat" "$P2"; then ok "delta: review2.diff in the scratch dir, two dots on the log and both diffs"; else bad "delta package" "rc=$RC out=$OUT err=$ERR head=$(grep '^#' "$P2" 2>/dev/null)"; fi
 if grep -q 'c.txt' "$P2" && ! grep -q '^diff --git a/b.txt' "$P2" && grep -q 'feat f2 subject' "$P2" && ! grep -q 'feat f1 subject' "$P2"; then ok "delta: only the commits and files after --from"; else bad "delta content" "$(cat "$P2")"; fi
 rp --slug "$SLUG" --cwd "$R" --from "$M1" --to feat --out "$TMP/offbranch.diff"
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'ancestor' && [ ! -e "$TMP/offbranch.diff" ] && ok "delta: a --from off the branch (not an ancestor of --to) is refused, nothing written" || bad "delta off-branch" "rc=$RC err=$ERR"
+
+# One place for all three scripts, and the old names without a board.
+. "$PLUGIN/scripts/scratch-lib.sh"
+[ "$(lane_file "$SLUG" review.diff)" = "$P" ] && [ "$(sh "$PLUGIN/scripts/lane-clean" path "$SLUG" --no-todo)" = "$SCR" ] && ok "scratch-lib, lane-clean path and review-package name one place" || bad "one place" "$(lane_file "$SLUG" review.diff)"
+[ "$(unset HERDR_ORG_ROOT; lane_file s review.diff; lane_file s review3.diff; lane_file s gate_2.log)" = "/tmp/s_review.diff
+/tmp/s_review3.diff
+/tmp/gate_s_2.log" ] && ok "without HERDR_ORG_ROOT: the /tmp names of before" || bad "old names" "$(unset HERDR_ORG_ROOT; lane_file s review.diff)"
+# review-gate-check reads that package: one that is too big shows in what it says.
+cp "$P" "$TMP/p.keep"; awk 'BEGIN { for (i = 0; i < 9000; i++) print "xxxxxxxxxx" }' >"$P"
+gc() { JEV_CORPUS=0 JEV_DISABLE=1 sh "$PLUGIN/scripts/review-gate-check" "$1" --cwd "$R" --base main --head feat --send-diff 2>&1; }
+case "$(gc "$SLUG") / $(gc "$SLUG-none")" in *exceeds*/*exceeds*) false ;; *exceeds*/*) ;; *) false ;; esac && ok "review-gate-check --send-diff takes the package from there" || bad "gate-check place" "$(gc "$SLUG")"
+cp "$TMP/p.keep" "$P"
+OUT=$(HERDR_ORG_ROOT="$TMP/no-such" $RP_SH "$RP" --slug "$SLUG" --cwd "$R" --base main --head feat 2>&1); RC=$?
+[ $RC -eq 2 ] && [ ! -e "$TMP/no-such" ] && ok "HERDR_ORG_ROOT is no folder: exit 2, nothing written" || bad "no board dir" "rc=$RC out=$OUT"
+rp --slug "$SLUG-o" --cwd "$R" --base main --head feat --out "$TMP/o.diff"
+[ $RC -eq 0 ] && [ ! -e "$SCR-o" ] && ok "with --out no scratch dir is made" || bad "out no scratch" "rc=$RC err=$ERR"
 
 rp --slug "$SLUG" --cwd "$R" --from "$F1" --to feat --out "$TMP/custom.diff"
 [ $RC -eq 0 ] && [ -s "$TMP/custom.diff" ] && printf '%s' "$OUT" | grep -qF "$TMP/custom.diff" && ok "--out overrides the package path" || bad "out" "rc=$RC out=$OUT err=$ERR"
@@ -98,9 +115,9 @@ rp --slug "$SLUG" --cwd "$R2" --from "$OLDTIP" --to feat --out "$TMP/r1.diff"
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'range-diff' && printf '%s' "$ERR" | grep -q 'ancestor' && [ ! -e "$TMP/r1.diff" ] && ok "R1: --from not an ancestor of --to after a rebase: exit 2, names git range-diff, nothing written" || bad "R1 rebased" "rc=$RC err=$ERR"
 rp --slug "$SLUG" --cwd "$R" --from "$F1" --to feat --out "$TMP/no-such-dir/x.diff"
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q 'directory' && ! printf '%s' "$ERR" | grep -q 'merge base' && ok "m5: a missing --out directory is named as such, before any git work" || bad "out dir" "rc=$RC err=$ERR"
-P3="/tmp/${SLUG}_review3.diff"
+P3="$SCR/review3.diff"
 rp --slug "$SLUG" --cwd "$R" --from "$F1" --to feat --round 3
-[ $RC -eq 0 ] && [ -s "$P3" ] && printf '%s' "$OUT" | grep -qF "$P3" && ok "m5b: --round 3 writes /tmp/<slug>_review3.diff" || bad "round 3" "rc=$RC out=$OUT err=$ERR"
+[ $RC -eq 0 ] && [ -s "$P3" ] && printf '%s' "$OUT" | grep -qF "$P3" && ok "m5b: --round 3 writes review3.diff" || bad "round 3" "rc=$RC out=$OUT err=$ERR"
 printf 'round-3 evidence\n' >>"$P3"
 rp --slug "$SLUG" --cwd "$R" --from "$F1" --to feat --round 3
 [ $RC -eq 2 ] && printf '%s' "$ERR" | grep -q -- '--force' && grep -q 'round-3 evidence' "$P3" && ok "m5b: an existing delta package is refused without --force, left as it was" || bad "no overwrite" "rc=$RC err=$ERR"

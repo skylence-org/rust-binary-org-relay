@@ -22,7 +22,8 @@
 # --stat summary are sent. The diff itself is sent only with --send-diff or
 # JEV_SEND_DIFF=1 (set it per repo in .claude/settings.json env when that
 # repo may share source with the vendor); then --package or
-# /tmp/<slug>_review.diff is used when it fits thresholds.max_diff_chars,
+# the lane's review.diff, where review-package puts it, is used when it fits
+# thresholds.max_diff_chars,
 # else the paths-only state. JEV_DISABLE=1 makes every Jev call fail open.
 #   MANDATORY-REVIEW: no merge base between <base> and <head> ... (L10)
 #   MANDATORY-REVIEW: git diff <base>...<head> failed ... (L10)
@@ -37,6 +38,7 @@
 set -u
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/scratch-lib.sh"   # lane_file
 JEV="$HERE/jev"
 [ -x "$JEV" ] || JEV="sh $HERE/jev"
 export JEV_QUESTIONS="${JEV_QUESTIONS:-$HERE/jev-questions.json}"
@@ -97,7 +99,7 @@ fi
 MODE=paths
 STATE=$(jq -nc --arg s "$SLUG" --arg st "$STAT" --argjson p "$PATHS" --argjson c "$SUBJ" '{slug:$s, paths:$p, commit_subjects:$c, diffstat:$st}')
 if [ "$SEND_DIFF" = 1 ]; then
-  [ -n "$PKG" ] || { [ -f "/tmp/${SLUG}_review.diff" ] && PKG="/tmp/${SLUG}_review.diff"; }
+  [ -n "$PKG" ] || PKG=$(lane_file "$SLUG" review.diff)
   if [ -n "$PKG" ] && [ -f "$PKG" ]; then DIFF=$(cat "$PKG"); else DIFF=$(git -C "$CWD" diff -U3 "$BASE...$HEAD" 2>/dev/null); fi
   if [ -n "$DIFF" ] && [ "$(printf '%s' "$DIFF" | wc -c | tr -d ' ')" -le "$MAXC" ]; then
     MODE=diff

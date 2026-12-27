@@ -92,6 +92,8 @@ jobs:
         run: sh plugin/tests/hooks/org-stop-gate.test.sh
       - name: trust-repos suite
         run: sh plugin/tests/setup/trust-repos.test.sh
+      - name: lane-clean suite, under sh and under dash
+        run: sh plugin/tests/clean/lane-clean.test.sh && dash plugin/tests/clean/lane-clean.test.sh
       - name: conduct launch-defaults suite
         run: sh plugin/tests/conduct/conduct.test.sh
       - name: fleet-ctl spawn suite (stubbed herdr)

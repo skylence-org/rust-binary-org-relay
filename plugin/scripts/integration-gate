@@ -25,7 +25,8 @@
 # 3. Runs each --cmd in order through `sh -c` in TREE (default: the lines of
 #    TREE/.herdr-gate, blank and #-comment lines skipped, read from the gated
 #    tree; else `make check` then `make test`), each logged to
-#    /tmp/gate_<slug>_<n>.log, and prints `<cmd> rc=N`. A failing command
+#    gate_<n>.log in the lane's scratch dir, $HERDR_ORG_ROOT/scratch/<slug>/ (1.11.6;
+#    without HERDR_ORG_ROOT /tmp/gate_<slug>_<n>.log), and prints `<cmd> rc=N`. A failing command
 #    also prints its distinct lines matching --- FAIL / FAIL / panic: / not ok
 #    (leading whitespace allowed, so a nested Go subtest is named too).
 #    TRUST BOUNDARY: .herdr-gate and the Makefile come from the gated tree,
@@ -90,6 +91,7 @@
 set -u
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/scratch-lib.sh"   # lane_file
 NL='
 '
 SLUG=""; CWD=""; BASE="origin/main"; CMDS=""; KNOWN=""; NOTIFY=""; COMMENT=0
@@ -117,9 +119,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$SLUG" ] || die2 "--slug required"
-printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names /tmp/gate_<slug>_<n>.log)"
+printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names the scratch dir of the lane)"
 [ -n "$CWD" ] || die2 "--cwd required"
 [ "$(git -C "$CWD" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || die2 "--cwd '$CWD' is not a git working tree"
+[ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" --no-todo >/dev/null || die2 "no scratch dir for the logs of $SLUG (above)"
 cd "$CWD" || die2 "cannot cd to $CWD"
 git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null \
   || die2 "$CWD has tracked modifications; commit or stash them first (the gate never touches uncommitted work)"
@@ -383,7 +386,7 @@ n=0
 while IFS= read -r cmd; do
   [ -n "$cmd" ] || continue
   n=$((n + 1))
-  log="/tmp/gate_${SLUG}_${n}.log"
+  log=$(lane_file "$SLUG" "gate_$n.log")
   sh -c "$cmd" </dev/null >"$log" 2>&1
   rc=$?
   # printf, never echo: a POSIX echo may expand the backslashes in a command.

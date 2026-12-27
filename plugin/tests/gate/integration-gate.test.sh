@@ -20,13 +20,12 @@ TMP=$(mktemp -d)
 SLUG="gatetest-$$"
 cleanup() {
   rm -rf "$TMP"
-  # Only this run's logs: list them, then remove exactly those.
-  for f in /tmp/gate_"${SLUG}"_*.log; do [ -e "$f" ] && ls -la "$f" >/dev/null && rm -f "$f"; done
 }
 trap cleanup EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export HERDR_ORG_ROOT="$TMP/org"
+LOGS="$HERDR_ORG_ROOT/scratch/$SLUG"   # where the gate puts gate_<n>.log
 sh "$PLUGIN/scripts/board" init "$HERDR_ORG_ROOT" >/dev/null 2>&1
 printf 'gate lane\n' >"$TMP/brief.md"
 sh "$PLUGIN/scripts/board" create "$SLUG" --title "gate" --body-file "$TMP/brief.md" >/dev/null 2>&1
@@ -66,7 +65,7 @@ ig_norelay() { OUT=$(PATH="$BASEPATH" $IG_SH "$IG" "$@" 2>"$TMP/err"); RC=$?; ER
 # ig_bg SHELL SIG ARGS...: run the gate in the background, wait until its first
 # command is running (its log exists), send SIG once, collect the exit.
 ig_bg() {
-  local shell=$1 sig=$2 log1="/tmp/gate_${SLUG}_1.log" pid i=0
+  local shell=$1 sig=$2 log1="$LOGS/gate_1.log" pid i=0
   shift 2
   [ -e "$log1" ] && ls -la "$log1" >/dev/null && rm -f "$log1"
   PATH="$STUBBIN:$BASEPATH" "$shell" "$IG" "$@" >"$TMP/bg.out" 2>"$TMP/bg.err" &
@@ -85,7 +84,7 @@ mkrepos r1
 TIP=$(git -C "$TMP/r1" rev-parse HEAD); before=$(snap "$TMP/r1")
 ig --slug "$SLUG" --cwd "$TMP/r1" --cmd true --cmd "test -f b.txt"
 if [ $RC -eq 0 ] && printf '%s' "$OUT" | grep -q '^true rc=0$' && printf '%s' "$OUT" | grep -q '^test -f b.txt rc=0$' && printf '%s' "$OUT" | grep -q "^GATE-DONE $SLUG tip=$TIP merged=none restore=ok failed=0 known=0$" && [ "$(snap "$TMP/r1")" = "$before" ]; then ok "clean pass: rc lines, GATE-DONE merged=none restore=ok, exit 0, tree untouched"; else bad "clean pass" "rc=$RC out=$OUT err=$ERR"; fi
-[ -e "/tmp/gate_${SLUG}_1.log" ] && [ -e "/tmp/gate_${SLUG}_2.log" ] && ok "each command logged to /tmp/gate_<slug>_<n>.log" || bad "logs" "$(ls /tmp/gate_"${SLUG}"_* 2>&1)"
+[ -e "$LOGS/gate_1.log" ] && [ -e "$LOGS/gate_2.log" ] && ok "each command logged to gate_<n>.log in the scratch dir of the lane" || bad "logs" "$(ls "$LOGS" 2>&1)"
 
 : >"$TMP/r1/.skyrift-workspace"
 ig --slug "$SLUG" --cwd "$TMP/r1" --cmd true
@@ -256,7 +255,7 @@ if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^  crash: .*[0-9] Segmentati
 for inner in sh bash dash; do
   command -v "$inner" >/dev/null 2>&1 || { echo "skip child crash under $inner: not installed"; continue; }
   ig --slug "$SLUG" --cwd "$TMP/r21" --cmd "$inner -c './crasher; echo \"--- FAIL: TestFlaky (1.0s)\"'; exit 1" --known-fail 'TestFlaky \('
-  if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^  crash: .*Segmentation fault' && printf '%s\n' "$OUT" | grep -q 'failed=1 known=1$'; then ok "a runner under $inner whose child segfaults (rc 1, known flaky): crash: line, exit 1 ($IG_SH)"; else bad "child crash $inner" "rc=$RC out=$OUT err=$ERR log=$(cat "/tmp/gate_${SLUG}_1.log")"; fi
+  if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^  crash: .*Segmentation fault' && printf '%s\n' "$OUT" | grep -q 'failed=1 known=1$'; then ok "a runner under $inner whose child segfaults (rc 1, known flaky): crash: line, exit 1 ($IG_SH)"; else bad "child crash $inner" "rc=$RC out=$OUT err=$ERR log=$(cat "$LOGS/gate_1.log")"; fi
 done
 ig --slug "$SLUG" --cwd "$TMP/r21" --cmd 'echo "--- FAIL: TestFlaky (1.0s)"; echo "ok 4 - prints Abort trap"; echo "not ok 3 - recovers from Segmentation fault"; echo "--- FAIL: TestBus (0.0s) expected Bus error"; echo "t.go:12: child said: Killed"; exit 1' \
   --known-fail 'TestFlaky \(' --known-fail 'recovers from Segmentation' --known-fail 'TestBus \('
@@ -318,7 +317,7 @@ for shape in inplace merged; do
   else bad "lane branch moved ($shape)" "rc=$RC feat=$(git -C "$R" rev-parse feat) want=$FEAT MV=$MV snap=$(snap "$R") before=$before out=$OUT err=$ERR"; fi
 done
 mkrepos r15; before=$(snap "$TMP/r15"); FEAT=$(git -C "$TMP/r15" rev-parse feat)
-log1="/tmp/gate_${SLUG}_1.log"; [ -e "$log1" ] && ls -la "$log1" >/dev/null && rm -f "$log1"
+log1="$LOGS/gate_1.log"; [ -e "$log1" ] && ls -la "$log1" >/dev/null && rm -f "$log1"
 PATH="$STUBBIN:$BASEPATH" $IG_SH "$IG" --slug "$SLUG" --cwd "$TMP/r15" --cmd 'sleep 2' >"$TMP/bg.out" 2>"$TMP/bg.err" &
 gp=$!; i=0
 while [ ! -e "$log1" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
@@ -442,7 +441,7 @@ echo "--- round 3: the safety net, D2, the verifier's merge check, the hints (I-
 # ig_pre_wait PREFIX SIG ARGS...: the gate with PREFIX first on PATH, in the
 # background; SIG is sent once its first command is running.
 ig_pre_wait() {
-  local pre=$1 sig=$2 log1="/tmp/gate_${SLUG}_1.log" pid i=0
+  local pre=$1 sig=$2 log1="$LOGS/gate_1.log" pid i=0
   shift 2
   [ -e "$log1" ] && ls -la "$log1" >/dev/null && rm -f "$log1"
   PATH="$pre:$STUBBIN:$BASEPATH" $IG_SH "$IG" "$@" >"$TMP/bg.out" 2>"$TMP/bg.err" &
