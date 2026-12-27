@@ -219,7 +219,7 @@ own_trees() {
         $0 = substr($0, i + 4); s = $0; sub(/^["\047`]/, "", s)
         if (s !~ /^\//) continue
         print m s
-        for (j = 2; j <= length(s); j++) if (substr(s, j) ~ /^([][ \t"\047`(),;<>:|}]|\.([ \t]|$))/) print m substr(s, 1, j - 1)
+        for (j = 2; j <= length(s); j++) if (substr(s, j) ~ /^([^A-Za-z0-9._\/-]|[.]+([^A-Za-z0-9._-]|$))/) print m substr(s, 1, j - 1)
       }
     }' | sort -u | while IFS= read -r o_l; do
     o_t=$(cd -P -- "${o_l#?}" 2>/dev/null && pwd -P) || continue
