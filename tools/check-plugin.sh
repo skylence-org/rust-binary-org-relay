@@ -42,7 +42,8 @@ for f in "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief
 need "$SK/herdr-orchestrator/SKILL.md" "--build-dirs --cwd <lane tree>"
 grep -rnE '`(scratch|created|keep): ?(<|`)' "$SK" "$ORG/templates" >/dev/null && err "a skill or template still names a scratch:, created: or keep: line: lane-clean reads none (use lane-clean add, keep/)"
 grep -rnF '$(lane-clean' "$SK" "$ORG/templates" >/dev/null && err "a skill or template builds a path from the bare lane-clean: empty in a skyline shell"
-need "$ORG/scripts/lane-clean" "two boards do not know each other" "on the todo of a reviewer" "No text on a todo makes it delete or keep anything" "of a lane from before \`add\` do nothing"
+need "$ORG/scripts/lane-clean" "two boards do not know each other" "on the todo of a reviewer" "No text on a todo makes it delete or keep anything" "of a lane from before \`add\` do nothing" "no --delete run came in between" "board can lose one of the two comments" "or \`CWD=/x\`"
+need "$SK/herdr-worker/SKILL.md" "path=<scratch dir>/keep/testlog"
 need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
 for f in "$ORG/scripts/conduct" "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"

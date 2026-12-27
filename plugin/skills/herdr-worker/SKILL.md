@@ -58,7 +58,7 @@ Mark sparingly, at lane end or on a hard-won gotcha: `kind=decision|fact` plus `
 
   ```bash
   # one-line status: positional is fine
-  $BOARD comment <slug> "**[PHASE 2 DONE]** 26 passed, 0 failed; command=cargo test -p foo; sha=6fa3b0e; path=<scratch dir>/testlog"
+  $BOARD comment <slug> "**[PHASE 2 DONE]** 26 passed, 0 failed; command=cargo test -p foo; sha=6fa3b0e; path=<scratch dir>/keep/testlog"
 
   # ANYTHING LONGER, or containing a backtick, $, or ! : write the body to a
   # file and pipe it. Never interpolate a long body into a shell string.
