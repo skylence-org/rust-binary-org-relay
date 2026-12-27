@@ -231,9 +231,10 @@
 # pane that does not close, or a name herdr keeps: exit 1, [PARK-FAILED] on the
 # todo, state park-failed. The status is read once more right before the close: an
 # agent that went to work meanwhile keeps its pane (exit 1, [PARK-FAILED], live).
-# Then `lane-clean <todo> --delete --keep` runs (1.11.6): what the verdict needs stays, and
-# so do the build dirs. Not while another agent is on the todo: it may use the same files. A cleanup that did not run, or was
-# refused, is one [CLEAN-SKIPPED: ...] line on the todo; the lane is parked all the same.
+# Then `lane-clean <todo> --delete --keep` runs (1.11.6): what the verdict needs stays,
+# and so do the build dirs. Not while another agent is on the todo: it may use the same
+# files. A cleanup that did not run, or was refused, is one [CLEAN-SKIPPED: ...] line on
+# the todo; the lane is parked all the same.
 #
 # RESUME (1.10.22, marketplace#20): --resume SLUG brings the agent of that todo back
 # with its context: `claude --resume <uuid>` in the lane tree, in a split of the
@@ -1158,11 +1159,11 @@ fi
 # It appears ONCE per pointer: three copies put the replacer pointer over the
 # tty's 1024-byte line limit (LAUNCH BUDGET, header).
 BOARD_CMD="env HERDR_ORG_ROOT=$HERDR_ORG_ROOT $HERE/board"
-BOARD_USE="(minus get, that is your board command in every shell, skyline-routed too; comment ${TODO} \"...\" for milestones)"
+BOARD_USE="(minus get: your board command in every shell; lane-clean for board: your cleanup; comment ${TODO} \"...\" for milestones)"
 LEAD=""
 if [ -z "$PROMPT" ] && [ -n "$RESUME" ]; then
   LEAD="You were parked and are back on todo ${TODO}."
-  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. Your scratch files may be gone. ${RELAY_TXT}"
+  PROMPT="${LEAD} Read the comments on it since you were parked, ${BOARD_CMD} get ${TODO}, and your relay_inbox(agent=\"${NAME}\"), and go on. Your scratch files may be gone; lane-clean for board in that command: your cleanup. ${RELAY_TXT}"
 elif [ -z "$PROMPT" ] && [ -n "$TODO" ] && [ "$REPLACER" -eq 1 ]; then
   case "$BOUNCE_N" in
     "") ROUND_TXT=""; READ_ORDER="and its comment trail, and continue the lane from its last milestone" ;;

@@ -33,6 +33,12 @@ need "$ORG/scripts/conduct" "herdr-agent-org:herdr-orchestrator"
 for f in lane-clean review-package integration-gate review-gate-check; do need "$ORG/scripts/$f" '. "$HERE/scratch-lib.sh"'; done
 need "$ORG/scripts/dispatch-worker" '"$HERE/lane-clean" "$TODO" --delete --keep'
 for f in "$SK/herdr-worker/SKILL.md" "$SK/herdr-replacer/SKILL.md" "$SK/herdr-orchestrator/SKILL.md" "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief.md"; do need "$f" "lane-clean"; done
+# The bare name has no HERDR_ORG_ROOT in a skyline shell: the texts name the form that works.
+for f in "$SK/herdr-worker/SKILL.md" "$SK/herdr-replacer/SKILL.md" "$SK/herdr-orchestrator/SKILL.md"; do need "$f" 'env HERDR_ORG_ROOT=<root> <dir of board>/lane-clean'; done
+for f in "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief.md"; do need "$f" 'your board command with `lane-clean` in the place of `board`' 'never `--build-dirs`'; done
+for f in "$SK/herdr-worker/SKILL.md" "$SK/herdr-orchestrator/SKILL.md" "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief.md"; do need "$f" "line at the margin of another lane's todo"; done
+grep -rnF '$(lane-clean' "$SK" "$ORG/templates" >/dev/null && err "a skill or template builds a path from the bare lane-clean: empty in a skyline shell"
+need "$ORG/scripts/lane-clean" "two boards do not know each other" "on the todo of a reviewer" "a name with a newline"
 need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugin:herdr-agent-org:relay"
 for f in "$ORG/scripts/conduct" "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
