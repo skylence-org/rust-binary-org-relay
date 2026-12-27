@@ -4,6 +4,8 @@
 #
 # Usage:
 #   lane-clean path SLUG        create the lane's scratch dir, with keep/ in it, print it
+#                               (--no-todo behind it, for review-package and
+#                               integration-gate: a SLUG without a todo will do)
 #   lane-clean add SLUG PATH    record what the agent made elsewhere under /private/tmp,
 #                               or its own Claude scratchpad
 #   lane-clean SLUG [--keep] [--build-dirs --cwd TREE]
@@ -82,11 +84,11 @@ usage() {
 }
 die2() { echo "lane-clean: $*" >&2; exit 2; }
 
-CMD=clean; NEW=""; DELETE=0; BUILD=0; TREE=""; KEEP=0
+CMD=clean; NEW=""; NOTODO=0; DELETE=0; BUILD=0; TREE=""; KEEP=0
 case "${1:-}" in
   ""|-h|--help) usage ;;
   --roots) printf 'tmp=%s\nboard=%s\nuid=%s\n' "$TMPROOT" "${HERDR_ORG_ROOT:-}" "$(id -u)"; exit 0 ;;
-  path) [ "$#" -eq 2 ] || usage; CMD=path; SLUG=$2 ;;
+  path) CMD=path; SLUG=${2:-}; case "$#${3:-}" in 2) ;; 3--no-todo) NOTODO=1 ;; *) usage ;; esac ;;
   add) [ "$#" -eq 3 ] || usage; CMD=add; SLUG=$2; NEW=$3 ;;
   *)
     SLUG=$1; shift
@@ -118,11 +120,14 @@ make_scratch() {
   # The board commits all of its folder on every write; scratch stays out of that.
   [ -f "$ROOT/scratch/.gitignore" ] || echo '*' >"$ROOT/scratch/.gitignore"
 }
+do_path() { make_scratch; lane_scratch "$SLUG"; exit 0; }
+[ "$NOTODO" -eq 0 ] || do_path
+
 TODO_F="$ROOT/todos/$SLUG.md"
 { [ -f "$TODO_F" ] && [ -r "$TODO_F" ]; } || die2 "no readable todo $SLUG on the board $ROOT. Nothing deleted."
 # A disk that ignores case finds the todo `a` for the slug `A`.
 grep -qxF -- "id: $SLUG" "$TODO_F" || die2 "$TODO_F has no line 'id: $SLUG', so it is not the todo of this lane. Nothing deleted."
-if [ "$CMD" = path ]; then make_scratch; lane_scratch "$SLUG"; exit 0; fi
+[ "$CMD" != path ] || do_path
 ME=$(id -u)
 case "$ME" in ""|*[!0-9]*) die2 "id -u gives no user id" ;; esac
 

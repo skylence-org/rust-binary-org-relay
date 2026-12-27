@@ -94,7 +94,7 @@ else
   die2 "pass --base B --head H (whole PR) or --from F --to T [--base B] (delta)"
 fi
 if [ -z "$OUTP" ]; then
-  [ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" >/dev/null || die2 "no scratch dir for $SLUG (above); --out PATH names another place. Nothing written."
+  [ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" --no-todo >/dev/null || die2 "no scratch dir for $SLUG (above); --out PATH names another place. Nothing written."
   OUTP=$(lane_file "$SLUG" "$DEFAULT")
 fi
 [ ! -d "$OUTP" ] || die2 "--out $OUTP is a directory; name the package file (e.g. $OUTP/$DEFAULT). Nothing written."

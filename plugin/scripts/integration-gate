@@ -122,7 +122,7 @@ done
 printf '%s' "$SLUG" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || die2 "--slug '$SLUG' must match [A-Za-z0-9][A-Za-z0-9._-]* (it names the scratch dir of the lane)"
 [ -n "$CWD" ] || die2 "--cwd required"
 [ "$(git -C "$CWD" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || die2 "--cwd '$CWD' is not a git working tree"
-[ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" >/dev/null || die2 "no scratch dir for the logs of $SLUG (above)"
+[ -z "${HERDR_ORG_ROOT:-}" ] || "$HERE/lane-clean" path "$SLUG" --no-todo >/dev/null || die2 "no scratch dir for the logs of $SLUG (above)"
 cd "$CWD" || die2 "cannot cd to $CWD"
 git diff --quiet 2>/dev/null && git diff --cached --quiet 2>/dev/null \
   || die2 "$CWD has tracked modifications; commit or stash them first (the gate never touches uncommitted work)"

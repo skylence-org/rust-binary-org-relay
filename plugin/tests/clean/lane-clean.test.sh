@@ -364,6 +364,8 @@ OUT=$(env -u HERDR_ORG_ROOT $LC_SH "$LC" path "$L" 2>/dev/null); RC=$?; { [ "$RC
 OUT=$(cd "$T" && HERDR_ORG_ROOT=org $LC_SH "$LC" "$L" --delete 2>&1); RC=$?; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "HERDR_ORG_ROOT relative: exit 2" || bad "relative" "rc=$RC $OUT"
 lc nosuch --delete; yes "no such todo: exit 2" [ "$RC" = 2 ]
 lc path nosuch; { [ "$RC" = 2 ] && [ -z "$OUT" ] && [ ! -e "$T/org/scratch/nosuch" ]; } && ok "path without a todo: exit 2, nothing made" || bad "path nosuch" "rc=$RC $OUT"
+lc path nosuch-2 --no-todo; { [ "$RC" = 0 ] && [ "$OUT" = "$T/org/scratch/nosuch-2" ] && [ -d "$OUT/keep" ]; } && ok "path --no-todo, for the two scripts: makes it" || bad "path --no-todo" "rc=$RC $OUT $ERR"
+lc path nosuch --no-tod; { [ "$RC" = 2 ] && [ ! -e "$T/org/scratch/nosuch" ]; } && ok "path with another flag: exit 2, nothing made" || bad "path flag" "rc=$RC $OUT"
 lc add nosuch "$PT/real"; { [ "$RC" = 2 ] && [ ! -e "$T/org/scratch/nosuch" ]; } && ok "add without a todo: exit 2, nothing made" || bad "add nosuch" "rc=$RC $OUT"
 lc add "$L"; yes "add without a path: exit 2" [ "$RC" = 2 ]
 mv "$T/org/todos/$L.md" "$T/moved"; lc "$L" --delete; { [ "$RC" = 2 ] && [ -f "$S/log" ]; } && ok "the todo is gone: exit 2, the scratch dir stays" || bad "todo gone" "rc=$RC $OUT"

@@ -63,7 +63,7 @@ rp --slug "$SLUG" --cwd "$R" --from "$M1" --to feat --out "$TMP/offbranch.diff"
 
 # One place for all three scripts, and the old names without a board.
 . "$PLUGIN/scripts/scratch-lib.sh"
-[ "$(lane_file "$SLUG" review.diff)" = "$P" ] && [ "$(sh "$PLUGIN/scripts/lane-clean" path "$SLUG")" = "$SCR" ] && ok "scratch-lib, lane-clean path and review-package name one place" || bad "one place" "$(lane_file "$SLUG" review.diff)"
+[ "$(lane_file "$SLUG" review.diff)" = "$P" ] && [ "$(sh "$PLUGIN/scripts/lane-clean" path "$SLUG" --no-todo)" = "$SCR" ] && ok "scratch-lib, lane-clean path and review-package name one place" || bad "one place" "$(lane_file "$SLUG" review.diff)"
 [ "$(unset HERDR_ORG_ROOT; lane_file s review.diff; lane_file s review3.diff; lane_file s gate_2.log)" = "/tmp/s_review.diff
 /tmp/s_review3.diff
 /tmp/gate_s_2.log" ] && ok "without HERDR_ORG_ROOT: the /tmp names of before" || bad "old names" "$(unset HERDR_ORG_ROOT; lane_file s review.diff)"
