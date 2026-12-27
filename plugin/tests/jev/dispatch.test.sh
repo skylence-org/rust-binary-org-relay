@@ -1404,7 +1404,7 @@ HERDR_STUB_PANES=$(lst panes "$(pn w1:p5 "$T: $T")" "$(pn w1:p6 "rev-$T: $T")") 
 [ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && [ -f "$SCR/log" ] && [ "$(cl '^\[CLEAN-SKIPPED: .*an agent is on this todo in pane w1:p6')" = 1 ] && ok "CL3 another agent on the todo: no cleanup, one line says so" || bad "CL3 other agent" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
 lane lane-k4; scr; rm -f "$SCR/review.diff"; mkdir "$SCR/ro"; echo x >"$SCR/ro/f"; chmod 555 "$SCR/ro"
 HERDR_STUB_AGENTS=$AL dw --park $T; chmod 755 "$SCR/ro" 2>/dev/null
-[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && { [ ! -e "$SCR/ro" ] || [ "$(cl '^\[CLEANED: 0 path.*NOT deleted') $(cl CLEAN-SKIPPED)" = "1 0" ]; } && ok "CL4 a cleanup that fails: parked, one line on the todo" || bad "CL4 failed" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
+[ $RC -eq 0 ] && [ "$(tsv "$I" 7)" = parked ] && { [ ! -e "$SCR/ro" ] || [ "$(cl '^\[CLEANED: 1 path(s), .* scratch/lane-k4/log; NOT deleted: scratch/lane-k4/ro') $(cl CLEAN-SKIPPED)" = "1 0" ]; } && ok "CL4 a cleanup that fails: parked, one line on the todo" || bad "CL4 failed" "rc=$RC err=$ERR todo=$(sh "$PLUGIN/scripts/board" get $T | tail -5)"
 # Q1: a worker and a reviewer on ONE todo, both orders.
 for T in two-a two-b; do
   bd create "$T" --title t --body-file "$TMP/brief.md"
