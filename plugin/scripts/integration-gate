@@ -146,15 +146,15 @@ report() {
   fi
 }
 
-# agent_rows: herdr's agent list as pane, name, status, cwd and foreground_cwd,
-# tab separated, "-" for what herdr left out. Fails when herdr is missing, has
-# not answered within about 2 s or gives no agent list. It answers into a file:
-# a $( ) would also wait for a child of herdr that keeps the pipe.
 # disk_path DIR: the folder with the case that is on disk, or nothing. Not
 # real_dir of pane-lib.sh: the pwd -P of bash 3.2 (sh on macOS) keeps the case
 # that was typed.
 disk_path() { case "$1" in /*) CDPATH='' cd -- "$1" 2>/dev/null && /bin/pwd -P ;; *) return 1 ;; esac; }
 
+# agent_rows: herdr's agent list as pane, name, status, cwd and foreground_cwd,
+# tab separated, "-" for what herdr left out. Fails when herdr is missing, has
+# not answered within about 2 s or gives no agent list. It answers into a file:
+# a $( ) would also wait for a child of herdr that keeps the pipe.
 agent_rows() {
   ar_out=$(mktemp) || return 1
   "$HERDR" agent list </dev/null >"$ar_out" 2>/dev/null &
