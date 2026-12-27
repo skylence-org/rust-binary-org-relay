@@ -70,8 +70,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # macos-latest needs up to 20 minutes (19.7 measured), ubuntu-latest 15.
-    timeout-minutes: 30
+    # macos-latest needed up to 20 minutes (19.7 measured), ubuntu-latest 15, both before
+    # the lane-sweep suite (2 x 2.3 minutes on a Mac).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: plugin wiring (jev twin vs the marketplace core plugin)
@@ -94,6 +95,8 @@ jobs:
         run: sh plugin/tests/setup/trust-repos.test.sh
       - name: lane-clean suite, under sh and under dash
         run: sh plugin/tests/clean/lane-clean.test.sh && dash plugin/tests/clean/lane-clean.test.sh
+      - name: lane-sweep suite, under sh and under dash
+        run: sh plugin/tests/clean/lane-sweep.test.sh && dash plugin/tests/clean/lane-sweep.test.sh
       - name: conduct launch-defaults suite
         run: sh plugin/tests/conduct/conduct.test.sh
       - name: fleet-ctl spawn suite (stubbed herdr)

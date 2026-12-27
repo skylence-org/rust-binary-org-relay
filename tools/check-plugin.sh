@@ -30,7 +30,7 @@ need "$SK/herdr-orchestrator/SKILL.md" "TIER-GAUGE" "review-gate-check" "TIER BY
 need "$SK/herdr-worker/SKILL.md" "BULK LANE"
 need "$ORG/scripts/conduct" "herdr-agent-org:herdr-orchestrator"
 # One source for the place of a lane's files (1.11.6), and the doctrine that uses it.
-for f in lane-clean review-package integration-gate review-gate-check; do need "$ORG/scripts/$f" '. "$HERE/scratch-lib.sh"'; done
+for f in lane-clean lane-sweep review-package integration-gate review-gate-check; do need "$ORG/scripts/$f" '. "$HERE/scratch-lib.sh"'; done
 need "$ORG/scripts/dispatch-worker" '"$HERE/lane-clean" "$TODO" --delete --keep'
 for f in "$SK/herdr-worker/SKILL.md" "$SK/herdr-replacer/SKILL.md" "$SK/herdr-orchestrator/SKILL.md" "$ORG/templates/reviewer-brief.md" "$ORG/templates/reviewer-delta-brief.md"; do need "$f" "lane-clean"; done
 # The bare name has no HERDR_ORG_ROOT in a skyline shell: the texts name the form that works.
@@ -48,7 +48,7 @@ need "$ORG/skills/herdr-setup/SKILL.md" 'herdr-agent-org/*/scripts(N/om)' "plugi
 for f in "$ORG/scripts/conduct" "$ORG/scripts/fleet-ctl" "$ORG/skills/herdr-setup/SKILL.md"; do
   grep -qF 'herdr-agent-org-claude' "$f" && err "$f still names the pre-fork plugin herdr-agent-org-claude"
 done
-for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/scripts/trust-repos" "$ORG/scripts/lane-clean" "$ORG/bin/org-relay"; do
+for f in "$ORG/scripts/jev" "$ORG/scripts/tier-gauge" "$ORG/scripts/review-gate-check" "$ORG/scripts/dispatch-worker" "$ORG/scripts/trust-repos" "$ORG/scripts/lane-clean" "$ORG/scripts/lane-sweep" "$ORG/bin/org-relay"; do
   [ -x "$f" ] || err "$f is not executable"
 done
 # Every role skill is a plain plugin skill (herdr-agent-org:<name>), one copy:
