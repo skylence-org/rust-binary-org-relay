@@ -2,7 +2,7 @@
 //! Unix only: on Windows the port checks nothing and files have no mode.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -59,9 +59,13 @@ impl Relay {
 
     /// With a umask that takes nothing away, so that a file is private only when
     /// the daemon makes it so.
-    fn start(mut self) -> Relay {
+    fn start(self) -> Relay {
+        self.start_after("umask 000")
+    }
+
+    fn start_after(mut self, first: &str) -> Relay {
         let child = Command::new("/bin/sh")
-            .args(["-c", "umask 000; exec \"$0\"", BIN])
+            .args(["-c", &format!("{first}; exec \"$0\""), BIN])
             .env("ORG_RELAY_PORT", self.port.to_string())
             .env("ORG_RELAY_DB", self.dir.join("relay.db"))
             .env("ORG_RELAY_NUDGE", "0")
@@ -216,6 +220,80 @@ fn files_that_others_can_read_are_put_right_at_the_start() {
     assert!(size("audit.jsonl") < 1000, "a new one");
     assert_eq!(relay.mode("audit.jsonl"), 0o600);
     assert_eq!(relay.mode("audit.jsonl.1"), 0o600);
+}
+
+/// SQLite keeps -wal and -shm where the file is, not where the link is.
+#[test]
+fn a_linked_database_is_private_where_it_really_is() {
+    for is_there in [true, false] {
+        let relay = Relay::new();
+        std::fs::create_dir(relay.dir.join("real")).unwrap();
+        let real = relay.dir.join("real/relay.db");
+        // From the folder of the link once, and as a whole path once.
+        let to = match is_there {
+            true => PathBuf::from("real/relay.db"),
+            false => real.clone(),
+        };
+        std::os::unix::fs::symlink(to, relay.dir.join("relay.db")).unwrap();
+        let files = ["real/relay.db", "real/relay.db-wal", "real/relay.db-shm"];
+        let old = is_there.then(|| {
+            let db = rusqlite::Connection::open(&real).unwrap();
+            db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+                .unwrap();
+            db.execute_batch("CREATE TABLE old (x)").unwrap();
+            files.map(|file| relay.set_mode(file, 0o644));
+            db
+        });
+
+        let relay = relay.start();
+        // SQLite removes -wal and -shm when nobody has the database open.
+        let db = old.unwrap_or_else(|| rusqlite::Connection::open(&real).unwrap());
+        let count = "SELECT COUNT(*) FROM messages";
+        let _: usize = db.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!(relay.send("b").0, 200);
+        for file in files {
+            let mode = relay.mode(file);
+            assert_eq!(mode, 0o600, "{file}, there before: {is_there}: {mode:o}");
+        }
+        assert_eq!(relay.queued("b"), 1);
+        assert_eq!(relay.mode("audit.jsonl"), 0o600, "next to the link");
+    }
+}
+
+/// 256 is what launchd gives. Perl holds the connections, because this process may
+/// have no more than 256 files itself.
+#[test]
+fn three_hundred_idle_connections_do_not_shut_the_daemon() {
+    // -S: without it the shell lowers the hard limit too, for good.
+    let relay = Relay::new().start_after("umask 000; ulimit -S -n 256");
+    let hold = r#"
+        $| = 1;
+        for (1..300) {
+            my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$ARGV[0]", Timeout => 5) or last;
+            push @all, $c;
+        }
+        print scalar(@all), "\n";
+        <STDIN>;
+    "#;
+    let mut holder = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -S -n 1024; exec perl -MIO::Socket::INET -e \"$0\" \"$1\"",
+        ])
+        .args([hold, &relay.port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut held)
+        .unwrap();
+    let served = held.trim() == "300" && relay.http("GET", "/status", "", "").0 == 200;
+    // Its input ends, and so does it.
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+    assert!(served, "{} connections", held.trim());
 }
 
 #[test]

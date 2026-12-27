@@ -1,11 +1,41 @@
-//! What the operating system is asked for the check on the local port (peer.rs).
-//! The only module with `unsafe`: main.rs denies it everywhere else.
+//! What the operating system is asked for the check on the local port (peer.rs),
+//! and for the files that its connections take. The only module with `unsafe`:
+//! main.rs denies it everywhere else.
 #![allow(unsafe_code)]
 
 /// The effective uid of this process.
 pub fn euid() -> u32 {
     // SAFETY: geteuid takes nothing, touches no memory of ours and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Files this process may have open. launchd gives it 256, and a connection takes
+/// two until its verdict (peer.rs), so 130 idle ones shut everybody out. Not more
+/// than this either: it is also what limits how many strangers can stand in line
+/// for a lookup before a client of ours, which waits 2 s.
+const OPEN_FILES: libc::rlim_t = 1024;
+
+/// Raise the soft limit to OPEN_FILES, or to the hard limit when that is lower.
+/// A limit that is higher already stays.
+pub fn raise_open_files() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer is to a rlimit of ours, which the kernel fills in.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wanted = OPEN_FILES.min(limit.rlim_max);
+    if limit.rlim_cur >= wanted {
+        return Ok(());
+    }
+    limit.rlim_cur = wanted;
+    // SAFETY: the pointer is to a rlimit of ours, which the kernel only reads.
+    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 #[cfg(target_os = "macos")]

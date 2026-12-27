@@ -109,8 +109,9 @@ should not need an MCP handshake: `GET /health` ("ok") and `GET /status`
 
 **Who can use the local port (1.12.0):** programs of the user that runs the
 daemon. 127.0.0.1 is open to every user of a machine, so before the first request
-of a connection the daemon asks the system which process holds the other end:
-libproc on macOS, `/proc/net/tcp` on Linux. Another user gets 403 with the reason,
+of a connection the daemon asks the system about the other end: on macOS which
+process holds it (libproc), on Linux which user made it (`/proc/net/tcp`). Another
+user gets 403 with the reason,
 nothing is queued or read, and the audit stream gets a `local_refused` line (20 a
 minute at most, the next line says how many were left out). When the system gives
 no answer, that is a no too. `/health` is open to all. No token, nothing to set up.
@@ -139,6 +140,11 @@ What it does not do:
 - A client that closes its connection right after sending, without waiting for the
   answer, can be gone before the daemon looks. Then its message is refused.
 - `sudo curl ...` comes from root, which is another user.
+- On macOS a connection counts as yours while a program of yours holds it. One that
+  takes over sockets from other users and keeps them lets those users in.
+- It does not ask who made the database. One that another user put there first is
+  used as it is, and that user can read it. So `ORG_RELAY_DB` belongs in a folder
+  that only you can write to.
 
 The database with its `-wal` and `-shm`, the JSONL streams with their backups and
 `relay-observability.json` are readable by that user only (0600), from the moment

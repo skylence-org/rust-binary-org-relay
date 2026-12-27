@@ -389,6 +389,28 @@ pub fn db_path() -> String {
     format!("{root}/relay.db")
 }
 
+/// The file that `db_path` leads to. SQLite puts -wal and -shm next to that one
+/// when `db_path` is a link, also a link to a file that is not there yet.
+#[cfg(unix)]
+fn db_file() -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::from(db_path());
+    // Links can go round in a circle; the kernel gives up after 32 or 40.
+    for _ in 0..40 {
+        if let Ok(file) = std::fs::canonicalize(&path) {
+            return file;
+        }
+        let Ok(to) = std::fs::read_link(&path) else {
+            break;
+        };
+        // From the folder of the link, unless it is a whole path.
+        path.pop();
+        path.push(to);
+    }
+    path
+}
+#[cfg(not(unix))]
+use db_path as db_file;
+
 /// For a file that only this user may read, from its first moment on.
 #[cfg_attr(windows, allow(unused_mut))]
 fn private() -> std::fs::OpenOptions {
@@ -404,9 +426,12 @@ fn private() -> std::fs::OpenOptions {
 #[cfg(unix)]
 pub fn make_private() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let db = db_path();
     let mut files = vec![cfg_path()];
-    files.extend(["", "-wal", "-shm"].map(|end| std::path::PathBuf::from(format!("{db}{end}"))));
+    files.extend(["", "-wal", "-shm"].map(|end| {
+        let mut file = db_file().into_os_string();
+        file.push(end);
+        std::path::PathBuf::from(file)
+    }));
     for stream in ["audit", "access", "nudge"] {
         files.push(obs_dir().join(format!("{stream}.jsonl")));
         // Rotation moves the last backup one further.
@@ -435,11 +460,12 @@ pub fn open_db() -> rusqlite::Result<Connection> {
     // SQLite makes a new database as the umask says, and gives -wal and -shm the
     // mode of the database. So a new one is made here. It stays open: see
     // make_private for what closing it would do.
+    let file = db_file();
     #[cfg(unix)]
-    if let Ok(new) = private().write(true).create_new(true).open(db_path()) {
+    if let Ok(new) = private().write(true).create_new(true).open(&file) {
         std::mem::forget(new);
     }
-    let conn = Connection::open(db_path())?;
+    let conn = Connection::open(file)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     // WAL: concurrent readers during a writer (async handlers + watchdog).
     let _ = conn.pragma_update(None, "journal_mode", "WAL");

@@ -244,6 +244,10 @@ async fn main() {
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(7431);
     #[cfg(not(windows))]
+    if let Err(e) = sys::raise_open_files() {
+        eprintln!("org-relay: the limit for open files stays as it is: {e}");
+    }
+    #[cfg(not(windows))]
     if let Err(why) = peer::self_check(peer::held_by) {
         eprintln!(
             "org-relay: not started: the check on who connects does not work on this system \
