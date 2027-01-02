@@ -1,0 +1,16 @@
+#!/bin/sh
+# conduct on Windows: runs scripts/conduct of the installed herdr-agent-org
+# plugin under Git Bash. conduct.cmd next to this file calls it from PowerShell
+# and cmd; from Git Bash it runs as is. Copy both to a folder on PATH once
+# (herdr-setup S3).
+#
+# The plugin cache path carries the plugin version, so the scripts dir is
+# looked up on every start, newest mtime first. That is the rule of the zsh
+# block in herdr-setup S3, and a plugin update needs no second copy.
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+dir=$(ls -td "$cfg"/plugins/cache/*/herdr-agent-org/*/scripts 2>/dev/null | head -n 1)
+if [ -z "$dir" ]; then
+  echo "conduct: herdr-agent-org is not installed under $cfg/plugins/cache" >&2
+  exit 127
+fi
+exec "$dir/conduct" "$@"

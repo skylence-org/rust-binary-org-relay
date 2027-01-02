@@ -1,0 +1,423 @@
+#!/bin/sh
+# build-slot: machine-wide compile serializer (one build at a time).
+# Usage: build-slot cargo clippy --all-targets -- -D warnings
+#        build-slot --priority REASON <command> [args...]
+#        build-slot --quick <command> [args...]
+#        build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ...
+# mkdir-style lock, interoperable with skyline_run's lock_path on the same dir.
+# A lock taken through lock_path holds the pid of the skyline daemon: it looks alive
+# as long as the daemon runs, also when its command hangs or left a child behind.
+# The first waiter names the pid, age and command of the holder, and says it again
+# every 10 minutes once the lock is older than BUILD_SLOT_STALE.
+# Callers get the slot in arrival order (the ticket queue below), apart from the
+# two flags that follow.
+#
+# --priority REASON is for release workflows and for what the operator names,
+# and nothing else. The call gets the slot before every normal caller that
+# waits, priority callers in their own arrival order. It never stops the build
+# that holds the slot. REASON ([A-Za-z0-9][A-Za-z0-9._-]*, for example
+# release-0.7.1) is written into the call's ticket. Not with --worker-check.
+#
+# --quick is for work that ends within about 2 minutes. The call queues as if it
+# had arrived BUILD_SLOT_QUICK_HEAD seconds earlier (7200): before every normal
+# caller that has waited less than that, behind every priority caller, quick
+# callers in their own arrival order. So a normal call can be overtaken until it
+# has waited 2 hours, and never after that. Nothing checks the claim beforehand:
+# when a quick command ran longer than BUILD_SLOT_QUICK_CAP seconds (180), it gets
+# one line on stderr at its end and one line in
+# ${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-quick.<uid>.log: the time, the seconds
+# it ran, the pid of build-slot, the last directory name of its working directory,
+# and the program with its first argument, both without their directories. It is
+# never stopped for it, and one that is killed or never ends is not in the log.
+# Both settings are plain numbers of seconds, the first at most 86400 (exit 2).
+# Not with --priority, and not with --worker-check, which keeps its normal place.
+# Nothing may run beside the command or between the lock and the command for this:
+# a watcher did, and could leave the whole machine waiting (PR 62 review).
+#
+# --worker-check (L7 amendment PROPOSAL, 0.1.11; dropped by reverting its
+# commits, command in the README): the ONE compile-only check a lane worker may run on its own crate
+# before [DONE]. Only `cargo check ...` or `cargo clippy ...` are accepted;
+# anything that runs tests (`test`, `nextest`, `--tests` with `test`), builds
+# artifacts (`build`, `run`, `bench`) or is not cargo is refused (exit 2). It
+# queues on the same lock as every gate build, so one compile still runs at a
+# time machine-wide, and it runs ONCE per lane and round. No flag is round 1,
+# the original pass. --bounce N (1-4, the N of [BOUNCE N/3] and of
+# dispatch-worker --bounce N; 4 = the escalation) is round N+1, so the number
+# in a bounce is the number to pass (#37). --round N names the round itself;
+# both together are refused (exit 2). A second call for the same --lane and
+# round is refused (exit 3; marker in
+# ${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-<lane>-r<round>), also
+# when two calls queued on the slot together (the marker is re-tested once
+# the lock is held, review M4). Tests stay orchestrator-only.
+#
+# In a GitHub job (GITHUB_ACTIONS=true) a call that waits gives up its place
+# once its job is gone: a cancel stops the shell of the step and leaves
+# build-slot behind in the queue (marketplace #21). Watched is every process
+# from this shell up to the runner's job process (Runner.Worker), so build-slot
+# may be started by a script, make or a subshell of the step, which has to wait
+# for it. When one of them gets another parent while the call waits, because the
+# one above it ended, the call leaves. A process that ps leaves out is no verdict.
+# What happens above Runner.Worker, to the service of the runner, does not count.
+# Not seen: without a Runner.Worker above it (a container job sees only its own
+# processes, another runner program has another name) only the parent is watched.
+# A ps that does not take these options (Git Bash, busybox) never gives a verdict,
+# and a parent that is gone before build-slot starts leaves nothing to watch: such
+# a call waits on.
+# Outside a job a parent that is gone means nothing, waiters are started
+# detached on purpose. A build that already holds the slot is never stopped.
+#
+# Exit codes: the command's own, or 2 usage or a refused command, 3 the lane's
+# --worker-check is spent, 4 the lock was displaced, 5 the GitHub job of a
+# waiting call is gone, 130 and 143 INT and TERM while waiting. Where build-slot
+# itself exits, the command never ran.
+set -u
+# What to watch in a GitHub job, as child:parent links from this shell up to the
+# nearest Runner.Worker, or only the link to the parent when there is none. Read
+# before anything else can take time. Parent already 1: it was gone before this
+# line, or never there, and nothing can be told from it.
+# comm is a full path on macOS and is cut at 15 characters on Linux. It can hold
+# any byte: without LC_ALL=C the awk of macOS stops at a name that is not UTF-8.
+job_table() { ps -A -ww -o pid=,ppid=,comm= 2>/dev/null; }
+JOB_LINKS=""
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$PPID" != 1 ]; then
+  JOB_LINKS="$$:$PPID"
+  jtable=$(job_table) && jlinks=$(printf '%s\n' "$jtable" | LC_ALL=C awk -v own="$JOB_LINKS" -v parent="$PPID" '
+    { pid = $1; up[pid] = $2; sub(/.*[ \/]/, ""); if ($0 == "Runner.Worker") worker[pid] = 1 }
+    END {
+      links = own
+      for (p = parent; p > 1 && (p in up); p = up[p]) {
+        if (p in worker) { print links; exit }
+        links = links " " p ":" up[p]
+      }
+      print own
+    }') && JOB_LINKS=${jlinks:-$JOB_LINKS}
+fi
+LOCK="${BUILD_SLOT_LOCK:-/tmp/skylence-build.lock}"
+STALE="${BUILD_SLOT_STALE:-7200}"
+WORKER=0; LANE=""; ROUND=1; HAS_ROUND=0; BOUNCE=""; HAS_BOUNCE=0; PRIO=""; REASON=""; BS_QUICK=""
+USAGE="usage: build-slot [--priority REASON | --quick] <command> [args...] | build-slot --worker-check --lane SLUG [--bounce N | --round N] cargo check|clippy ..."
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --worker-check) WORKER=1; shift ;;
+    --lane) [ "$#" -ge 2 ] || { echo "build-slot: --lane needs a value" >&2; exit 2; }; LANE=$2; shift 2 ;;
+    --round) [ "$#" -ge 2 ] || { echo "build-slot: --round needs a value" >&2; exit 2; }; ROUND=$2; HAS_ROUND=1; shift 2 ;;
+    --bounce) [ "$#" -ge 2 ] || { echo "build-slot: --bounce needs a value" >&2; exit 2; }; BOUNCE=$2; HAS_BOUNCE=1; shift 2 ;;
+    --priority) [ "$#" -ge 2 ] || { echo "build-slot: --priority needs a reason" >&2; exit 2; }; PRIO=1; REASON=$2; shift 2 ;;
+    --quick) BS_QUICK=1; shift ;;
+    -h|--help) echo "$USAGE"; echo "--quick is for work that ends within about 2 minutes: it goes before every normal call that has waited less than 2 hours. A command that ran longer than 3 minutes is not stopped, but reported at its end and logged as misclassified."; echo "In a GitHub job a waiting call leaves the queue when a process between it and the runner's job process (Runner.Worker) is gone: exit 5, nothing ran. Without a Runner.Worker above it, as in a container, only its parent is watched; a ps that does not take these options never gives a verdict."; exit 0 ;;   # it used to queue for the slot as a command
+    *) break ;;
+  esac
+done
+[ "$#" -ge 1 ] || { echo "$USAGE" >&2; exit 2; }
+case " $* " in
+  *nextest*) echo "build-slot: cargo-nextest is OPERATOR-ONLY (banned 2026-06-06, froze the machine); not running it" >&2; exit 2 ;;
+esac
+if [ -n "$PRIO" ]; then
+  [ "$WORKER" -eq 0 ] || { echo "build-slot: --priority is not for --worker-check; a lane check is never a priority build" >&2; exit 2; }
+  # tr, not grep: grep -E would accept a value with one matching line.
+  case "$REASON" in ''|[._-]*) false ;; *) [ "$(printf '%s' "$REASON" | LC_ALL=C tr -cd 'A-Za-z0-9._-')" = "$REASON" ] ;; esac || { echo "build-slot: --priority takes a reason like release-0.7.1 ([A-Za-z0-9][A-Za-z0-9._-]*), got '$REASON'" >&2; exit 2; }
+fi
+if [ -n "$BS_QUICK" ]; then
+  [ -z "$PRIO" ] || { echo "build-slot: --quick is not for --priority, which goes first already; pass one of the two" >&2; exit 2; }
+  [ "$WORKER" -eq 0 ] || { echo "build-slot: --quick is not for --worker-check; a lane check keeps its normal place" >&2; exit 2; }
+  # A leading zero would make it octal. The test fails for a number that is too big.
+  QHEAD="${BUILD_SLOT_QUICK_HEAD:-7200}"; QCAP="${BUILD_SLOT_QUICK_CAP:-180}"
+  case "$QHEAD" in *[!0-9]*|0?*) false ;; *) [ "$QHEAD" -le 86400 ] 2>/dev/null ;; esac || { echo "build-slot: BUILD_SLOT_QUICK_HEAD takes a number of seconds, at most 86400, got '$QHEAD'" >&2; exit 2; }
+  case "$QCAP" in *[!0-9]*|0?*) false ;; *) [ "$QCAP" -ge 0 ] 2>/dev/null ;; esac || { echo "build-slot: BUILD_SLOT_QUICK_CAP takes a number of seconds, got '$QCAP'" >&2; exit 2; }
+fi
+MARKER=""
+if [ "$WORKER" -eq 1 ]; then
+  printf '%s' "$LANE" | LC_ALL=C grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "build-slot: --worker-check needs --lane <slug> (the lane todo slug)" >&2; exit 2; }
+  if [ "$HAS_BOUNCE" -eq 1 ]; then
+    [ "$HAS_ROUND" -eq 0 ] || { echo "build-slot: --bounce N already means round N+1; pass --bounce or --round, not both" >&2; exit 2; }
+    case "$BOUNCE" in [1-4]) ROUND=$((BOUNCE + 1)) ;; *) echo "build-slot: --bounce takes the bounce number, 1 to 4, got '$BOUNCE'" >&2; exit 2 ;; esac
+  fi
+  case "$ROUND" in [1-9]|[1-9][0-9]) ;; *) echo "build-slot: --round takes a round number, got '$ROUND'" >&2; exit 2 ;; esac
+  [ "$1" = cargo ] || { echo "build-slot: --worker-check runs cargo check or cargo clippy only, not '$1' (L7)" >&2; exit 2; }
+  case "${2:-}" in
+    check|clippy) ;;
+    *) echo "build-slot: --worker-check runs cargo check or cargo clippy only, not 'cargo ${2:-}'; tests and builds stay with the orchestrator's gate (L7)" >&2; exit 2 ;;
+  esac
+  for a in "$@"; do
+    case "$a" in test|build|run|bench) echo "build-slot: --worker-check refuses '$a' in the args; compile-only (L7)" >&2; exit 2 ;; esac
+  done
+  MARKER="${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-worker-${LANE}-r${ROUND}"
+  if [ -e "$MARKER" ]; then
+    echo "build-slot: lane $LANE already ran its one --worker-check for round $ROUND ($(cat "$MARKER" 2>/dev/null)); report it, the orchestrator's gate does the rest (L7)" >&2
+    exit 3
+  fi
+fi
+announced=0; said=0
+# Who holds the lock (pid $1): once, and every 10 minutes while the lock is older than
+# STALE. judge leaves it to a holder that is alive at any age, so somebody has to look.
+say_waiting() {
+  wnow=$(date +%s); wmt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null) || wmt=$wnow
+  if [ "$announced" -ne 0 ]; then
+    [ $((wnow - wmt)) -gt "$STALE" ] && [ $((wnow - said)) -ge "${BUILD_SLOT_TEST_REPEAT:-600}" ] || return 0
+  fi
+  # Program and first argument without their directories, nothing after them: the line
+  # ends up in the log of a GitHub job, and the arguments can name a home path.
+  who=$(ps -o etime= -o command= -p "$1" 2>/dev/null | LC_ALL=C awk 'NF > 1 { p = $2; sub(/.*\//, "", p); a = $3; sub(/.*\//, "", a); print "running for " $1 ": " substr(p (a == "" ? "" : " " a), 1, 160) }')
+  echo "build-slot: ${BS_QUICK:+quick call, }waiting for $LOCK, $(((wnow - wmt) / 60)) min old (held by pid ${1:-unknown}${who:+, $who})" >&2
+  announced=1; said=$wnow
+}
+# Arrival order. Waiters used to race for the slot every 5 s, so who ran next
+# was chance: a CI job waited 35 min while callers that arrived 26 min after
+# it ran (measured 2026-12-23). Each caller drops a ticket named
+# <arrival epoch>.<pid> in $QUEUE and touches it on every poll; only the
+# caller whose ticket sorts first among the fresh ones takes the lock. A
+# ticket not touched for TICKET_TTL seconds belongs to a caller that is gone
+# and is skipped. The queue only orders callers: mutual exclusion is still the
+# mkdir lock and the O_EXCL pid file below, so a copy of this script without
+# the queue, or skyline_run's lock_path, still interoperates and just does not
+# wait its turn. No writable queue dir: no ordering, as before.
+QUEUE="${BUILD_SLOT_QUEUE:-$LOCK.queue}"
+TICKET_TTL="${BUILD_SLOT_TICKET_TTL:-30}"
+TICKET=""
+mkdir "$QUEUE" 2>/dev/null && chmod 1777 "$QUEUE" 2>/dev/null   # every user of the box queues here
+CLAIM="$LOCK.claim.$(id -u)"; CLAIMED=""
+# The claim (see claim) names its owner. A caller releases it or relies on it
+# only while it is the owner: another caller may have judged it aged and removed
+# it meanwhile.
+mine() { [ "$(cat "$CLAIM" 2>/dev/null)" = "$$" ]; }
+unclaim() { [ -z "$CLAIMED" ] || ! mine || rm -f "$CLAIM"; CLAIMED=""; }
+trap '[ -z "$TICKET" ] || rm -f "$TICKET"; unclaim' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+# A priority ticket is 0<arrival epoch>.<pid>: it sorts before every normal one,
+# also for the copies of this script that already queue (1.10.15 on), and holds
+# the reason. A normal ticket is empty.
+# A quick ticket is <arrival epoch - BUILD_SLOT_QUICK_HEAD>.<pid>, a name like any
+# normal one, and holds the word quick. No copy of this script reads a time out
+# of a name (they compare names, and age is the mtime), so older copies in the
+# queue give it the same place.
+if [ -n "$BS_QUICK" ]; then REASON=quick; t="$QUEUE/$(($(date +%s) - $QHEAD)).$$"
+else t="$QUEUE/${PRIO:+0}$(date +%s).$$"; fi
+( set -C; printf '%s' "$REASON" > "$t" ) 2>/dev/null && TICKET=$t
+[ -z "$PRIO" ] || [ -z "$TICKET" ] || echo "build-slot: queued with priority ($REASON)" >&2
+# 0 when no fresh ticket sorts before ours, or there is no queue.
+my_turn() {
+  [ -n "$TICKET" ] || return 0
+  touch "$TICKET" 2>/dev/null || return 0   # queue dir gone: no ordering
+  qnow=$(date +%s)
+  for q in $(LC_ALL=C ls "$QUEUE" 2>/dev/null); do
+    [ "$QUEUE/$q" = "$TICKET" ] && return 0
+    qmt=$(stat -c %Y "$QUEUE/$q" 2>/dev/null || stat -f %m "$QUEUE/$q" 2>/dev/null) || continue
+    [ $((qnow - qmt)) -le "$TICKET_TTL" ] && return 1
+    rm -f "$QUEUE/$q" 2>/dev/null   # stale; a ticket of another user stays (sticky dir) and is skipped
+  done
+  return 0
+}
+# A caller reads, judges and moves the lock only while it owns the claim of its
+# user (#48): callers that are not first may reclaim too (see overdue), and two
+# of them must not act on the same dead pid (#23). The claim is an O_EXCL file
+# next to the lock. Its name holds the uid, so a claim left by a killed caller
+# can always be removed by the callers it stops; that happens after TICKET_TTL
+# seconds. This removal is not atomic with the age check and can hit a fresh
+# claim, or that of a suspended caller, so reclaim checks the owner once more.
+claim() {
+  # Parent dir not writable: no claim can be made, and no lock can be moved.
+  [ -w "$(dirname "$LOCK")" ] || return 0
+  ( set -C; echo $$ > "$CLAIM" ) 2>/dev/null && { CLAIMED=1; return 0; }
+  cmt=$(stat -c %Y "$CLAIM" 2>/dev/null || stat -f %m "$CLAIM" 2>/dev/null) || return 1
+  [ $(($(date +%s) - cmt)) -le "$TICKET_TTL" ] || rm -f "$CLAIM"
+  return 1
+}
+# 0 when process $1 started more than a minute after a lock of $2 seconds old was
+# made: not its holder, the pid was used again. No etime from ps: 1.
+reused() {
+  page=$(ps -o etime= -p "$1" 2>/dev/null | awk -F'[-:]' 'NF > 1 { print $NF + 60 * $(NF - 1) + (NF > 2 ? 3600 * $(NF - 2) : 0) + (NF > 3 ? 86400 * $(NF - 3) : 0) }')
+  [ -n "$page" ] && [ $((page + 60)) -lt "$2" ]
+}
+# Sets VERDICT for the current lock, whose pid file read $1: dead, stale or live.
+# A holder that ps shows alive keeps its lock whatever the age: the lock also ages
+# while the Mac sleeps, and builds longer than STALE exist. Age decides only when
+# ps cannot tell, or when the pid was used again.
+judge() {
+  VERDICT=live; alive=""
+  # ps, not kill -0: kill -0 on a pid of another user fails with EPERM, so a
+  # live holder of another user (the CI runner) read as dead. One call asks for
+  # both pids: a ps that does not show this shell either is broken and says
+  # nothing about the holder, and two calls can fail apart (#50).
+  # Two forms, because Cygwin's ps (Git Bash) has no -o and exits 1. When the
+  # first does not show this shell, one `ps -e` is judged the same way, alone.
+  # The PID of its lines is the first all-digit field: Cygwin can put a status
+  # letter before it, and has other pids after it.
+  if [ -n "$1" ]; then
+    seen=" $(ps -o pid= -p "$1" -p $$ 2>/dev/null | tr -s ' \n' '  ') "
+    case "$seen" in
+      *" $$ "*) ;;
+      *) all=$(ps -e 2>/dev/null) || all=""   # it failed: the table can be cut off before the holder's row
+         seen=" $(printf '%s\n' "$all" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { printf "%s ", $i; break } }') " ;;
+    esac
+    case "$seen" in *" $1 "*) alive=1 ;; *" $$ "*) VERDICT=dead; return 0 ;; esac
+  fi
+  # GNU first: GNU `stat -f` is --file-system and SUCCEEDS with a multi-line
+  # filesystem report, so a BSD-first chain never fell back on Linux and the
+  # age check below died on "Illegal number" (CI ubuntu, 2026-11-30).
+  # A lock that comes back between the two calls gets that report and exit 1
+  # from the second: the age is then 0, not the report (#50).
+  now=$(date +%s); mt=$(stat -c %Y "$LOCK" 2>/dev/null || stat -f %m "$LOCK" 2>/dev/null) || mt=$now
+  # A pid-less lock older than the grace is nobody's (#24 m2): the holder died
+  # between mkdir and the pid write, or a reclaimer moved the dir back empty.
+  # `dead` with an empty pid, not `stale` (that re-tests STALE and puts it back).
+  if [ -z "$1" ] && [ $((now - mt)) -gt "${BUILD_SLOT_PIDLESS_GRACE:-30}" ]; then VERDICT=dead; return 0; fi
+  [ $((now - mt)) -gt "$STALE" ] || return 0
+  [ -n "$alive" ] && ! reused "$1" $((now - mt)) || VERDICT=stale
+}
+# 0 when a queued caller sees the same dead or stale lock as on its previous
+# pass. The callers ahead had a full poll to clear it and did not, so they
+# cannot: it is the lock dir of another user in sticky /tmp (#48). This caller
+# may be the one that can. It reclaims out of turn, then waits its turn.
+SUSPECT=""
+overdue() {
+  opid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  was=$SUSPECT; SUSPECT=""
+  judge "$opid"
+  [ "$VERDICT" != live ] || return 1
+  SUSPECT="$VERDICT $opid"
+  [ "$SUSPECT" = "$was" ]
+}
+# Reclaim ONLY the lock instance that was judged dead or stale (#23). Between
+# reading a holder's pid and acting on it, that holder can release normally
+# and another waiter can take the slot with a fresh lock; a bare rm -rf then
+# deletes that live lock and two callers run at once. So the lock is renamed
+# aside atomically, the moved instance is re-checked (the same pid it was
+# judged by, and for a stale one still past the TTL), and a lock that turns
+# out live is put back. When it cannot be put back (the slot was taken again
+# meanwhile), this call stops loudly and never runs (exit 4). Same mkdir lock
+# and pid file as before, so skyline_run's lock_path still interoperates.
+reclaim() {
+  aside="$LOCK.reclaim.$$"
+  # Claim lost while this caller was slow: what it read may be outdated.
+  if [ -n "$CLAIMED" ] && ! mine; then sleep 1; return 0; fi
+  if ! mv "$LOCK" "$aside" 2>/dev/null; then
+    # Already gone: retry mkdir at once. Still there: it is not ours to move
+    # (sticky /tmp, lock dir of another user), so wait like any other caller.
+    # Without the sleep this loop spun: 10 waiters at ~14% CPU each, load 30,
+    # while a build of another user held the slot (measured 2026-12-23).
+    if [ -e "$LOCK" ]; then
+      [ "$announced" -eq 2 ] || echo "build-slot: cannot reclaim $LOCK (judged $1, pid ${2:-none}): it belongs to another user. The next build-slot call of that user (1.10.16 or later) clears it within about 10 s, also while it is queued; or clear it by hand (sudo rm -rf $LOCK)." >&2
+      announced=2
+      unclaim
+      sleep 5
+    fi
+    return 0
+  fi
+  [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_MOVE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_MOVE"
+  apid=$(cat "$aside/pid" 2>/dev/null || true)
+  if [ "$apid" = "$2" ]; then
+    if [ "$1" = dead ]; then rm -rf "$aside"; return 0; fi
+    anow=$(date +%s); amt=$(stat -c %Y "$aside" 2>/dev/null || stat -f %m "$aside" 2>/dev/null) || amt=$anow
+    if [ $((anow - amt)) -gt "$STALE" ]; then rm -rf "$aside"; return 0; fi
+  fi
+  # A live lock was moved aside: put it back.
+  if [ ! -e "$LOCK" ] && mv "$aside" "$LOCK" 2>/dev/null && [ ! -e "$aside" ] && [ ! -e "$LOCK/$(basename "$aside")" ]; then
+    return 0
+  fi
+  echo "build-slot: reclaim race (#23): a LIVE lock (pid ${apid:-none}) was moved aside from $LOCK and could not be put back because the slot was taken again; NOT running. Inspect $aside (or $LOCK/$(basename "$aside")) and $LOCK by hand." >&2
+  exit 4
+}
+# Ends this call when its GitHub job is gone: one of the JOB_LINKS does not hold
+# any more. The EXIT trap removes the ticket and the claim. $PPID never changes in
+# a running shell, so ps has to say who the parents are now. A ps that fails or
+# does not show this shell with its parent is no verdict.
+leave_if_job_gone() {
+  [ -n "$JOB_LINKS" ] || return 0
+  jtable=$(job_table) || return 0
+  broken=$(printf '%s\n' "$jtable" | LC_ALL=C awk -v links="$JOB_LINKS" -v self=$$ '
+    $2 ~ /^[0-9]+$/ { up[$1] = $2 }
+    END {
+      if (!(self in up)) exit
+      n = split(links, link, " ")
+      for (i = 1; i <= n; i++) {
+        split(link[i], l, ":")
+        if (!(l[1] in up)) continue   # when it ended, the one below it has another parent
+        if (up[l[1]] != l[2]) { print "the parent of process " l[1] " was " l[2] ", is " up[l[1]]; exit }
+      }
+    }')
+  [ -n "$broken" ] || return 0
+  echo "build-slot: the GitHub job that started this call is gone ($broken); leaving the queue, NOT running" >&2
+  exit 5
+}
+# The slot is held only once THIS shell created the pid file with O_EXCL
+# (noclobber). A mkdir alone is not trusted: on ubuntu-26.04 CI, whose mkdir
+# is uutils coreutils 0.10.0, two waiters that woke together both got exit 0
+# from `mkdir` on the same path and both ran (measured 2026-11-30, 3 of 3
+# replays); the O_EXCL open is the kernel's
+# and lets exactly one through. A waiter that loses it waits like any other.
+queued=0
+while :; do
+  leave_if_job_gone
+  if my_turn; then
+    # Test hook (marketplace #21): widen the window between the poll and the lock.
+    [ -n "${BUILD_SLOT_TEST_PAUSE_BEFORE_LOCK:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_BEFORE_LOCK"
+    leave_if_job_gone
+    [ -z "$BS_QUICK" ] || start=$(date +%s)   # here, because nothing is added once the lock is taken
+    mkdir "$LOCK" 2>/dev/null && ( set -C; echo $$ > "$LOCK/pid" ) 2>/dev/null && break
+  else
+    # Not first: leave the lock alone, unless it is dead and the callers ahead
+    # did not clear it. Queued callers used to race each other over a dead lock
+    # (#23; two waiting builds ended with exit 4 on 2026-12-22 and 2026-12-23);
+    # overdue and the claim keep them apart.
+    [ "$queued" -eq 1 ] || echo "build-slot: ${BS_QUICK:+quick call, }queued behind earlier callers in $QUEUE" >&2
+    queued=1
+    overdue || { sleep 5; continue; }
+  fi
+  claim || { sleep 1; continue; }   # another caller of this user is looking right now
+  pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  # Test hook (#23): widen the read->reclaim window so a suite can pin the
+  # interleaving (tests/gate/build-slot-lock.test.sh). Unset: no pause.
+  [ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_READ:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_READ"
+  judge "$pid"
+  if [ "$VERDICT" != live ]; then
+    reclaim "$VERDICT" "$pid"
+    unclaim
+    continue
+  fi
+  unclaim
+  say_waiting "$pid"
+  sleep 5
+done
+[ -z "$TICKET" ] || rm -f "$TICKET"   # holding the slot: the next ticket is first now
+echo $$ > "$LOCK/pid" 2>/dev/null
+# Test hook (#26): widen the window between the pid write and the guard below.
+[ -n "${BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE:-}" ] && sleep "$BUILD_SLOT_TEST_PAUSE_AFTER_PIDWRITE"
+# Guard (#26): a reclaimer may have removed or replaced the lock dir in the
+# open-to-write window. Unless the pid file names THIS shell, the slot is not
+# ours: stop before running (exit 4).
+[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] || { echo "build-slot: lock $LOCK was displaced right after it was taken (#26); NOT running" >&2; exit 4; }
+# Release ONLY an owned lock (#24 m1): if this lock was displaced (reclaim race,
+# exit 4 path) and another caller now holds the slot, its live lock stays.
+trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"' EXIT INT TERM
+# The marker is re-tested and written once the slot is held: a refused or
+# abandoned wait never spends the lane's one check, and of two calls that
+# queued together only the first to hold the lock runs (review M4).
+if [ -n "$MARKER" ]; then
+  if [ -e "$MARKER" ]; then
+    echo "build-slot: lane $LANE already ran its one --worker-check for round $ROUND ($(cat "$MARKER" 2>/dev/null)) while this call waited for the slot; report it, the orchestrator's gate does the rest (L7)" >&2
+    exit 3
+  fi
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$MARKER"
+fi
+# In braces, so that the shell has read to the end before the command runs: this
+# file may be replaced meanwhile.
+{ "$@"
+rc=$?
+[ -n "$BS_QUICK" ] || exit "$rc"
+# From here on no INT or TERM: the trap above would release the lock while the line
+# below is at it, and that line would then take the next caller's lock away.
+trap '' INT TERM PIPE
+# As in the trap; a function here would shadow a command of that name in "$@".
+[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
+# The slot is free. What follows may fail or take its time, the exit code stays:
+# a stderr that nobody reads any more must not end this shell either. Then bash 3.2
+# keeps the line it could not write and adds it to the next output, stdout or the
+# log. So each line has a subshell of its own, whose stdout is stderr.
+ran=$(($(date +%s) - start))
+[ "$ran" -gt "$QCAP" ] || exit "$rc"
+( exec >&2; echo "build-slot: this --quick command ran $ran s, more than $QCAP s, so it was not quick; call it without --quick" )
+# /tmp is shared: a FIFO there would block, a symlink lead to another file.
+QLOG="${BUILD_SLOT_MARKERS:-/tmp}/skylence-build-quick.$(id -u).log"; arg=${2:-}
+what=$(printf '%s %s %s' "${PWD##*/}" "${1##*/}" "${arg##*/}" | LC_ALL=C tr -c '[:print:]' '?' | cut -c1-200)
+{ [ ! -L "$QLOG" ] && { [ -f "$QLOG" ] || [ ! -e "$QLOG" ]; } &&
+  ( printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${ran}s pid $$ $what" >> "$QLOG" ) 2>/dev/null; } || ( exec >&2; echo "build-slot: cannot log that in $QLOG" )
+exit "$rc"; }
