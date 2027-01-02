@@ -267,7 +267,7 @@ Exports made INSIDE a Claude session die with that shell call: each tool call st
 
 ```bash
 # inside Herdr, in the pane shell:
-conduct <org-name>                 # doctrinal launch built in: injects --model opus --effort high --autocompact 1m with the advisor off (explicit flags win; an empty CONDUCT_MODEL/CONDUCT_EFFORT/CONDUCT_AUTOCOMPACT suppresses)
+conduct <org-name>                 # doctrinal launch built in: injects --model opus --effort high --autocompact 300k with the advisor off (explicit flags win; an empty CONDUCT_MODEL/CONDUCT_EFFORT/CONDUCT_AUTOCOMPACT suppresses)
 conduct <org-name> --model sonnet  # further args pass through to claude and override the injected defaults
 ```
 

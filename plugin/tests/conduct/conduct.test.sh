@@ -37,7 +37,7 @@ runargs() {
 }
 
 run
-[ "$ARGS" = "--autocompact 1m --effort high --model opus" ] && ok "bare conduct: --model opus --effort high --autocompact 1m" || bad "defaults" "args=$ARGS"
+[ "$ARGS" = "--autocompact 300k --effort high --model opus" ] && ok "bare conduct: --model opus --effort high --autocompact 300k" || bad "defaults" "args=$ARGS"
 [ "$ENVL" = "advisor_off=1" ] && ok "bare conduct: advisor tool off in the env" || bad "advisor off" "$ENVL"
 printf '%s' "$ARGS" | grep -q opusplan && bad "opusplan" "args=$ARGS" || ok "no opusplan"
 
@@ -45,21 +45,21 @@ runargs --model fable --effort=xhigh --autocompact 500k --resume
 [ "$ARGS" = "--model fable --effort=xhigh --autocompact 500k --resume" ] && ok "explicit --model/--effort/--autocompact win, nothing injected twice" || bad "explicit" "args=$ARGS"
 
 runargs --advisor fable
-[ "$ARGS" = "--autocompact 1m --effort high --model opus --advisor fable" ] && [ "$ENVL" = "advisor_off=" ] && ok "explicit --advisor: kept, env var not set" || bad "explicit advisor" "args=$ARGS env=$ENVL"
+[ "$ARGS" = "--autocompact 300k --effort high --model opus --advisor fable" ] && [ "$ENVL" = "advisor_off=" ] && ok "explicit --advisor: kept, env var not set" || bad "explicit advisor" "args=$ARGS env=$ENVL"
 
 run CONDUCT_ADVISOR=fable
-[ "$ARGS" = "--advisor fable --autocompact 1m --effort high --model opus" ] && [ "$ENVL" = "advisor_off=" ] && ok "CONDUCT_ADVISOR=fable: advisor injected, env var not set" || bad "env advisor" "args=$ARGS env=$ENVL"
+[ "$ARGS" = "--advisor fable --autocompact 300k --effort high --model opus" ] && [ "$ENVL" = "advisor_off=" ] && ok "CONDUCT_ADVISOR=fable: advisor injected, env var not set" || bad "env advisor" "args=$ARGS env=$ENVL"
 
 run CONDUCT_EFFORT= CONDUCT_AUTOCOMPACT=
 [ "$ARGS" = "--model opus" ] && ok "empty CONDUCT_EFFORT / CONDUCT_AUTOCOMPACT: no injection" || bad "suppress" "args=$ARGS"
 
 run ORGCLAUDE_MODEL=sonnet
-[ "$ARGS" = "--autocompact 1m --effort high --model sonnet" ] && ok "ORGCLAUDE_MODEL fallback honored" || bad "fallback" "args=$ARGS"
+[ "$ARGS" = "--autocompact 300k --effort high --model sonnet" ] && ok "ORGCLAUDE_MODEL fallback honored" || bad "fallback" "args=$ARGS"
 
 # The injected window also rides CLAUDE_CODE_AUTO_COMPACT_WINDOW: a mod (the
 # status-bar HUD) can read the env but never the launch flag.
 run
-[ "$ACW" = "acw=1m" ] && ok "bare conduct: CLAUDE_CODE_AUTO_COMPACT_WINDOW=1m beside --autocompact 1m" || bad "acw default" "$ACW"
+[ "$ACW" = "acw=300k" ] && ok "bare conduct: CLAUDE_CODE_AUTO_COMPACT_WINDOW=300k beside --autocompact 300k" || bad "acw default" "$ACW"
 run CONDUCT_AUTOCOMPACT=600k
 [ "$ARGS" = "--autocompact 600k --effort high --model opus" ] && [ "$ACW" = "acw=600k" ] && ok "CONDUCT_AUTOCOMPACT=600k: flag and env agree" || bad "acw override" "args=$ARGS $ACW"
 runargs --autocompact 500k
@@ -83,13 +83,13 @@ POINTER="You are this org's conductor. Invoke the herdr-agent-org:herdr-orchestr
 argv() { sed -n '5,$p' "$TMP/out" | tr '\n' ' '; }
 
 runargs --orient
-[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [--model] [opus] [$POINTER] " ] && ok "--orient: the whole pointer is ONE argument, after the injected flags" || bad "orient" "argv=$(argv)"
+[ "$(argv)" = "[--autocompact] [300k] [--effort] [high] [--model] [opus] [$POINTER] " ] && ok "--orient: the whole pointer is ONE argument, after the injected flags" || bad "orient" "argv=$(argv)"
 runargs --orient --model fable
-[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient --model fable: the explicit model wins" || bad "orient model" "argv=$(argv)"
+[ "$(argv)" = "[--autocompact] [300k] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient --model fable: the explicit model wins" || bad "orient model" "argv=$(argv)"
 runargs --model fable --orient
-[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient works after other args and never reaches claude" || bad "orient last" "argv=$(argv)"
+[ "$(argv)" = "[--autocompact] [300k] [--effort] [high] [$POINTER] [--model] [fable] " ] && ok "--orient works after other args and never reaches claude" || bad "orient last" "argv=$(argv)"
 run
-[ "$(argv)" = "[--autocompact] [1m] [--effort] [high] [--model] [opus] " ] && ok "no --orient: no prompt" || bad "no orient" "argv=$(argv)"
+[ "$(argv)" = "[--autocompact] [300k] [--effort] [high] [--model] [opus] " ] && ok "no --orient: no prompt" || bad "no orient" "argv=$(argv)"
 
 for flag in --resume --resume=abc -r --continue -c; do
   rm -f "$TMP/out"
