@@ -11,7 +11,7 @@
 # because exec replaces this process and the child inherits it. Nothing needs to
 # leak back into the caller, so no function, no `source`, no dotfile logic.
 #
-#   conduct binary-skyline             conduct that org (injects the doctrinal defaults: --model opus --effort high --autocompact 1m, advisor off)
+#   conduct binary-skyline             conduct that org (injects the doctrinal defaults: --model opus --effort high --autocompact 300k, advisor off)
 #   conduct xve-be --model fable       an explicit --model/--effort/--autocompact/--advisor wins over the injected default
 #   conduct binary-skybox --resume     resume the last session instead of a new one
 #   conduct binary-skyline --orient    start a new session with the orchestrator pointer as its first prompt
@@ -117,14 +117,17 @@ fi
 
 # Doctrinal conductor defaults (1.9.0, replacing opusplan + an opus advisor
 # from 2026-08-01): a bare `conduct <org>` launches `--model opus --effort high
-# --autocompact 1m` with the advisor tool OFF, so the doctrine is the
+# --autocompact 300k` with the advisor tool OFF, so the doctrine is the
 # zero-typing path (marketplace#32's lesson applied to the conductor itself).
 # Why: opusplan conducted on Sonnet, so verify, bounce rulings and merges ran
 # on the weaker model; an Opus advisor next to an Opus conductor adds no
 # capability, and Anthropic measured a Fable advisor on Opus 5.5 at about one
-# effort step of gain for 2.1x the cost. The conductor keeps the full 1M
-# window (operator order 2026-12-06): Claude Code 2.1.334+ otherwise compacts
-# near 400k, and a compaction costs the conductor its live lane state.
+# effort step of gain for 2.1x the cost. The conductor compacts at 300k
+# (1.12.2, operator order 2027-01-02, replacing the full 1M window of
+# 2026-12-06): every request re-reads the whole context, and conductors on 1M
+# averaged 550k tokens and more per request. The board holds the lane state,
+# and a compacted conductor restarts near 100-140k; a window near that size
+# would compact again at once.
 # The box's settings.json advisorModel would still reach this session, and
 # Claude Code has no flag that turns the advisor off, so with no advisor asked
 # for the env var does it (as dispatch-worker does for lanes).
@@ -141,7 +144,7 @@ fi
 # from before 1.9.2 needs CONDUCT_CODE_MODE=1 to --resume.
 want_model=${CONDUCT_MODEL-${ORGCLAUDE_MODEL-opus}}
 want_effort=${CONDUCT_EFFORT-high}
-want_autocompact=${CONDUCT_AUTOCOMPACT-1m}
+want_autocompact=${CONDUCT_AUTOCOMPACT-300k}
 want_code_mode=${CONDUCT_CODE_MODE-0}
 want_advisor=${CONDUCT_ADVISOR-${ORGCLAUDE_ADVISOR-}}
 has_advisor=0
@@ -161,7 +164,7 @@ fi
 if [ -n "$want_model" ]; then set -- --model "$want_model" "$@"; fi
 if [ -n "$want_effort" ]; then set -- --effort "$want_effort" "$@"; fi
 # The env var carries the same window because a mod (the status-bar HUD) can
-# read the env but not the launch flag; without it the HUD measured a 1M
+# read the env but not the launch flag; without it the HUD measures the
 # conductor against the 400k default.
 if [ -n "$want_autocompact" ]; then
   set -- --autocompact "$want_autocompact" "$@"
